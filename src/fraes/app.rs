@@ -1,0 +1,3620 @@
+//! Oberfläche (egui): CAM-Ansicht und Maschinensteuerung.
+
+use crate::fraes::cam::{self, Mv, PreviewSeg, P3};
+use crate::fraes::dxf;
+use crate::fraes::gcode;
+use crate::fraes::geom::*;
+use crate::fraes::model::*;
+use crate::fraes::sender::{self, Cmd, Sender};
+use crate::fraes::thread;
+use crate::icons::{big_button, paint, Icon};
+use egui::{Color32, Pos2, Rect, RichText, Sense, Shape, Stroke, Vec2};
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+#[derive(PartialEq, Clone, Copy)]
+enum Mode {
+    Cam,
+    Maschine,
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum RightTab {
+    Bearbeitung,
+    Werkzeuge,
+    Einstellungen,
+}
+
+enum Dialog {
+    Kreis { x: f64, y: f64, d: f64 },
+    Rechteck { x: f64, y: f64, w: f64, h: f64 },
+    Hilfe,
+}
+
+/// Ansicht (2D von oben oder gedreht in 3D)
+struct View {
+    c: P,
+    zc: f64,
+    s: f64,
+    d3: bool,
+    yaw: f64,
+    tilt: f64,
+    fitted: bool,
+}
+
+impl View {
+    fn new() -> Self {
+        View { c: P::new(50.0, 30.0), zc: 0.0, s: 4.0, d3: false, yaw: -0.6, tilt: 0.9, fitted: false }
+    }
+    fn angles(&self) -> (f64, f64) {
+        if self.d3 {
+            (self.yaw, self.tilt)
+        } else {
+            (0.0, 0.0)
+        }
+    }
+    fn to_screen(&self, rect: Rect, x: f64, y: f64, z: f64) -> Pos2 {
+        let (yaw, tilt) = self.angles();
+        let dx = x - self.c.x;
+        let dy = y - self.c.y;
+        let dz = z - self.zc;
+        let xr = dx * yaw.cos() - dy * yaw.sin();
+        let yr = dx * yaw.sin() + dy * yaw.cos();
+        let v = -(yr * tilt.cos() + dz * tilt.sin());
+        let cen = rect.center();
+        Pos2::new(cen.x + (xr * self.s) as f32, cen.y + (v * self.s) as f32)
+    }
+    fn p(&self, rect: Rect, p: P3) -> Pos2 {
+        self.to_screen(rect, p.x, p.y, p.z)
+    }
+    /// nur 2D
+    fn to_world(&self, rect: Rect, pos: Pos2) -> P {
+        let cen = rect.center();
+        P::new(self.c.x + (pos.x - cen.x) as f64 / self.s, self.c.y - (pos.y - cen.y) as f64 / self.s)
+    }
+    fn fit(&mut self, bb: BBox, rect: Rect) {
+        if !bb.is_valid() {
+            return;
+        }
+        let w = (bb.max.x - bb.min.x).max(1.0);
+        let h = (bb.max.y - bb.min.y).max(1.0);
+        self.c = bb.center();
+        self.s = ((rect.width() as f64 / w).min(rect.height() as f64 / h) * 0.85).clamp(0.01, 2000.0);
+        self.fitted = true;
+    }
+    fn zoom_at(&mut self, rect: Rect, pos: Pos2, factor: f64) {
+        if self.d3 {
+            self.s = (self.s * factor).clamp(0.01, 5000.0);
+            return;
+        }
+        let w = self.to_world(rect, pos);
+        self.s = (self.s * factor).clamp(0.01, 5000.0);
+        let cen = rect.center();
+        self.c = P::new(w.x - (pos.x - cen.x) as f64 / self.s, w.y + (pos.y - cen.y) as f64 / self.s);
+    }
+    fn pan(&mut self, d: Vec2) {
+        let (yaw, _) = self.angles();
+        let dxr = d.x as f64 / self.s;
+        let dyr = -d.y as f64 / self.s;
+        self.c.x -= dxr * yaw.cos() + dyr * yaw.sin();
+        self.c.y -= -dxr * yaw.sin() + dyr * yaw.cos();
+    }
+}
+
+/// Vorschau-Polylinien
+struct PolyRun {
+    pts: Vec<P3>,
+    rapid: bool,
+    op: Option<usize>,
+    /// Zeilennummer (Maschinenansicht)
+    line: usize,
+}
+
+fn runs_from_segs(segs: &[PreviewSeg], lines: Option<&[usize]>) -> Vec<PolyRun> {
+    let mut runs: Vec<PolyRun> = Vec::new();
+    for (i, s) in segs.iter().enumerate() {
+        let line = lines.map(|l| l[i]).unwrap_or(0);
+        if let Some(r) = runs.last_mut() {
+            let last = *r.pts.last().unwrap();
+            if r.rapid == s.rapid && r.op == s.op && last.dist(s.a) < 1e-9 && (lines.is_none() || r.line == line) && r.pts.len() < 2000 {
+                r.pts.push(s.b);
+                continue;
+            }
+        }
+        runs.push(PolyRun { pts: vec![s.a, s.b], rapid: s.rapid, op: s.op, line });
+    }
+    runs
+}
+
+#[allow(dead_code)]
+struct ProgCache {
+    moves: Vec<Mv>,
+    runs: Vec<PolyRun>,
+    time_min: f64,
+    warnings: Vec<String>,
+    errors: Vec<String>,
+    bbox: BBox,
+}
+
+struct MachineProg {
+    name: String,
+    lines: Vec<(usize, String)>,
+    runs: Vec<PolyRun>,
+    bbox: BBox,
+    errors: Vec<String>,
+}
+
+struct MSim {
+    segs: Vec<cam::TimedSeg>,
+    total: f64,
+    t: f64,
+    playing: bool,
+    speed: f64,
+    last: Instant,
+    hm: cam::HeightMap,
+    tex: Option<egui::TextureHandle>,
+    /// G-Code wie gespeichert (alle Dateien hintereinander)
+    lines: Vec<String>,
+    /// Zeile je Simulations-Segment
+    seg_line: Vec<usize>,
+}
+
+pub struct App {
+    sim: Option<MSim>,
+    /// 3D-Vorschau: Werkstück nach dem ganzen Programm (Schlüssel = Programm)
+    preview_hm: Option<(String, cam::HeightMap)>,
+    /// 3D: Fräsbahnen über dem Werkstück zeigen
+    paths3d: bool,
+    /// Feinheit des Höhenfelds (Zellen über die längste Seite) für 3D und Simulation
+    mesh_res: f64,
+    hm_mesh_at: Instant,
+    /// nur für Bildschirmtests: nach dem Einpassen auf (x, y) mit Faktor zoomen
+    demo_zoom: Option<(f64, f64, f64)>,
+    /// Netz des Höhenfelds (Schlüssel, Netz)
+    hm_mesh: Option<(String, std::sync::Arc<crate::gl3d::MeshData>)>,
+    sim_on: bool,
+    project: Project,
+    sel: BTreeSet<usize>,
+    sel_op: Option<usize>,
+    sel_tool: usize,
+    /// Werkzeugeditor: Reiter und Werkstoff für Richtwerte
+    tool_tab: u8,
+    cut_mat: usize,
+    tool_cam: crate::view3d::Cam3,
+    view: View,
+    mview: View,
+    show_width: bool,
+    show_rapids: bool,
+    mode: Mode,
+    tab: RightTab,
+    prog_key: String,
+    prog: Option<ProgCache>,
+    dialog: Option<Dialog>,
+    status: String,
+    /// letzte Übergabe an Estlcam (Fenster mit den nächsten Schritten)
+    est_info: Option<EstInfo>,
+    est_req: bool,
+    box_start: Option<Pos2>,
+    /// Startpunkt der gewählten Bearbeitung per Klick setzen
+    pick_start: bool,
+    /// Werkstück-Nullpunkt: Fenster und Punkt anklicken
+    zero_open: bool,
+    pick_zero: bool,
+    sender: Sender,
+    ports: Vec<String>,
+    port: String,
+    baud: u32,
+    rx_buf: usize,
+    mprog: Option<MachineProg>,
+    mdi: String,
+    jog_step: f64,
+    jog_feed: f64,
+    last_dir: Option<PathBuf>,
+    /// Fenster Werkzeugbibliothek / Einstellungen
+    /// Shell soll die Werkzeugliste bzw. die Einstellungen zeigen
+    pub tools_open: bool,
+    pub settings_open: bool,
+    /// Arbeitsbereich der Fräse (für alle Projekte)
+    area: WorkArea,
+    show_msgs: bool,
+    /// Rückgängig/Wiederholen: Projektstände als JSON
+    undo: Vec<String>,
+    redo: Vec<String>,
+    committed: String,
+    dirty_check: bool,
+    /// Wunsch an das Hauptprogramm: Fräs-Skizze öffnen
+    pub sketch_req: bool,
+}
+
+fn config_path() -> Option<PathBuf> {
+    let base = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+    Some(base.join("FraesCAM"))
+}
+
+fn load_tools() -> Option<Vec<Tool>> {
+    let p = config_path()?.join("werkzeuge.json");
+    let s = std::fs::read_to_string(p).ok()?;
+    serde_json::from_str(&s).ok()
+}
+
+fn save_tools(tools: &[Tool]) -> Result<PathBuf, String> {
+    let dir = config_path().ok_or("Kein Konfigurationsordner")?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let p = dir.join("werkzeuge.json");
+    std::fs::write(&p, serde_json::to_string_pretty(tools).unwrap()).map_err(|e| e.to_string())?;
+    Ok(p)
+}
+
+/// Ergebnis von „Mit Estlcam CNC fräsen“
+struct EstInfo {
+    file: PathBuf,
+    ok: bool,
+    lines: Vec<String>,
+}
+
+/// gemerkter Pfad zu Estlcam12_CNC.exe
+fn estlcam_exe() -> Option<PathBuf> {
+    let saved = config_path().and_then(|d| std::fs::read_to_string(d.join("estlcam.txt")).ok()).map(|s| PathBuf::from(s.trim())).filter(|p| p.is_file());
+    saved.or_else(|| super::estlcam::find_exe(&super::estlcam::program_roots()))
+}
+
+fn load_area() -> WorkArea {
+    config_path()
+        .and_then(|d| std::fs::read_to_string(d.join("maschine.json")).ok())
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_area(a: &WorkArea) -> Result<PathBuf, String> {
+    let dir = config_path().ok_or("Kein Konfigurationsordner")?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let p = dir.join("maschine.json");
+    std::fs::write(&p, serde_json::to_string_pretty(a).unwrap()).map_err(|e| e.to_string())?;
+    Ok(p)
+}
+
+fn c32(c: [u8; 3]) -> Color32 {
+    Color32::from_rgb(c[0], c[1], c[2])
+}
+fn c32a(c: [u8; 3], a: u8) -> Color32 {
+    Color32::from_rgba_unmultiplied(c[0], c[1], c[2], a)
+}
+
+const ORANGE: Color32 = Color32::from_rgb(255, 150, 30);
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        cc.egui_ctx.set_visuals(egui::Visuals::dark());
+        let tools = load_tools().unwrap_or_else(default_tools);
+        let ports = sender::list_ports();
+        let port = ports.first().cloned().unwrap_or_default();
+        let mut app = App {
+            sim: None,
+            preview_hm: None,
+            paths3d: true,
+            mesh_res: 600.0,
+            hm_mesh_at: Instant::now(),
+            demo_zoom: None,
+            hm_mesh: None,
+            sim_on: false,
+            project: Project { tools, ..Default::default() },
+            sel: BTreeSet::new(),
+            sel_op: None,
+            sel_tool: 0,
+            tool_tab: 0,
+            cut_mat: 2,
+            tool_cam: crate::view3d::Cam3 { yaw: -0.6, elev: 0.35, s: 4.0, c: [0.0; 3], pan: Vec2::ZERO, fitted: false },
+            view: View::new(),
+            mview: View::new(),
+            show_width: false,
+            show_rapids: true,
+            mode: Mode::Cam,
+            tab: RightTab::Bearbeitung,
+            prog_key: String::new(),
+            prog: None,
+            dialog: None,
+            est_info: None,
+            est_req: false,
+            status: "DXF-Datei öffnen oder hineinziehen, Konturen anklicken, Bearbeitung zuweisen.".into(),
+            box_start: None,
+            pick_start: false,
+            zero_open: false,
+            pick_zero: false,
+            sender: Sender::new(),
+            ports,
+            port,
+            baud: 115200,
+            rx_buf: 1000,
+            mprog: None,
+            mdi: String::new(),
+            jog_step: 1.0,
+            jog_feed: 1500.0,
+            last_dir: None,
+            tools_open: false,
+            settings_open: false,
+            area: load_area(),
+            show_msgs: false,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            committed: String::new(),
+            dirty_check: true,
+            sketch_req: false,
+        };
+        // im gemeinsamen Programm: nur Fräs-Projekte hier öffnen
+        if let Some(a) = std::env::args().nth(1).filter(|a| a.to_lowercase().ends_with(".fcam")) {
+            app.open_path(PathBuf::from(a));
+        }
+        if let Ok(v) = std::env::var("FRAESCAM_DEMO") {
+            // nur für Bildschirmfotos: Konturen wählen, Ansicht wählen
+            for part in v.split(',') {
+                match part {
+                    "3d" => app.view.d3 = true,
+                    x if x.starts_with("zoom=") => {
+                        let v: Vec<f64> = x[5..].split(':').filter_map(|q| q.parse().ok()).collect();
+                        if v.len() == 3 {
+                            app.demo_zoom = Some((v[0], v[1], v[2]));
+                        }
+                    }
+                    x if x.starts_with("mres=") => app.mesh_res = x[5..].parse().unwrap_or(600.0),
+                    x if x.starts_with("tilt=") => app.view.tilt = x[5..].parse().unwrap_or(0.9),
+                    "width" => app.show_width = true,
+                    "tools" => app.tools_open = true,
+                    x if x.starts_with("ttab") => app.tool_tab = x[4..].parse().unwrap_or(0),
+                    x if x.starts_with("tsel") => app.sel_tool = x[4..].parse::<usize>().unwrap_or(0).min(app.project.tools.len().saturating_sub(1)),
+                    "settings" => app.settings_open = true,
+                    "zero" => app.zero_open = true,
+                    "estlcam" => app.est_req = true,
+                    x if x.starts_with("zpos=") => {
+                        app.project.zero.pos = match &x[5..] {
+                            "rv" => ZeroPos::RechtsVorne,
+                            "m" => ZeroPos::Mitte,
+                            "z" => ZeroPos::Zeichnung,
+                            "rh" => ZeroPos::RechtsHinten,
+                            _ => ZeroPos::LinksVorne,
+                        }
+                    }
+                    x if x.starts_with("area=") => {
+                        let v: Vec<f64> = x[5..].split(':').filter_map(|q| q.parse().ok()).collect();
+                        if v.len() >= 3 {
+                            app.area = WorkArea { enabled: true, x: v[0], y: v[1], z: v[2], zero: (v.len() >= 5).then(|| P::new(v[3], v[4])), ..WorkArea::default() };
+                        }
+                    }
+                    "machine" => app.mode = Mode::Maschine,
+                    "sim" => app.sim_on = true,
+                    x if x.starts_with("t=") => {
+                        app.refresh_program();
+                        app.build_sim();
+                        if let (Ok(f), Some(s)) = (x[2..].parse::<f64>(), app.sim.as_mut()) {
+                            s.t = s.total * f;
+                        }
+                    }
+                    x if x.starts_with("op") => app.sel_op = x[2..].parse().ok(),
+                    _ => {}
+                }
+            }
+        }
+        app
+    }
+
+    // ------------------------------------------------------------------ Daten
+
+    fn load_dxf(&mut self, path: PathBuf) {
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                let text = String::from_utf8_lossy(&bytes);
+                match dxf::parse_dxf(&text, 0.002) {
+                    Ok(raw) => {
+                        let cs = build_contours(raw, self.project.settings.join_tol);
+                        let n_closed = cs.iter().filter(|c| c.closed).count();
+                        let n_circ = cs.iter().filter(|c| c.circle.is_some()).count();
+                        self.status = format!(
+                            "{}: {} Konturen ({} geschlossen, {} Kreise, {} offen)",
+                            path.file_name().unwrap_or_default().to_string_lossy(),
+                            cs.len(),
+                            n_closed,
+                            n_circ,
+                            cs.len() - n_closed
+                        );
+                        self.project.contours = cs;
+                        self.project.ops.clear();
+                        self.project.source_name = path.file_stem().unwrap_or_default().to_string_lossy().to_string();
+                        self.sel.clear();
+                        self.sel_op = None;
+                        self.view.fitted = false;
+                        self.last_dir = path.parent().map(|p| p.to_path_buf());
+                    }
+                    Err(e) => self.status = format!("Fehler: {}", e),
+                }
+            }
+            Err(e) => self.status = format!("Datei nicht lesbar: {}", e),
+        }
+    }
+
+    fn open_dxf_dialog(&mut self) {
+        let mut d = rfd::FileDialog::new().add_filter("DXF-Zeichnung", &["dxf", "DXF"]);
+        if let Some(dir) = &self.last_dir {
+            d = d.set_directory(dir);
+        }
+        if let Some(p) = d.pick_file() {
+            self.load_dxf(p);
+        }
+    }
+
+    fn save_project(&mut self) {
+        let mut d = rfd::FileDialog::new().add_filter("FräsCAM-Projekt", &["fcam"]).set_file_name(format!(
+            "{}.fcam",
+            if self.project.source_name.is_empty() { "projekt" } else { &self.project.source_name }
+        ));
+        if let Some(dir) = &self.last_dir {
+            d = d.set_directory(dir);
+        }
+        if let Some(p) = d.save_file() {
+            match serde_json::to_string(&self.project) {
+                Ok(s) => match std::fs::write(&p, s) {
+                    Ok(_) => self.status = format!("Projekt gespeichert: {}", p.display()),
+                    Err(e) => self.status = format!("Fehler beim Speichern: {}", e),
+                },
+                Err(e) => self.status = format!("Fehler: {}", e),
+            }
+        }
+    }
+
+    /// Datei von der Kommandozeile / „Öffnen mit“
+    pub fn open_path(&mut self, p: PathBuf) {
+        let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+        match ext.as_str() {
+            "dxf" => self.load_dxf(p),
+            "fcam" => self.load_project(p),
+            "nc" | "gcode" | "ngc" | "tap" | "txt" => {
+                if let Ok(s) = std::fs::read_to_string(&p) {
+                    self.load_machine_program(p.file_name().unwrap_or_default().to_string_lossy().to_string(), &s);
+                    self.mode = Mode::Maschine;
+                }
+            }
+            _ => self.status = format!("Unbekannter Dateityp: {}", p.display()),
+        }
+    }
+
+    fn open_project(&mut self) {
+        let mut d = rfd::FileDialog::new().add_filter("FräsCAM-Projekt", &["fcam"]);
+        if let Some(dir) = &self.last_dir {
+            d = d.set_directory(dir);
+        }
+        if let Some(p) = d.pick_file() {
+            self.load_project(p);
+        }
+    }
+
+    fn load_project(&mut self, p: PathBuf) {
+        {
+            match std::fs::read_to_string(&p).map_err(|e| e.to_string()).and_then(|s| serde_json::from_str::<Project>(&s).map_err(|e| e.to_string())) {
+                Ok(mut pr) => {
+                    analyze_nesting(&mut pr.contours);
+                    self.project = pr;
+                    self.sel.clear();
+                    self.sel_op = None;
+                    self.view.fitted = false;
+                    self.status = format!("Projekt geladen: {}", p.display());
+                    self.merge_tool_library();
+                    self.last_dir = p.parent().map(|x| x.to_path_buf());
+                }
+                Err(e) => self.status = format!("Projekt nicht lesbar: {}", e),
+            }
+        }
+    }
+
+    fn refresh_program(&mut self) {
+        let key = serde_json::to_string(&(&self.project.ops, &self.project.tools, &self.project.settings, self.project.contours.len(), &self.area))
+            .unwrap_or_default();
+        if key == self.prog_key {
+            return;
+        }
+        self.prog_key = key;
+        self.sim = None;
+        let prog = cam::generate(&self.project);
+        let (segs, t, _) = cam::preview(&prog.moves, P3::new(0.0, 0.0, self.project.settings.safe_z));
+        let mut bb = BBox::empty();
+        for s in &segs {
+            bb.add(s.a.xy());
+            bb.add(s.b.xy());
+        }
+        let rapid_time: f64 = segs.iter().filter(|s| s.rapid).map(|s| s.a.dist(s.b)).sum::<f64>() / self.project.settings.rapid_feed.max(1.0);
+        let mut warnings = prog.warnings;
+        warnings.extend(cam::check_area(&segs, &self.project, &self.area));
+        self.prog = Some(ProgCache {
+            runs: runs_from_segs(&segs, None),
+            moves: prog.moves,
+            time_min: t + rapid_time,
+            warnings,
+            errors: prog.errors,
+            bbox: bb,
+        });
+    }
+
+    fn gcode_files(&self, force_m6: bool) -> Option<Vec<(String, String)>> {
+        let prog = self.prog.as_ref()?;
+        let mut s = self.project.settings.clone();
+        if force_m6 {
+            s.tool_change = ToolChangeMode::M6;
+            s.target = Target::GrblHal;
+        }
+        let title = if self.project.source_name.is_empty() { "FraesCAM".to_string() } else { self.project.source_name.clone() };
+        // auf den Werkstück-Nullpunkt umrechnen
+        let (o, dz) = self.project.zero_xyz();
+        let mv = cam::shift_moves(&prog.moves, o, dz);
+        Some(gcode::write(&mv, &s, &title).files)
+    }
+
+    fn export_gcode(&mut self) {
+        if let Some(p) = &self.prog {
+            if !p.errors.is_empty() {
+                self.status = "Programm hat Fehler – bitte zuerst beheben (siehe links unten).".into();
+                return;
+            }
+        }
+        let Some(files) = self.gcode_files(false) else { return };
+        let name = if self.project.source_name.is_empty() { "programm".to_string() } else { self.project.source_name.clone() };
+        let mut d = rfd::FileDialog::new().add_filter("G-Code", &["nc", "gcode", "ngc", "tap"]).set_file_name(format!("{}.nc", name));
+        if let Some(dir) = &self.last_dir {
+            d = d.set_directory(dir);
+        }
+        if let Some(path) = d.save_file() {
+            let mut written = Vec::new();
+            if files.len() == 1 {
+                if let Err(e) = std::fs::write(&path, &files[0].1) {
+                    self.status = format!("Fehler beim Schreiben: {}", e);
+                    return;
+                }
+                written.push(path.display().to_string());
+            } else {
+                let stem = path.file_stem().unwrap_or_default().to_string_lossy().to_string();
+                let ext = path.extension().map(|e| e.to_string_lossy().to_string()).unwrap_or("nc".into());
+                for (i, (label, code)) in files.iter().enumerate() {
+                    let fname = format!("{}_{}_{}.{}", stem, i + 1, label, ext);
+                    let p = path.with_file_name(fname);
+                    if let Err(e) = std::fs::write(&p, code) {
+                        self.status = format!("Fehler beim Schreiben: {}", e);
+                        return;
+                    }
+                    written.push(p.file_name().unwrap().to_string_lossy().to_string());
+                }
+            }
+            self.status = format!("G-Code gespeichert: {}", written.join(", "));
+        }
+    }
+
+    /// „Mit Estlcam CNC fräsen“: Programm im Estlcam-Format speichern und in der Estlcam-Steuerung öffnen.
+    /// Es fährt nichts von selbst los – Nullpunkt und Start bleiben in Estlcam.
+    fn mill_with_estlcam(&mut self, ctx: &egui::Context) {
+        let Some(p) = &self.prog else {
+            self.status = "Noch keine Bearbeitung angelegt.".into();
+            return;
+        };
+        if !p.errors.is_empty() {
+            self.status = "Programm hat Fehler – bitte zuerst beheben (siehe links unten).".into();
+            return;
+        }
+        let mut s = self.project.settings.clone();
+        s.target = Target::Estlcam;
+        s.tool_change = ToolChangeMode::M6;
+        let name = if self.project.source_name.is_empty() { "programm".to_string() } else { self.project.source_name.clone() };
+        let (o, dz) = self.project.zero_xyz();
+        let mv = cam::shift_moves(&p.moves, o, dz);
+        let out = gcode::write(&mv, &s, &name);
+        let Some((_, code)) = out.files.first() else { return };
+        let bad = super::estlcam::check(code);
+        if !bad.is_empty() {
+            self.status = format!("Nicht übergeben – {} Zeilen passen nicht zu Estlcam: {}", bad.len(), bad[0]);
+            return;
+        }
+        let zmin = gcode::parse(code).segs.iter().map(|q| q.b.z).fold(0.0, f64::min);
+        let mut lines = Vec::new();
+        let mut tools: Vec<String> = Vec::new();
+        for op in self.project.ops.iter().filter(|o| o.enabled) {
+            if let Some(t) = self.project.tool(op.tool_id) {
+                if !tools.contains(&t.label()) {
+                    tools.push(t.label());
+                }
+            }
+        }
+        lines.push(format!("Werkzeuge: {}", tools.join(", ")));
+        lines.push(format!("Nullpunkt: {}, Z0 = {}", self.project.zero.pos.label(), if self.project.zero.bottom { "Unterkante Material" } else { "Oberkante Material" }));
+        lines.push(format!("Tiefster Punkt: Z {} mm", fmt_num(zmin)));
+        if !p.warnings.is_empty() {
+            lines.push(format!("Achtung: {} Hinweise im Programm, z. B. {}", p.warnings.len(), p.warnings[0]));
+        }
+        let Some(dir) = super::estlcam::out_dir() else {
+            self.status = "Kein Dokumente-Ordner gefunden.".into();
+            return;
+        };
+        let file = match super::estlcam::write_numbered(&dir, &name, code) {
+            Ok(f) => f,
+            Err(e) => {
+                self.status = format!("Fehler beim Schreiben: {}", e);
+                return;
+            }
+        };
+        // Pfad in die Zwischenablage, falls Estlcam die Datei nicht selbst lädt
+        ctx.copy_text(file.display().to_string());
+        let exe = estlcam_exe().or_else(|| {
+            let e = rfd::FileDialog::new().set_title("Estlcam-Steuerung wählen (Estlcam12_CNC.exe)").add_filter("Estlcam CNC", &["exe"]).pick_file()?;
+            if let Some(d) = config_path() {
+                let _ = std::fs::create_dir_all(&d);
+                let _ = std::fs::write(d.join("estlcam.txt"), e.display().to_string());
+            }
+            Some(e)
+        });
+        let res = match &exe {
+            Some(e) => super::estlcam::launch(e, &file),
+            None => Err("Estlcam12_CNC.exe nicht gefunden".into()),
+        };
+        self.status = match &res {
+            Ok(_) => format!("An Estlcam übergeben: {}", file.display()),
+            Err(e) => format!("Datei gespeichert, Estlcam aber nicht gestartet: {}", e),
+        };
+        if let Err(e) = &res {
+            lines.push(format!("Estlcam wurde nicht gestartet: {}", e));
+        }
+        self.est_info = Some(EstInfo { file, ok: res.is_ok(), lines });
+    }
+
+    fn est_window(&mut self, ctx: &egui::Context) {
+        let Some(info) = &self.est_info else { return };
+        let mut open = true;
+        let mut close = false;
+        egui::Window::new("Mit Estlcam CNC fräsen").open(&mut open).collapsible(false).resizable(false).default_width(470.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+            ui.label(RichText::new(if info.ok { "Programm gespeichert, Estlcam wurde gestartet." } else { "Programm gespeichert – Estlcam bitte selbst öffnen." }).strong().size(15.0));
+            ui.add_space(4.0);
+            ui.label(RichText::new(info.file.display().to_string()).monospace().small());
+            ui.add_space(6.0);
+            for l in &info.lines {
+                ui.label(format!("•  {}", l));
+            }
+            ui.add_space(6.0);
+            ui.label("Ist in Estlcam kein Programm geladen? Dort die Datei öffnen und mit Strg+V den Pfad einfügen – er liegt schon in der Zwischenablage.");
+            ui.label("Einheiten in Estlcam: mm und mm/min. Nullpunkt setzen und Start machst du in Estlcam.");
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Pfad nochmals kopieren").clicked() {
+                    ui.ctx().copy_text(info.file.display().to_string());
+                }
+                #[cfg(windows)]
+                if ui.button("Ordner öffnen").clicked() {
+                    if let Some(d) = info.file.parent() {
+                        let _ = std::process::Command::new("explorer").arg(d).spawn();
+                    }
+                }
+                if ui.button("Schließen").clicked() {
+                    close = true;
+                }
+            });
+        });
+        if !open || close {
+            self.est_info = None;
+        }
+    }
+
+    fn send_to_machine(&mut self) {
+        if let Some(p) = &self.prog {
+            if !p.errors.is_empty() {
+                self.status = "Programm hat Fehler – bitte zuerst beheben.".into();
+                return;
+            }
+        }
+        let Some(files) = self.gcode_files(true) else { return };
+        let name = if self.project.source_name.is_empty() { "Programm".to_string() } else { self.project.source_name.clone() };
+        self.load_machine_program(name, &files[0].1);
+        self.mode = Mode::Maschine;
+    }
+
+    fn load_machine_program(&mut self, name: String, code: &str) {
+        let parsed = gcode::parse(code);
+        let mut bb = BBox::empty();
+        for s in &parsed.segs {
+            bb.add(s.a.xy());
+            bb.add(s.b.xy());
+        }
+        let lines: Vec<(usize, String)> = code
+            .lines()
+            .enumerate()
+            .filter_map(|(i, l)| {
+                let c = sender::clean_line(l);
+                if c.is_empty() || c == "%" {
+                    None
+                } else {
+                    Some((i, c))
+                }
+            })
+            .collect();
+        self.mprog = Some(MachineProg { name, lines, runs: runs_from_segs(&parsed.segs, Some(&parsed.seg_line)), bbox: bb, errors: parsed.errors });
+        self.mview.fitted = false;
+    }
+
+    fn add_op(&mut self, kind: OpKind) {
+        let contours: Vec<usize> = self.sel.iter().copied().collect();
+        if contours.is_empty() {
+            return;
+        }
+        let want = match kind {
+            OpKind::Bohren => ToolKind::Bohrer,
+            OpKind::GewindeInnen | OpKind::GewindeAussen => ToolKind::Gewindefraeser,
+            OpKind::AufLinie => ToolKind::Gravierstichel,
+            OpKind::Fase => ToolKind::Fasenfraeser,
+            _ => ToolKind::Schaftfraeser,
+        };
+        let tool_id = self
+            .project
+            .tools
+            .iter()
+            .find(|t| t.kind == want)
+            .or_else(|| self.project.tools.iter().find(|t| kind == OpKind::Fase && t.kind == ToolKind::Gravierstichel))
+            .or_else(|| self.project.tools.iter().find(|t| t.kind == ToolKind::Schaftfraeser))
+            .or(self.project.tools.first())
+            .map(|t| t.id)
+            .unwrap_or(1);
+        let mut op = Operation::new(kind, tool_id, contours.clone());
+        // Kontur-Art passend vorschlagen
+        if matches!(kind, OpKind::KonturAussen) {
+            op.tabs = true;
+        }
+        if kind.is_thread() {
+            if let Some((_, r)) = self.project.contours[contours[0]].circle {
+                if let Some(t) = thread::guess(2.0 * r, kind == OpKind::GewindeInnen) {
+                    op.thread.standard = t.name.to_string();
+                    op.thread.major = t.major;
+                    op.thread.pitch = t.pitch;
+                    op.thread.angle = t.angle;
+                }
+            }
+            op.name = format!("{} {}", kind.label(), op.thread.standard);
+        }
+        self.project.ops.push(op);
+        self.sel_op = Some(self.project.ops.len() - 1);
+        self.tab = RightTab::Bearbeitung;
+    }
+
+    fn op_of_contour(&self, ci: usize) -> Option<usize> {
+        self.project.ops.iter().rposition(|o| o.contours.contains(&ci))
+    }
+
+    /// Werkstück nach dem ganzen Programm (für die 3D-Vorschau beim Programmieren)
+    fn ensure_preview_hm(&mut self) {
+        if self.preview_hm.as_ref().map_or(false, |p| p.0 == self.prog_key) {
+            return;
+        }
+        let Some(pc) = &self.prog else { return };
+        let start = P3::new(0.0, 0.0, self.project.settings.safe_z);
+        let (segs, total) = cam::timed(&pc.moves, start, self.project.settings.rapid_feed);
+        let Some((bb, top, bottom)) = self.sim_box(&segs) else { return };
+        let mut hm = cam::HeightMap::with_res(bb, top, bottom, self.mesh_res);
+        hm.advance(&segs, total + 1.0);
+        self.preview_hm = Some((self.prog_key.clone(), hm));
+    }
+
+    fn sim_box(&self, segs: &[cam::TimedSeg]) -> Option<(BBox, f64, f64)> {
+        let mut bb = BBox::empty();
+        for c in &self.project.contours {
+            for p in &c.pts {
+                bb.add(*p);
+            }
+        }
+        let dmax = self.project.tools.iter().map(|t| t.diameter).fold(0.0, f64::max);
+        for s in segs.iter().filter(|s| !s.rapid) {
+            bb.add(s.a.xy());
+            bb.add(s.b.xy());
+        }
+        if !bb.is_valid() {
+            return None;
+        }
+        bb.min = bb.min.sub(P::new(dmax / 2.0 + 2.0, dmax / 2.0 + 2.0));
+        bb.max = bb.max.add(P::new(dmax / 2.0 + 2.0, dmax / 2.0 + 2.0));
+        let top = self.project.ops.iter().map(|o| o.z_top).fold(f64::NEG_INFINITY, f64::max);
+        let top = if top.is_finite() { top } else { 0.0 };
+        let bottom = segs.iter().map(|s| s.b.z).fold(top, f64::min);
+        Some((bb, top, bottom.min(top - 0.1)))
+    }
+
+    fn build_sim(&mut self) {
+        let Some(pc) = &self.prog else { return };
+        let start = P3::new(0.0, 0.0, self.project.settings.safe_z);
+        let (segs, total) = cam::timed(&pc.moves, start, self.project.settings.rapid_feed);
+        let mut bb = BBox::empty();
+        for c in &self.project.contours {
+            for p in &c.pts {
+                bb.add(*p);
+            }
+        }
+        let dmax = self.project.tools.iter().map(|t| t.diameter).fold(0.0, f64::max);
+        for s in segs.iter().filter(|s| !s.rapid) {
+            bb.add(s.a.xy());
+            bb.add(s.b.xy());
+        }
+        if !bb.is_valid() {
+            return;
+        }
+        bb.min = bb.min.sub(P::new(dmax / 2.0 + 2.0, dmax / 2.0 + 2.0));
+        bb.max = bb.max.add(P::new(dmax / 2.0 + 2.0, dmax / 2.0 + 2.0));
+        let top = self.project.ops.iter().map(|o| o.z_top).fold(f64::NEG_INFINITY, f64::max);
+        let top = if top.is_finite() { top } else { 0.0 };
+        let bottom = segs.iter().map(|s| s.b.z).fold(top, f64::min);
+        let speed = self.sim.as_ref().map(|s| s.speed).unwrap_or(10.0);
+        // G-Code-Zeilen den Segmenten zuordnen (Endpunkte der Reihe nach abgleichen)
+        let mut lines: Vec<String> = Vec::new();
+        for (name, text) in self.gcode_files(false).unwrap_or_default() {
+            if !lines.is_empty() {
+                lines.push(format!("(=== nächste Datei: {} ===)", name));
+            }
+            lines.extend(text.lines().map(|l| l.to_string()));
+        }
+        let parsed = gcode::parse(&lines.join("\n"));
+        let mut found: Vec<Option<usize>> = vec![None; segs.len()];
+        let mut j = 0usize;
+        for (k, sg) in segs.iter().enumerate() {
+            let mut jj = j;
+            while jj < parsed.segs.len() && jj < j + 600 {
+                if parsed.segs[jj].b.dist(sg.b) < 0.02 {
+                    found[k] = Some(parsed.seg_line[jj]);
+                    j = jj + 1;
+                    break;
+                }
+                jj += 1;
+            }
+        }
+        // Zwischenpunkte von Bögen gehören zur nächsten gefundenen Zeile
+        let mut seg_line = vec![0usize; segs.len()];
+        let mut next = lines.len().saturating_sub(1);
+        for k in (0..segs.len()).rev() {
+            if let Some(l) = found[k] {
+                next = l;
+            }
+            seg_line[k] = next;
+        }
+        self.sim = Some(MSim { segs, total, t: 0.0, playing: false, speed, last: Instant::now(), hm: cam::HeightMap::with_res(bb, top, bottom.min(top - 0.1), self.mesh_res), tex: None, lines, seg_line });
+    }
+
+    /// aktuelles Segment und Position zur Simulationszeit
+    fn sim_cursor(&self) -> Option<(usize, P3)> {
+        let s = self.sim.as_ref()?;
+        if s.segs.is_empty() {
+            return None;
+        }
+        let k = s.segs.partition_point(|g| g.t0 <= s.t).saturating_sub(1);
+        let g = &s.segs[k];
+        let f = if g.dur > 0.0 { ((s.t - g.t0) / g.dur).clamp(0.0, 1.0) } else { 1.0 };
+        Some((k, P3::new(g.a.x + (g.b.x - g.a.x) * f, g.a.y + (g.b.y - g.a.y) * f, g.a.z + (g.b.z - g.a.z) * f)))
+    }
+
+    /// Links in der Simulation: Anzeige wie an der Maschine (wie beim Drehen)
+    fn sim_dro(&mut self, ui: &mut egui::Ui) {
+        let cur = self.sim_cursor();
+        let Some(s) = self.sim.as_ref() else { return };
+        let big = |v: String| RichText::new(v).monospace().size(22.0).color(Color32::from_rgb(120, 230, 140));
+        let small = |v: String| RichText::new(v).monospace().size(13.0).color(Color32::from_gray(200));
+        let head = |v: &str| RichText::new(v).strong().color(Color32::from_gray(170));
+        let (zp, dz) = self.project.zero_xyz();
+        let (pos, sg) = match cur {
+            Some((k, p)) => (P3::new(p.x - zp.x, p.y - zp.y, p.z + dz), Some(&s.segs[k])),
+            None => (P3::new(0.0, 0.0, 0.0), None),
+        };
+        let (vx, vy, vz, fpath) = match sg {
+            Some(g) if g.dur > 0.0 => {
+                let len = g.a.dist(g.b).max(1e-9);
+                let f = len / g.dur * 60.0;
+                (f * (g.b.x - g.a.x).abs() / len, f * (g.b.y - g.a.y).abs() / len, f * (g.b.z - g.a.z).abs() / len, f)
+            }
+            _ => (0.0, 0.0, 0.0, 0.0),
+        };
+        ui.add_space(6.0);
+        egui::Frame::new().fill(Color32::from_rgb(18, 20, 24)).corner_radius(6.0).inner_margin(10.0).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(head("Achsen"));
+            egui::Grid::new("mdro").num_columns(2).spacing([8.0, 2.0]).show(ui, |ui| {
+                for (ax, v, sp) in [("X", pos.x, vx), ("Y", pos.y, vy), ("Z", pos.z, vz)] {
+                    ui.label(RichText::new(ax).size(15.0));
+                    ui.label(big(format!("{:>9.3}", v)));
+                    ui.end_row();
+                    ui.label("");
+                    ui.label(small(format!("{:>6.0} mm/min", sp)));
+                    ui.end_row();
+                }
+            });
+            ui.add_space(4.0);
+            ui.label(small(format!("Bahn {:>5.0} mm/min", fpath)));
+            ui.label(RichText::new(match sg.map(|g| g.rapid) {
+                Some(true) => "Eilgang G0",
+                Some(false) => "Vorschub G1/G2/G3",
+                None => "–",
+            }).small().color(Color32::GRAY));
+        });
+        ui.add_space(8.0);
+        egui::Frame::new().fill(Color32::from_rgb(18, 20, 24)).corner_radius(6.0).inner_margin(10.0).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(head("Spindel"));
+            let rpm = sg.and_then(|g| g.tool.as_ref()).map(|t| t.rpm).unwrap_or(0.0);
+            if rpm > 0.0 {
+                ui.label(big(format!("{:>6.0} U/min", rpm)));
+                ui.label(small("M3 rechts".into()));
+            } else {
+                ui.label(big("aus".into()));
+            }
+        });
+        ui.add_space(8.0);
+        ui.label(head("Werkzeug"));
+        ui.label(sg.and_then(|g| g.tool.as_ref()).map(|t| t.label()).unwrap_or_else(|| "–".into()));
+        ui.add_space(6.0);
+        ui.label(head("Bearbeitung"));
+        ui.label(sg.and_then(|g| g.op).and_then(|i| self.project.ops.get(i)).map(|o| o.name.clone()).unwrap_or_else(|| "–".into()));
+        ui.add_space(6.0);
+        if let Some((k, _)) = cur {
+            let ln = s.seg_line.get(k).copied().unwrap_or(0);
+            ui.label(head("Satz"));
+            ui.label(RichText::new(format!("{}: {}", ln + 1, s.lines.get(ln).map(|x| x.as_str()).unwrap_or(""))).monospace().small());
+        }
+    }
+
+    /// Rechts in der Simulation: G-Code mit aktueller Zeile
+    fn sim_code(&mut self, ui: &mut egui::Ui) {
+        let cur = self.sim_cursor();
+        let Some(s) = self.sim.as_ref() else { return };
+        ui.label(RichText::new("G-Code").strong());
+        let line = cur.and_then(|(k, _)| s.seg_line.get(k).copied()).unwrap_or(0);
+        let row_h = ui.text_style_height(&egui::TextStyle::Monospace).max(14.0);
+        let mut sa = egui::ScrollArea::vertical().auto_shrink([false, false]);
+        if s.playing {
+            sa = sa.vertical_scroll_offset(((line as f32) * (row_h + ui.spacing().item_spacing.y) - 200.0).max(0.0));
+        }
+        let mut jump: Option<f64> = None;
+        sa.show_rows(ui, row_h, s.lines.len(), |ui, range| {
+            for i in range {
+                let txt = RichText::new(format!("{:>5}  {}", i + 1, s.lines[i])).monospace().size(11.5);
+                let txt = if i == line { txt.background_color(Color32::from_rgb(70, 90, 140)).color(Color32::WHITE) } else { txt.color(Color32::from_gray(180)) };
+                if ui.add(egui::Label::new(txt).wrap_mode(egui::TextWrapMode::Truncate).sense(egui::Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    // Ende der Bewegung dieser Zeile, sonst Anfang der nächsten
+                    let last = (0..s.segs.len()).filter(|&k| s.seg_line[k] == i).last().map(|k| s.segs[k].t0 + s.segs[k].dur);
+                    let next = (0..s.segs.len()).find(|&k| s.seg_line[k] >= i).map(|k| s.segs[k].t0 + 1e-6);
+                    jump = last.or(next).or(Some(s.total));
+                }
+            }
+        });
+        if let Some(tj) = jump {
+            let s = self.sim.as_mut().unwrap();
+            s.playing = false;
+            if tj < s.t {
+                let speed = s.speed;
+                self.build_sim();
+                if let Some(s2) = self.sim.as_mut() {
+                    s2.t = tj;
+                    s2.speed = speed;
+                }
+            } else {
+                s.t = tj;
+            }
+            ui.ctx().request_repaint();
+        }
+    }
+
+    fn sim_bar(&mut self, ui: &mut egui::Ui) {
+        if self.sim.is_none() {
+            self.build_sim();
+        }
+        let Some(s) = self.sim.as_mut() else {
+            ui.label("Keine Bearbeitungen zum Simulieren.");
+            return;
+        };
+        let now = Instant::now();
+        let dt = now.duration_since(s.last).as_secs_f64().min(0.1);
+        s.last = now;
+        if s.playing {
+            s.t = (s.t + dt * s.speed).min(s.total);
+            if s.t >= s.total {
+                s.playing = false;
+            }
+            ui.ctx().request_repaint();
+        }
+        let mut rebuild_to: Option<f64> = None;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Simulation").strong());
+            if ui.button("⏮").on_hover_text("Zum Anfang").clicked() {
+                rebuild_to = Some(0.0);
+            }
+            let label = if s.playing { "⏸ Pause" } else { "▶ Abspielen" };
+            if ui.button(RichText::new(label).strong()).clicked() {
+                if s.t >= s.total {
+                    rebuild_to = Some(0.0);
+                }
+                s.playing = !s.playing;
+            }
+            if ui.button("⏭").on_hover_text("Zum Ende").clicked() {
+                s.t = s.total;
+                s.playing = false;
+            }
+            ui.separator();
+            ui.label("Tempo");
+            ui.add(egui::Slider::new(&mut s.speed, 0.25..=500.0).logarithmic(true).suffix("×").max_decimals(2));
+            ui.separator();
+            ui.label(format!("{}:{:02} / {}:{:02}", (s.t / 60.0) as i64, (s.t % 60.0) as i64, (s.total / 60.0) as i64, (s.total % 60.0) as i64));
+        });
+        let mut tt = s.t;
+        ui.spacing_mut().slider_width = ui.available_width() - 20.0;
+        if ui.add(egui::Slider::new(&mut tt, 0.0..=s.total.max(0.001)).show_value(false)).changed() {
+            s.playing = false;
+            if tt < s.t {
+                rebuild_to = Some(tt);
+            } else {
+                s.t = tt;
+            }
+        }
+        if let Some(t) = rebuild_to {
+            let playing = s.playing;
+            self.build_sim();
+            if let Some(s2) = self.sim.as_mut() {
+                s2.t = t;
+                s2.playing = playing;
+            }
+        }
+        // Material abtragen und Textur erneuern
+        if let Some(s) = self.sim.as_mut() {
+            s.hm.advance(&s.segs, s.t);
+            if s.hm.dirty || s.tex.is_none() {
+                let hm = &s.hm;
+                let mut img = egui::ColorImage::new([hm.nx, hm.ny], vec![Color32::TRANSPARENT; hm.nx * hm.ny]);
+                let span = (hm.top - hm.bottom).max(0.01) as f32;
+                for j in 0..hm.ny {
+                    let row = hm.ny - 1 - j;
+                    for i in 0..hm.nx {
+                        let h = hm.h[j * hm.nx + i];
+                        let f = ((hm.top as f32 - h) / span).clamp(0.0, 1.0);
+                        let col = if f < 1e-4 {
+                            Color32::from_rgb(196, 168, 120)
+                        } else {
+                            let l = 1.0 - 0.75 * f;
+                            Color32::from_rgb((120.0 * l) as u8 + 20, (170.0 * l) as u8 + 20, (230.0 * l) as u8 + 25)
+                        };
+                        img.pixels[row * hm.nx + i] = col;
+                    }
+                }
+                match s.tex.as_mut() {
+                    Some(t) => t.set(img, egui::TextureOptions::LINEAR),
+                    None => s.tex = Some(ui.ctx().load_texture("hm", img, egui::TextureOptions::LINEAR)),
+                }
+                s.hm.dirty = false;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ Zeichnen
+
+    fn draw_grid(&self, painter: &egui::Painter, rect: Rect, v: &View) {
+        painter.rect_filled(rect, 0.0, Color32::from_rgb(24, 26, 30));
+        if !v.d3 {
+            // Raster mit passender Teilung
+            let mut step = 1.0;
+            while step * v.s < 25.0 {
+                step *= 10.0;
+            }
+            let tl = v.to_world(rect, rect.left_top());
+            let br = v.to_world(rect, rect.right_bottom());
+            let col = Color32::from_rgb(36, 39, 45);
+            let mut x = (tl.x / step).floor() * step;
+            let mut n = 0;
+            while x <= br.x && n < 400 {
+                let a = v.to_screen(rect, x, tl.y, 0.0);
+                painter.line_segment([Pos2::new(a.x, rect.top()), Pos2::new(a.x, rect.bottom())], Stroke::new(1.0f32, col));
+                x += step;
+                n += 1;
+            }
+            let mut y = (br.y / step).floor() * step;
+            n = 0;
+            while y <= tl.y && n < 400 {
+                let a = v.to_screen(rect, tl.x, y, 0.0);
+                painter.line_segment([Pos2::new(rect.left(), a.y), Pos2::new(rect.right(), a.y)], Stroke::new(1.0f32, col));
+                y += step;
+                n += 1;
+            }
+            painter.text(rect.left_bottom() + Vec2::new(6.0, -6.0), egui::Align2::LEFT_BOTTOM, format!("Raster {} mm", fmt_num(step)), egui::FontId::proportional(11.0), Color32::GRAY);
+        }
+        // Achsen am Werkstück-Nullpunkt
+        let (zp, dz) = self.project.zero_xyz();
+        let z0 = -dz;
+        let o = v.to_screen(rect, zp.x, zp.y, z0);
+        let l = (40.0 / v.s).max(1.0);
+        painter.line_segment([o, v.to_screen(rect, zp.x + l, zp.y, z0)], Stroke::new(2.0f32, Color32::from_rgb(220, 70, 70)));
+        painter.line_segment([o, v.to_screen(rect, zp.x, zp.y + l, z0)], Stroke::new(2.0f32, Color32::from_rgb(70, 200, 90)));
+        if v.d3 {
+            painter.line_segment([o, v.to_screen(rect, zp.x, zp.y, z0 + l)], Stroke::new(2.0f32, Color32::from_rgb(80, 130, 255)));
+        }
+        // Nullpunkt-Symbol (Kreis mit zwei gefüllten Vierteln)
+        let rr = 7.0f32;
+        painter.circle_filled(o, rr, Color32::from_gray(235));
+        for a0 in [0.0f32, std::f32::consts::PI] {
+            let mut pts = vec![o];
+            for k in 0..=8 {
+                let a = a0 + k as f32 / 8.0 * std::f32::consts::FRAC_PI_2;
+                pts.push(Pos2::new(o.x + rr * a.cos(), o.y + rr * a.sin()));
+            }
+            painter.add(Shape::convex_polygon(pts, Color32::from_gray(30), Stroke::NONE));
+        }
+        painter.circle_stroke(o, rr, Stroke::new(1.2f32, Color32::from_gray(30)));
+        painter.text(o + Vec2::new(10.0, 8.0), egui::Align2::LEFT_TOP, if self.project.zero.bottom { "X0 Y0 · Z0 unten" } else { "X0 Y0" }, egui::FontId::proportional(11.0), Color32::from_gray(200));
+    }
+
+    fn draw_runs(&self, painter: &egui::Painter, rect: Rect, v: &View, runs: &[PolyRun], done_line: Option<usize>) {
+        let ops = &self.project.ops;
+        // Fräserbreite
+        if self.show_width && !v.d3 && done_line.is_none() {
+            for r in runs.iter().filter(|r| !r.rapid) {
+                let Some(oi) = r.op else { continue };
+                let Some(op) = ops.get(oi) else { continue };
+                let d = self.project.tool(op.tool_id).map_or(1.0, |t| t.diameter);
+                let w = (d * v.s) as f32;
+                let pts: Vec<Pos2> = r.pts.iter().map(|p| v.p(rect, *p)).collect();
+                painter.add(Shape::line(pts, Stroke::new(w, c32a(op.kind.color(), 28))));
+            }
+        }
+        for r in runs {
+            let pts: Vec<Pos2> = r.pts.iter().map(|p| v.p(rect, *p)).collect();
+            if r.rapid {
+                if self.show_rapids {
+                    painter.extend(Shape::dashed_line(&pts, Stroke::new(1.0f32, Color32::from_rgb(200, 80, 80)), 4.0, 4.0));
+                }
+            } else {
+                let col = match (done_line, r.op.and_then(|o| ops.get(o))) {
+                    (Some(dl), _) => {
+                        if r.line <= dl {
+                            Color32::from_rgb(90, 220, 120)
+                        } else {
+                            Color32::from_rgb(110, 160, 230)
+                        }
+                    }
+                    (None, Some(op)) => c32(op.kind.color()),
+                    _ => Color32::LIGHT_BLUE,
+                };
+                painter.add(Shape::line(pts, Stroke::new(1.2f32, col)));
+            }
+        }
+    }
+
+    fn cam_canvas(&mut self, ui: &mut egui::Ui) {
+        let (resp, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
+        let rect = resp.rect;
+        if !self.view.fitted {
+            let mut bb = BBox::empty();
+            for c in &self.project.contours {
+                for p in &c.pts {
+                    bb.add(*p);
+                }
+            }
+            if bb.is_valid() {
+                self.view.fit(bb, rect);
+            } else {
+                self.view.fitted = true;
+            }
+            if let Some((x, y, f)) = self.demo_zoom.take() {
+                self.view.c = P::new(x, y);
+                self.view.s *= f;
+            }
+        }
+        // Eingaben
+        if resp.hovered() {
+            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+            if scroll != 0.0 {
+                if let Some(pos) = resp.hover_pos() {
+                    self.view.zoom_at(rect, pos, (scroll as f64 * 0.0025).exp());
+                }
+            }
+        }
+        if resp.dragged_by(egui::PointerButton::Secondary) || resp.dragged_by(egui::PointerButton::Middle) {
+            self.view.pan(resp.drag_delta());
+        }
+        let shift = ui.input(|i| i.modifiers.shift || i.modifiers.ctrl || i.modifiers.command);
+        if self.view.d3 {
+            if resp.dragged_by(egui::PointerButton::Primary) {
+                let d = resp.drag_delta();
+                self.view.yaw -= d.x as f64 * 0.01;
+                self.view.tilt = (self.view.tilt + d.y as f64 * 0.01).clamp(0.0, std::f64::consts::FRAC_PI_2);
+            }
+        } else {
+            if resp.drag_started_by(egui::PointerButton::Primary) {
+                self.box_start = resp.interact_pointer_pos();
+            }
+            if resp.drag_stopped_by(egui::PointerButton::Primary) {
+                if let (Some(a), Some(b)) = (self.box_start.take(), resp.interact_pointer_pos()) {
+                    let wa = self.view.to_world(rect, a);
+                    let wb = self.view.to_world(rect, b);
+                    let (x0, x1) = (wa.x.min(wb.x), wa.x.max(wb.x));
+                    let (y0, y1) = (wa.y.min(wb.y), wa.y.max(wb.y));
+                    if !shift {
+                        self.sel.clear();
+                    }
+                    for (i, c) in self.project.contours.iter().enumerate() {
+                        let b = c.bbox();
+                        if b.min.x >= x0 && b.max.x <= x1 && b.min.y >= y0 && b.max.y <= y1 {
+                            self.sel.insert(i);
+                        }
+                    }
+                }
+            }
+            if resp.clicked() && self.pick_zero {
+                // Nullpunkt: auf Eckpunkte und Kreismitten einrasten
+                if let Some(pos) = resp.interact_pointer_pos() {
+                    let w = self.view.to_world(rect, pos);
+                    let tol = 10.0 / self.view.s;
+                    let mut best: Option<(P, f64)> = None;
+                    for c in &self.project.contours {
+                        let cands: Vec<P> = match c.circle {
+                            Some((cc, _)) => vec![cc],
+                            None => c.pts.clone(),
+                        };
+                        for q in cands {
+                            let d = q.dist(w);
+                            if d < tol && best.map_or(true, |b| d < b.1) {
+                                best = Some((q, d));
+                            }
+                        }
+                    }
+                    let q = best.map(|b| b.0).unwrap_or(w);
+                    self.project.zero.pos = ZeroPos::Punkt;
+                    self.project.zero.pt = q;
+                    self.status = format!("Nullpunkt gesetzt (Zeichnung X {:.2} Y {:.2})", q.x, q.y);
+                }
+                self.pick_zero = false;
+            } else if resp.clicked() && self.pick_start {
+                // Startpunkt: auf die nächste Kontur der Bearbeitung einrasten
+                if let (Some(pos), Some(oi)) = (resp.interact_pointer_pos(), self.sel_op) {
+                    let w = self.view.to_world(rect, pos);
+                    if let Some(op) = self.project.ops.get(oi) {
+                        let mut best: Option<(P, f64)> = None;
+                        for &ci in &op.contours {
+                            let Some(c) = self.project.contours.get(ci) else { continue };
+                            let n = c.pts.len();
+                            let segs = if c.closed { n } else { n.saturating_sub(1) };
+                            for k in 0..segs {
+                                let (a, b) = (c.pts[k], c.pts[(k + 1) % n]);
+                                let ab = b.sub(a);
+                                let l2 = ab.dot(ab);
+                                let t = if l2 > 1e-18 { (w.sub(a).dot(ab) / l2).clamp(0.0, 1.0) } else { 0.0 };
+                                let q = a.lerp(b, t);
+                                let d = q.dist(w);
+                                if best.map_or(true, |bb| d < bb.1) {
+                                    best = Some((q, d));
+                                }
+                            }
+                        }
+                        let q = best.map(|b| b.0).unwrap_or(w);
+                        self.project.ops[oi].start_pt = Some(q);
+                        self.status = format!("Startpunkt gesetzt: X {:.2} Y {:.2}", q.x, q.y);
+                    }
+                }
+                self.pick_start = false;
+            } else if resp.clicked() {
+                if let Some(pos) = resp.interact_pointer_pos() {
+                    let w = self.view.to_world(rect, pos);
+                    let tol = 8.0 / self.view.s;
+                    let mut best: Option<(usize, f64)> = None;
+                    for (i, c) in self.project.contours.iter().enumerate() {
+                        let b = c.bbox();
+                        if w.x < b.min.x - tol || w.x > b.max.x + tol || w.y < b.min.y - tol || w.y > b.max.y + tol {
+                            continue;
+                        }
+                        let n = c.pts.len();
+                        let segs = if c.closed { n } else { n - 1 };
+                        for k in 0..segs {
+                            let d = dist_point_seg(w, c.pts[k], c.pts[(k + 1) % n]);
+                            if d < tol && best.map_or(true, |bb| d < bb.1) {
+                                best = Some((i, d));
+                            }
+                        }
+                    }
+                    match best {
+                        Some((i, _)) => {
+                            if shift {
+                                if !self.sel.remove(&i) {
+                                    self.sel.insert(i);
+                                }
+                            } else {
+                                self.sel.clear();
+                                self.sel.insert(i);
+                                // Bearbeitung zu dieser Kontur anzeigen
+                                if let Some(oi) = self.op_of_contour(i) {
+                                    self.sel_op = Some(oi);
+                                }
+                            }
+                        }
+                        None => {
+                            if !shift {
+                                self.sel.clear();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Zeichnen
+        let v = &self.view;
+        self.draw_grid(&painter, rect, v);
+        let sim_active = self.sim_on && self.sim.is_some();
+        if v.d3 {
+            // 3D auf der Grafikkarte: Werkstück (Höhenfeld) und Fräser mit Tiefenpuffer
+            let mut meshes: Vec<std::sync::Arc<crate::gl3d::MeshData>> = Vec::new();
+            if sim_active {
+                let s = self.sim.as_ref().unwrap();
+                let key = format!("sim|{}|{}|{}", s.hm.done_until.to_bits(), s.hm.nx, s.hm.ny);
+                // beim Abspielen höchstens etwa 8× pro Sekunde neu aufbauen
+                let due = !s.playing || self.hm_mesh_at.elapsed().as_secs_f64() > 0.12 || self.hm_mesh.as_ref().map_or(true, |m| !m.0.starts_with("sim|"));
+                if self.hm_mesh.as_ref().map_or(true, |m| m.0 != key) && due {
+                    let m = heightmap_mesh(&s.hm);
+                    self.hm_mesh = Some((key, std::sync::Arc::new(m)));
+                    self.hm_mesh_at = Instant::now();
+                }
+                meshes.push(self.hm_mesh.as_ref().unwrap().1.clone());
+                if let Some((p, Some(t))) = self.sim_cursor().map(|(k, p)| (p, self.sim.as_ref().unwrap().segs[k].tool.clone())) {
+                    meshes.push(std::sync::Arc::new(mill_tool_mesh(&t, p)));
+                }
+            } else if self.prog.is_some() {
+                // Vorschau: fertiges Werkstück nach allen Bearbeitungen
+                self.ensure_preview_hm();
+                if let Some((pk, hm)) = &self.preview_hm {
+                    let key = format!("pre|{}|{}|{}", pk.len(), hm.done_until.to_bits(), hm.nx);
+                    if self.hm_mesh.as_ref().map_or(true, |m| m.0 != key) {
+                        let m = heightmap_mesh(hm);
+                        self.hm_mesh = Some((key, std::sync::Arc::new(m)));
+                    }
+                    meshes.push(self.hm_mesh.as_ref().unwrap().1.clone());
+                }
+            }
+            let v = &self.view;
+            let cam = crate::view3d::Cam3 { yaw: v.yaw, elev: std::f64::consts::FRAC_PI_2 - v.tilt, s: v.s, c: [v.c.x, v.c.y, v.zc], pan: Vec2::ZERO, fitted: true };
+            crate::gl3d::paint(&painter, rect, &cam, meshes);
+        }
+        let v = &self.view;
+        if sim_active && !v.d3 {
+            let s = self.sim.as_ref().unwrap();
+            if let Some(tex) = &s.tex {
+                let hm = &s.hm;
+                let tl = v.to_screen(rect, hm.x0, hm.y0 + hm.cell * hm.ny as f64, 0.0);
+                let br = v.to_screen(rect, hm.x0 + hm.cell * hm.nx as f64, hm.y0, 0.0);
+                painter.image(tex.id(), Rect::from_min_max(tl, br), Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+            }
+        }
+        let op_sel_contours: BTreeSet<usize> = self.sel_op.and_then(|i| self.project.ops.get(i)).map(|o| o.contours.iter().copied().collect()).unwrap_or_default();
+        for (i, c) in self.project.contours.iter().enumerate() {
+            let mut pts: Vec<Pos2> = c.pts.iter().map(|p| v.to_screen(rect, p.x, p.y, 0.0)).collect();
+            if c.closed {
+                pts.push(pts[0]);
+            }
+            let (w, col) = if self.sel.contains(&i) {
+                (3.0f32, ORANGE)
+            } else if op_sel_contours.contains(&i) {
+                (2.5f32, Color32::WHITE)
+            } else if let Some(oi) = self.op_of_contour(i) {
+                (1.6f32, c32(self.project.ops[oi].kind.color()))
+            } else if c.closed {
+                (1.3f32, Color32::from_rgb(200, 200, 205))
+            } else {
+                (1.3f32, Color32::from_rgb(150, 150, 150))
+            };
+            painter.add(Shape::line(pts, Stroke::new(w, col)));
+        }
+        if sim_active {
+            let s = self.sim.as_ref().unwrap();
+            let mut cur: Option<(P3, Option<Tool>)> = None;
+            for sg in &s.segs {
+                if sg.t0 > s.t {
+                    break;
+                }
+                let f = if sg.dur > 0.0 { ((s.t - sg.t0) / sg.dur).clamp(0.0, 1.0) } else { 1.0 };
+                let b = P3::new(sg.a.x + (sg.b.x - sg.a.x) * f, sg.a.y + (sg.b.y - sg.a.y) * f, sg.a.z + (sg.b.z - sg.a.z) * f);
+                let col = if sg.rapid { Color32::from_rgba_unmultiplied(220, 80, 80, 110) } else { Color32::from_rgba_unmultiplied(255, 255, 255, 70) };
+                if !v.d3 || self.paths3d {
+                    painter.line_segment([v.p(rect, sg.a), v.p(rect, b)], Stroke::new(1.0f32, col));
+                }
+                cur = Some((b, sg.tool.clone()));
+            }
+            if let Some((p, tool)) = cur {
+                let d = tool.as_ref().map(|t| t.diameter).unwrap_or(3.0);
+                let c = v.p(rect, p);
+                if !v.d3 {
+                    painter.circle(c, ((d / 2.0) * v.s) as f32, Color32::from_rgba_unmultiplied(240, 200, 60, 90), Stroke::new(2.0f32, Color32::from_rgb(255, 220, 90)));
+                }
+                painter.text(rect.left_top() + Vec2::new(8.0, 24.0), egui::Align2::LEFT_TOP, {
+                    let (zp, dz) = self.project.zero_xyz();
+                    format!("X {:>8.3}  Y {:>8.3}  Z {:>8.3}   {}", p.x - zp.x, p.y - zp.y, p.z + dz, tool.map(|t| t.label()).unwrap_or_default())
+                }, egui::FontId::monospace(13.0), Color32::WHITE);
+            }
+        } else if let Some(p) = self.prog.as_ref().filter(|_| !v.d3 || self.paths3d) {
+            self.draw_runs(&painter, rect, v, &p.runs, None);
+        }
+        if let (Some(a), Some(b)) = (self.box_start, resp.interact_pointer_pos()) {
+            if resp.dragged_by(egui::PointerButton::Primary) && !v.d3 {
+                let r = Rect::from_two_pos(a, b);
+                painter.rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(255, 150, 30, 25));
+                painter.rect_stroke(r, 0.0, Stroke::new(1.0f32, ORANGE), egui::StrokeKind::Middle);
+            }
+        }
+        if self.area.enabled {
+            // Arbeitsbereich: mit bekanntem Nullpunkt an der echten Lage, sonst an der linken vorderen Ecke des Programms
+            let a = &self.area;
+            let bb = self.prog.as_ref().map(|p| p.bbox).filter(|b| b.is_valid());
+            let zo = self.project.zero_xyz().0;
+            let (x0, y0, known) = match (a.zero, bb) {
+                (Some(z), _) => (zo.x - z.x, zo.y - z.y, true),
+                (None, Some(b)) => (b.min.x, b.min.y, false),
+                (None, None) => (0.0, 0.0, false),
+            };
+            let bad = self.prog.as_ref().map_or(false, |p| p.warnings.iter().any(|w| w.starts_with("Arbeitsbereich")));
+            let col = if bad { Color32::from_rgb(255, 90, 80) } else { Color32::from_rgb(140, 150, 165) };
+            let cs = [(x0, y0), (x0 + a.x, y0), (x0 + a.x, y0 + a.y), (x0, y0 + a.y)].map(|(x, y)| v.to_screen(rect, x, y, 0.0));
+            for k in 0..4 {
+                painter.extend(Shape::dashed_line(&[cs[k], cs[(k + 1) % 4]], Stroke::new(1.2f32, col), 8.0, 5.0));
+            }
+            let lbl = format!("Arbeitsbereich {} × {} mm{}", fmt_mm(a.x), fmt_mm(a.y), if known { "" } else { " (Lage des Nullpunkts nicht eingestellt)" });
+            // Beschriftung immer im sichtbaren Bereich
+            let lp = Pos2::new((cs[3].x + 4.0).clamp(rect.left() + 4.0, rect.right() - 300.0), (cs[3].y + 4.0).clamp(rect.top() + 24.0, rect.bottom() - 40.0));
+            painter.text(lp, egui::Align2::LEFT_TOP, lbl, egui::FontId::proportional(12.0), col);
+        }
+        if let Some(sp) = self.sel_op.and_then(|i| self.project.ops.get(i)).and_then(|o| o.start_pt) {
+            let c = v.to_screen(rect, sp.x, sp.y, 0.0);
+            painter.circle(c, 6.0, Color32::from_rgb(60, 200, 90), Stroke::new(1.5f32, Color32::WHITE));
+            painter.text(c + Vec2::new(9.0, -9.0), egui::Align2::LEFT_BOTTOM, "Start", egui::FontId::proportional(12.0), Color32::from_rgb(120, 230, 140));
+        }
+        if self.pick_zero {
+            painter.text(rect.center_top() + Vec2::new(0.0, 26.0), egui::Align2::CENTER_TOP, "Nullpunkt: in die Zeichnung klicken – rastet auf Ecken und Kreismitten ein (Esc = abbrechen)", egui::FontId::proportional(15.0), Color32::from_rgb(120, 230, 140));
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.pick_zero = false;
+            }
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+        }
+        if self.pick_start {
+            painter.text(rect.center_top() + Vec2::new(0.0, 26.0), egui::Align2::CENTER_TOP, "Startpunkt: auf die Kontur klicken (Esc = abbrechen)", egui::FontId::proportional(15.0), Color32::from_rgb(120, 230, 140));
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.pick_start = false;
+            }
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+        }
+        if let Some(pos) = resp.hover_pos() {
+            if !v.d3 {
+                let w = v.to_world(rect, pos);
+                painter.text(rect.right_bottom() + Vec2::new(-8.0, -6.0), egui::Align2::RIGHT_BOTTOM, {
+                    let (zp, _) = self.project.zero_xyz();
+                    format!("X {:.2}  Y {:.2}", w.x - zp.x, w.y - zp.y)
+                }, egui::FontId::monospace(12.0), Color32::GRAY);
+            }
+        }
+        if self.project.contours.is_empty() {
+            painter.text(rect.center(), egui::Align2::CENTER_CENTER, "DXF-Datei hier hineinziehen\noder links „DXF öffnen“", egui::FontId::proportional(20.0), Color32::from_gray(120));
+        }
+        let hint = if v.d3 { "3D: Links drehen · Rechts/Mitte verschieben · Rad zoomen" } else { "Klick wählen · Shift/Strg+Klick mehrere · Rahmen ziehen · Rechts/Mitte verschieben · Rad zoomen · F einpassen" };
+        painter.text(rect.left_top() + Vec2::new(8.0, 6.0), egui::Align2::LEFT_TOP, hint, egui::FontId::proportional(11.5), Color32::from_gray(140));
+    }
+
+    // ------------------------------------------------------------------ CAM-Panels
+
+    /// Ribbon wie beim Drehen: große Knöpfe mit Symbolen, in Gruppen
+    fn ribbon(&mut self, ui: &mut egui::Ui) {
+        let group = |ui: &mut egui::Ui, title: &str, add: &mut dyn FnMut(&mut egui::Ui)| {
+            egui::Frame::new().stroke(Stroke::new(1.0f32, Color32::from_rgb(52, 56, 64))).corner_radius(6.0).inner_margin(egui::Margin::symmetric(4, 2)).show(ui, |ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    let row = ui.horizontal(|ui| add(ui)).response.rect;
+                    ui.add_sized([row.width(), 13.0], egui::Label::new(RichText::new(title).size(10.5).color(Color32::from_gray(135))));
+                });
+            });
+        };
+        let neutral = Color32::from_rgb(200, 210, 225);
+        let has_sel = !self.sel.is_empty();
+        let mut add: Option<OpKind> = None;
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            group(ui, "Zeichnung", &mut |ui| {
+                if big_button(ui, Icon::Dxf, "DXF öffnen", neutral, true, false).on_hover_text("DXF-Zeichnung laden (oder ins Fenster ziehen). Maße in mm, der Nullpunkt der Zeichnung ist der Werkstücknullpunkt.").clicked() {
+                    self.open_dxf_dialog();
+                }
+                if big_button(ui, Icon::Sketch, "Skizze", Color32::from_rgb(255, 200, 90), true, false).on_hover_text("Frästeil selbst zeichnen – dieselbe Skizze wie beim Drehen: Linien, Bögen, Kreise, Rechtecke, Bemaßung, Beziehungen. Erneut klicken bearbeitet die vorhandene Skizze.").clicked() {
+                    self.sketch_req = true;
+                }
+                if big_button(ui, Icon::Circle, "Kreis", neutral, true, false).on_hover_text("Kreis per Koordinaten einfügen – z. B. für Bohrungen oder Gewinde").clicked() {
+                    self.dialog = Some(Dialog::Kreis { x: 0.0, y: 0.0, d: 10.0 });
+                }
+                if big_button(ui, Icon::Rect, "Rechteck", neutral, true, false).on_hover_text("Rechteck per Koordinaten einfügen – z. B. Außenkontur einer Platte").clicked() {
+                    self.dialog = Some(Dialog::Rechteck { x: 0.0, y: 0.0, w: 50.0, h: 30.0 });
+                }
+            });
+            let n = self.project.contours.len();
+            group(ui, "Auswahl", &mut |ui| {
+                if big_button(ui, Icon::SelAll, "Alle", neutral, n > 0, false).on_hover_text("Alle Konturen wählen (Strg+A). Esc hebt die Auswahl auf.").clicked() {
+                    self.sel = (0..n).collect();
+                }
+                if big_button(ui, Icon::SameCircles, "Gleiche Kreise", neutral, has_sel, false).on_hover_text("Alle Kreise mit dem gleichen Durchmesser wie die gewählten dazunehmen – praktisch für Bohrbilder").clicked() {
+                    let dias: Vec<f64> = self.sel.iter().filter_map(|&i| self.project.contours[i].circle.map(|c| c.1)).collect();
+                    for (i, c) in self.project.contours.iter().enumerate() {
+                        if let Some((_, r)) = c.circle {
+                            if dias.iter().any(|d| (d - r).abs() < 0.005) {
+                                self.sel.insert(i);
+                            }
+                        }
+                    }
+                }
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    if ui.add_enabled(n > 0, egui::Button::new("Innere").min_size(Vec2::new(62.0, 18.0))).on_hover_text("Alle Konturen, die in einer anderen liegen (Löcher, Taschen)").clicked() {
+                        self.sel = self.project.contours.iter().enumerate().filter(|(_, c)| c.depth % 2 == 1).map(|(i, _)| i).collect();
+                    }
+                    if ui.add_enabled(n > 0, egui::Button::new("Äußere").min_size(Vec2::new(62.0, 18.0))).on_hover_text("Alle äußeren geschlossenen Konturen").clicked() {
+                        self.sel = self.project.contours.iter().enumerate().filter(|(_, c)| c.closed && c.depth % 2 == 0).map(|(i, _)| i).collect();
+                    }
+                    if ui.add_enabled(has_sel, egui::Button::new("Keine").min_size(Vec2::new(62.0, 18.0))).clicked() {
+                        self.sel.clear();
+                    }
+                });
+            });
+            group(ui, "Fräsen", &mut |ui| {
+                for k in [OpKind::KonturAussen, OpKind::KonturInnen, OpKind::Tasche, OpKind::AufLinie, OpKind::Fase] {
+                    if big_button(ui, op_icon(k), short_label(k), c32(k.color()), has_sel, false).on_hover_text(format!("{}\n\n{}", k.help(), if has_sel { "" } else { "Zuerst Konturen in der Zeichnung anklicken." })).clicked() {
+                        add = Some(k);
+                    }
+                }
+            });
+            group(ui, "Bohren / Gewinde", &mut |ui| {
+                for k in [OpKind::Bohren, OpKind::Kreistasche, OpKind::GewindeInnen, OpKind::GewindeAussen] {
+                    if big_button(ui, op_icon(k), short_label(k), c32(k.color()), has_sel, false).on_hover_text(format!("{}\n\n{}", k.help(), if has_sel { "" } else { "Zuerst Kreise in der Zeichnung anklicken." })).clicked() {
+                        add = Some(k);
+                    }
+                }
+            });
+            group(ui, "Ansicht", &mut |ui| {
+                if big_button(ui, Icon::Cube, "3D", neutral, true, self.view.d3).on_hover_text("Gedrehte 3D-Ansicht – mit der linken Maustaste drehen").clicked() {
+                    self.view.d3 = !self.view.d3;
+                }
+                if big_button(ui, Icon::Width, "Fräserbreite", neutral, true, self.show_width).on_hover_text("Bahnen in voller Fräserbreite zeigen").clicked() {
+                    self.show_width = !self.show_width;
+                }
+                if big_button(ui, Icon::Zero, "Nullpunkt", neutral, true, self.zero_open).on_hover_text(format!("Werkstück-Nullpunkt X0 Y0 Z0 setzen – jetzt: {}{}", self.project.zero.pos.label(), if self.project.zero.bottom { ", Z0 unten" } else { ", Z0 oben" })).clicked() {
+                    self.zero_open = !self.zero_open;
+                }
+            });
+            let has = !self.project.ops.is_empty();
+            group(ui, "Programm", &mut |ui| {
+                if big_button(ui, Icon::GCode, "G-Code speichern", neutral, has, false).on_hover_text("G-Code-Datei schreiben – für grblHAL oder das Estlcam-Steuerprogramm (⚙ Einstellungen)").clicked() {
+                    self.export_gcode();
+                }
+                if big_button(ui, Icon::Machine, "An Maschine", neutral, has, false).on_hover_text("Programm in den eingebauten grblHAL-Sender laden (Reiter Steuerung)").clicked() {
+                    self.send_to_machine();
+                }
+            });
+        });
+        ui.add_space(2.0);
+        if let Some(k) = add {
+            self.add_op(k);
+        }
+    }
+
+    /// Linke Seite: Projekt und Bearbeitungsbaum wie beim Drehen
+    fn left_panel(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(4.0);
+        let name = if self.project.source_name.is_empty() { "Neues Frästeil".to_string() } else { self.project.source_name.clone() };
+        ui.horizontal(|ui| {
+            let (r, _) = ui.allocate_exact_size(Vec2::new(22.0, 18.0), Sense::hover());
+            paint(ui.painter(), r, Icon::Pocket, ORANGE);
+            ui.label(RichText::new(name).strong().size(15.0));
+        });
+        let n = self.project.contours.len();
+        ui.label(RichText::new(format!("{} Konturen · {} gewählt", n, self.sel.len())).small().color(Color32::GRAY));
+        if self.sel.len() == 1 {
+            let c = &self.project.contours[*self.sel.iter().next().unwrap()];
+            ui.label(RichText::new(c.describe()).small().color(ORANGE));
+        }
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Bearbeitungen").strong());
+            if let Some(p) = &self.prog {
+                let t = p.time_min;
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(RichText::new(format!("{}:{:02} min", t.floor() as i64, ((t - t.floor()) * 60.0).round() as i64)).small().color(Color32::GRAY)).on_hover_text("Geschätzte Laufzeit");
+                });
+            }
+        });
+        if self.project.ops.len() > 1 {
+            if ui.small_button("Reihenfolge automatisch").on_hover_text("Wie Estlcam: Gravuren → Bohrungen → Gewinde innen → Taschen → Innenkonturen → Außengewinde → Außenkonturen (zuletzt, damit das Teil bis zum Schluss fest ist). Innerhalb einer Gruppe nach Werkzeug sortiert.").clicked() {
+                self.auto_order();
+            }
+        }
+        ui.separator();
+        let mut action: Option<(usize, i32)> = None; // (index, -1 hoch, +1 runter, 0 löschen)
+        let mut select: Option<usize> = None;
+        let tools = self.project.tools.clone();
+        for (i, op) in self.project.ops.iter_mut().enumerate() {
+            let selected = self.sel_op == Some(i);
+            let fr = egui::Frame::new()
+                .fill(if selected { Color32::from_rgb(28, 60, 90) } else { Color32::TRANSPARENT })
+                .corner_radius(4.0)
+                .inner_margin(egui::Margin::symmetric(2, 1));
+            fr.show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut op.enabled, "").on_hover_text("Bearbeitung ein/aus");
+                    let (r, _) = ui.allocate_exact_size(Vec2::new(26.0, 20.0), Sense::hover());
+                    paint(ui.painter(), r, op_icon(op.kind), if op.enabled { c32(op.kind.color()) } else { Color32::GRAY });
+                    let tn = tools.iter().find(|t| t.id == op.tool_id).map(|t| format!("T{} Ø{}", t.id, fmt_mm(t.diameter))).unwrap_or_else(|| format!("T{} fehlt", op.tool_id));
+                    let txt = RichText::new(format!("{}  ·  {}", op.name, tn)).color(if op.enabled { ui.visuals().text_color() } else { Color32::GRAY });
+                    let resp = ui.add(egui::Label::new(txt).sense(Sense::click()).truncate());
+                    if resp.clicked() {
+                        select = Some(i);
+                    }
+                    resp.on_hover_text(format!("{} · {} Kontur(en) · Tiefe {} mm", op.kind.label(), op.contours.len(), fmt_mm(op.depth)));
+                    if selected {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("✖").on_hover_text("Löschen (Entf)").clicked() {
+                                action = Some((i, 0));
+                            }
+                            if ui.small_button("⏷").on_hover_text("Nach unten").clicked() {
+                                action = Some((i, 1));
+                            }
+                            if ui.small_button("⏶").on_hover_text("Nach oben").clicked() {
+                                action = Some((i, -1));
+                            }
+                        });
+                    }
+                });
+            });
+        }
+        if let Some(i) = select {
+            self.sel_op = Some(i);
+            self.sel = self.project.ops[i].contours.iter().copied().collect();
+            self.tab = RightTab::Bearbeitung;
+        }
+        if let Some((i, a)) = action {
+            self.op_action(i, a);
+        }
+        if self.project.ops.is_empty() {
+            ui.label(RichText::new(if n == 0 { "DXF öffnen oder Kreis/Rechteck einfügen, dann Konturen anklicken und oben eine Bearbeitung wählen." } else { "Konturen anklicken, dann oben eine Bearbeitung wählen." }).italics().small().color(Color32::GRAY));
+        }
+        // Fehler und Hinweise
+        if let Some(p) = &self.prog {
+            ui.add_space(8.0);
+            for e in &p.errors {
+                ui.label(RichText::new(format!("⛔ {}", e)).color(Color32::from_rgb(255, 90, 90)));
+            }
+            if !p.warnings.is_empty() {
+                let h = ui.add(egui::Label::new(RichText::new(format!("{} ⚠ {} Hinweise", if self.show_msgs { "▾" } else { "▸" }, p.warnings.len())).color(Color32::from_rgb(240, 200, 80))).sense(Sense::click()));
+                if h.clicked() {
+                    self.show_msgs = !self.show_msgs;
+                }
+                if self.show_msgs {
+                    for w in &p.warnings {
+                        ui.label(RichText::new(format!("• {}", w)).small().color(Color32::from_rgb(240, 200, 80)));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Skizze aus dem Skizzen-Editor übernehmen: ihre Konturen ersetzen die bisherigen Skizzen-Konturen,
+    /// Bearbeitungen behalten ihre Konturen (gleiche Lage und Größe werden wiedererkannt)
+    pub fn project_sketch(&self) -> Option<crate::sketch::Sketch> {
+        self.project.sketch.clone()
+    }
+
+    pub fn apply_sketch(&mut self, sk: crate::sketch::Sketch) {
+        let new_cs = crate::fraes::model::contours_from_sketch(&sk);
+        let old = std::mem::take(&mut self.project.contours);
+        let mut map: Vec<Option<usize>> = vec![None; old.len()];
+        let mut cs: Vec<Contour> = Vec::new();
+        for (i, c) in old.iter().enumerate() {
+            if !c.from_sketch {
+                map[i] = Some(cs.len());
+                cs.push(c.clone());
+            }
+        }
+        let first_new = cs.len();
+        cs.extend(new_cs);
+        let same = |a: &Contour, b: &Contour| {
+            let (ba, bb) = (a.bbox(), b.bbox());
+            a.closed == b.closed && ba.min.dist(bb.min) < 1e-3 && ba.max.dist(bb.max) < 1e-3 && (area(&a.pts).abs() - area(&b.pts).abs()).abs() < 0.05 * area(&a.pts).abs().max(0.01)
+        };
+        for (i, c) in old.iter().enumerate().filter(|(_, c)| c.from_sketch) {
+            map[i] = (first_new..cs.len()).find(|&j| same(c, &cs[j]));
+        }
+        analyze_nesting(&mut cs);
+        for op in self.project.ops.iter_mut() {
+            op.contours = op.contours.iter().filter_map(|&k| map.get(k).copied().flatten()).collect();
+        }
+        let n_new = cs.len() - first_new;
+        self.project.contours = cs;
+        self.project.sketch = Some(sk);
+        if self.project.source_name.is_empty() {
+            self.project.source_name = "Skizze".into();
+        }
+        self.sel.clear();
+        self.view.fitted = false;
+        self.prog_key.clear();
+        self.status = format!("Skizze übernommen: {} Kontur(en). Jetzt Konturen anklicken und oben eine Bearbeitung wählen.", n_new);
+    }
+
+    fn snapshot(&self) -> String {
+        serde_json::to_string(&self.project).unwrap_or_default()
+    }
+
+    fn restore(&mut self, s: &str) {
+        if let Ok(p) = serde_json::from_str::<Project>(s) {
+            self.project = p;
+            self.committed = s.to_string();
+            self.sim = None;
+            self.sim_on = false;
+            self.prog_key.clear();
+            if self.sel_op.map_or(false, |i| i >= self.project.ops.len()) {
+                self.sel_op = None;
+            }
+            let n = self.project.contours.len();
+            self.sel.retain(|&i| i < n);
+        }
+    }
+
+    fn do_undo(&mut self) {
+        if let Some(s) = self.undo.pop() {
+            let cur = self.snapshot();
+            self.redo.push(cur);
+            self.restore(&s);
+            self.status = "Rückgängig".into();
+        } else {
+            self.status = "Nichts zum Rückgängigmachen".into();
+        }
+    }
+
+    fn do_redo(&mut self) {
+        if let Some(s) = self.redo.pop() {
+            let cur = self.snapshot();
+            self.undo.push(cur);
+            self.restore(&s);
+            self.status = "Wiederholt".into();
+        }
+    }
+
+    /// Änderungen als Rückgängig-Schritt merken, sobald nichts mehr gezogen oder getippt wird
+    fn track_changes(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| !i.events.is_empty() || i.pointer.any_released()) {
+            self.dirty_check = true;
+        }
+        let busy = ctx.input(|i| i.pointer.any_down()) || ctx.wants_keyboard_input();
+        if busy || !self.dirty_check {
+            return;
+        }
+        self.dirty_check = false;
+        let now = self.snapshot();
+        if self.committed.is_empty() {
+            self.committed = now;
+            return;
+        }
+        if now != self.committed {
+            let old = std::mem::replace(&mut self.committed, now);
+            self.undo.push(old);
+            if self.undo.len() > 100 {
+                self.undo.remove(0);
+            }
+            self.redo.clear();
+        }
+    }
+
+    fn op_action(&mut self, i: usize, a: i32) {
+        let ops = &mut self.project.ops;
+        if i >= ops.len() {
+            return;
+        }
+        match a {
+            0 => {
+                ops.remove(i);
+                self.sel_op = None;
+            }
+            -1 if i > 0 => {
+                ops.swap(i, i - 1);
+                self.sel_op = Some(i - 1);
+            }
+            1 if i + 1 < ops.len() => {
+                ops.swap(i, i + 1);
+                self.sel_op = Some(i + 1);
+            }
+            _ => {}
+        }
+    }
+
+    /// Werkstück-Nullpunkt wählen: 9 Lagen am Teil, wie Zeichnung, Punkt anklicken; Z0 oben/unten
+    fn zero_editor(&mut self, ui: &mut egui::Ui) {
+        let z = &mut self.project.zero;
+        ui.label(RichText::new("X0 Y0 am Teil – auf einen Punkt klicken:").small().color(Color32::GRAY));
+        // Teil als Rechteck mit 9 Klickpunkten
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(190.0, 132.0), Sense::hover());
+        let part = Rect::from_min_max(rect.min + Vec2::new(16.0, 14.0), rect.max - Vec2::new(16.0, 30.0));
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(part, 3.0, Color32::from_rgb(70, 64, 52));
+        painter.rect_stroke(part, 3.0, Stroke::new(1.0f32, Color32::from_rgb(200, 180, 140)), egui::StrokeKind::Middle);
+        painter.text(part.center_bottom() + Vec2::new(0.0, 20.0), egui::Align2::CENTER_CENTER, "vorne (Bediener)", egui::FontId::proportional(10.0), Color32::GRAY);
+        for (r, row) in ZeroPos::GRID.iter().enumerate() {
+            for (c, pos) in row.iter().enumerate() {
+                let pt = Pos2::new(part.left() + part.width() * c as f32 / 2.0, part.top() + part.height() * r as f32 / 2.0);
+                let hit = Rect::from_center_size(pt, Vec2::splat(18.0));
+                let resp = ui.interact(hit, ui.id().with(("zp", r, c)), Sense::click()).on_hover_text(pos.label());
+                let sel = z.pos == *pos;
+                let fill = if sel { Color32::from_rgb(60, 200, 90) } else if resp.hovered() { Color32::from_gray(200) } else { Color32::from_gray(120) };
+                painter.circle_filled(pt, if sel { 7.0 } else { 5.0 }, fill);
+                if resp.clicked() {
+                    z.pos = *pos;
+                    self.pick_zero = false;
+                }
+            }
+        }
+        ui.horizontal(|ui| {
+            if ui.selectable_label(z.pos == ZeroPos::Zeichnung, "wie Zeichnung").on_hover_text("Ursprung der DXF-Datei bzw. der Skizze").clicked() {
+                z.pos = ZeroPos::Zeichnung;
+            }
+            if ui.selectable_label(z.pos == ZeroPos::Punkt || self.pick_zero, "Punkt anklicken …").on_hover_text("Danach in der Zeichnung klicken – rastet auf Ecken und Kreismitten ein (z. B. Mitte einer Bohrung)").clicked() {
+                self.pick_zero = true;
+                self.view.d3 = false;
+            }
+        });
+        ui.label(RichText::new(format!("jetzt: {}", z.pos.label())).strong());
+        ui.separator();
+        ui.label("Z0");
+        ui.horizontal(|ui| {
+            ui.radio_value(&mut z.bottom, false, "Oberkante Werkstück");
+            ui.radio_value(&mut z.bottom, true, "Unterkante (Tisch / Opferplatte)");
+        });
+        let thick = self.project.thickness();
+        let z = &mut self.project.zero;
+        if z.bottom {
+            ui.horizontal(|ui| {
+                ui.label("Materialstärke");
+                ui.add(egui::DragValue::new(&mut z.thickness).speed(0.1).range(0.0..=500.0).suffix(" mm").max_decimals(2));
+                if z.thickness <= 0.0 {
+                    ui.label(RichText::new(format!("0 = tiefste Bearbeitung ({} mm)", fmt_mm(thick))).small().color(Color32::GRAY));
+                }
+            });
+        }
+        let (o, dz) = self.project.zero_xyz();
+        ui.label(RichText::new(format!("Nullpunkt liegt in der Zeichnung bei X {:.2} Y {:.2}{}. Alle Koordinaten im G-Code, in der Simulation und unten rechts beziehen sich darauf.", o.x, o.y, if dz > 0.0 { format!(", Z0 {} mm unter der Oberkante", fmt_mm(dz)) } else { String::new() })).small().color(Color32::GRAY));
+    }
+
+    /// Bearbeitungen in Estlcam-Reihenfolge bringen (stabil, innerhalb einer Gruppe nach Werkzeug)
+    fn auto_order(&mut self) {
+        let rank = |k: OpKind| match k {
+            OpKind::AufLinie => 0,
+            OpKind::Bohren => 1,
+            OpKind::GewindeInnen => 2,
+            OpKind::Tasche => 3,
+            OpKind::KonturInnen => 4,
+            OpKind::Kreistasche => 3,
+            OpKind::Fase => 5,
+            OpKind::GewindeAussen => 5,
+            OpKind::KonturAussen => 6,
+        };
+        let sel = self.sel_op.map(|i| i.min(self.project.ops.len().saturating_sub(1)));
+        let mut idx: Vec<usize> = (0..self.project.ops.len()).collect();
+        // Werkzeug-Reihenfolge = erstes Auftreten in der Liste
+        let first_use = |id: u32, ops: &[Operation]| ops.iter().position(|o| o.tool_id == id).unwrap_or(usize::MAX);
+        let ops = self.project.ops.clone();
+        idx.sort_by_key(|&i| (rank(ops[i].kind), first_use(ops[i].tool_id, &ops), i));
+        self.project.ops = idx.iter().map(|&i| ops[i].clone()).collect();
+        self.sel_op = sel.and_then(|s| idx.iter().position(|&i| i == s));
+        self.status = "Reihenfolge wie Estlcam sortiert".into();
+    }
+
+    fn right_panel(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(4.0);
+        egui::ScrollArea::vertical().id_salt("right").show(ui, |ui| self.op_editor(ui));
+    }
+
+    fn op_editor(&mut self, ui: &mut egui::Ui) {
+        let Some(oi) = self.sel_op.filter(|&i| i < self.project.ops.len()) else {
+            ui.label(RichText::new("Keine Bearbeitung gewählt").strong().size(15.0));
+            ui.add_space(8.0);
+            ui.label(RichText::new("So geht's:").strong());
+            ui.label("1. DXF laden oder Kreis/Rechteck einfügen (Maße in mm, Nullpunkt der Zeichnung = Werkstücknullpunkt, Z0 = Oberfläche)\n2. Konturen anklicken – mehrere mit Umschalt/Strg oder einem Rahmen\n3. Oben eine Bearbeitung wählen\n4. Hier Werkzeug und Tiefe einstellen\n5. G-Code speichern oder an die Maschine");
+            ui.add_space(8.0);
+            ui.label(RichText::new("Werkzeuge und Steuerprogramm (grblHAL / Estlcam) stellst du links unter „Werkzeugliste“ und „Einstellungen → Fräse“ ein.").small().color(Color32::GRAY));
+            return;
+        };
+        let sel_now: Vec<usize> = self.sel.iter().copied().collect();
+        let zero_o_editor = self.project.zero_xyz().0;
+        let Project { ops, tools, contours, .. } = &mut self.project;
+        let op = &mut ops[oi];
+        ui.horizontal(|ui| {
+            let (r, _) = ui.allocate_exact_size(Vec2::new(34.0, 28.0), Sense::hover());
+            paint(ui.painter(), r, op_icon(op.kind), c32(op.kind.color()));
+            ui.label(RichText::new(op.kind.label()).strong().size(16.0).color(c32(op.kind.color())));
+        });
+        ui.horizontal(|ui| {
+            ui.label("Name");
+            ui.text_edit_singleline(&mut op.name);
+        });
+        ui.label(RichText::new(op.kind.help()).small().color(Color32::GRAY));
+        ui.horizontal(|ui| {
+            ui.label(format!("{} Kontur(en)", op.contours.len()));
+            if ui.add_enabled(!sel_now.is_empty(), egui::Button::new("Auswahl übernehmen")).on_hover_text("Die aktuell gewählten Konturen dieser Bearbeitung zuweisen").clicked() {
+                op.contours = sel_now.clone();
+            }
+        });
+        ui.separator();
+
+        let mut tool_changed = false;
+        egui::Grid::new("opgrid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+            ui.label("Werkzeug");
+            let cur = tools.iter().find(|t| t.id == op.tool_id).map(|t| t.label()).unwrap_or("— fehlt —".into());
+            egui::ComboBox::from_id_salt("tool").selected_text(cur).width(190.0).show_ui(ui, |ui| {
+                for t in tools.iter() {
+                    if ui.selectable_value(&mut op.tool_id, t.id, format!("{} ({})", t.label(), t.kind.label())).changed() {
+                        tool_changed = true;
+                    }
+                }
+            });
+            ui.end_row();
+            num(ui, "Oberfläche Z", &mut op.z_top, 0.1, -500.0..=500.0, " mm");
+            let depth_label = match op.kind {
+                OpKind::GewindeInnen | OpKind::GewindeAussen => "Gewindelänge",
+                _ => "Tiefe",
+            };
+            if op.kind == OpKind::Fase {
+                num(ui, "Fasenbreite", &mut op.chamfer, 0.05, 0.01..=50.0, " mm");
+                num(ui, "Spitze tiefer", &mut op.chamfer_extra, 0.05, 0.0..=10.0, " mm");
+            } else {
+                num(ui, depth_label, &mut op.depth, 0.1, 0.0..=500.0, " mm");
+            }
+            if !op.kind.is_thread() && !matches!(op.kind, OpKind::Bohren | OpKind::Fase) {
+                num(ui, "Zustellung (0 = Wkz.)", &mut op.stepdown, 0.05, 0.0..=100.0, " mm");
+            }
+            if matches!(op.kind, OpKind::KonturAussen | OpKind::KonturInnen | OpKind::Tasche | OpKind::GewindeInnen | OpKind::GewindeAussen | OpKind::Kreistasche | OpKind::Fase) {
+                ui.label("Fräsrichtung");
+                ui.horizontal(|ui| {
+                    ui.radio_value(&mut op.climb, true, "Gleichlauf");
+                    ui.radio_value(&mut op.climb, false, "Gegenlauf");
+                });
+                ui.end_row();
+            }
+            if matches!(op.kind, OpKind::KonturAussen | OpKind::KonturInnen | OpKind::Tasche | OpKind::Kreistasche) {
+                num(ui, "Aufmaß", &mut op.allowance, 0.01, -5.0..=20.0, " mm");
+            }
+            if op.kind == OpKind::Bohren {
+                num(ui, "Spanbrechen alle (0=aus)", &mut op.peck, 0.1, 0.0..=100.0, " mm");
+                num(ui, "Verweilzeit unten", &mut op.dwell, 0.1, 0.0..=60.0, " s");
+            }
+        });
+
+        if op.kind == OpKind::Fase {
+            if let Some(t) = tools.iter().find(|t| t.id == op.tool_id) {
+                let info = match crate::fraes::cam::chamfer_geom(op, t) {
+                    Some((o, zt)) => format!("Spitze {} mm tief, Werkzeugmitte {} mm neben der Kante", fmt_mm(zt), fmt_mm(o)),
+                    None => "Werkzeug ohne Spitzenwinkel – Fasenfräser oder Gravierstichel wählen".to_string(),
+                };
+                ui.label(RichText::new(info).small().color(Color32::GRAY));
+            }
+            ui.label(RichText::new("Außenkonturen werden außen angefast, Löcher und Taschen innen (nach der Verschachtelung).").small().color(Color32::GRAY));
+        }
+        let mut pick = false;
+        let zero_o = zero_o_editor;
+        if matches!(op.kind, OpKind::KonturAussen | OpKind::KonturInnen | OpKind::Tasche | OpKind::AufLinie | OpKind::Kreistasche | OpKind::Fase) {
+            ui.separator();
+            ui.label(RichText::new("Strategie").strong());
+            let tool_d = tools.iter().find(|t| t.id == op.tool_id).map(|t| t.diameter).unwrap_or(6.0);
+            egui::Grid::new("strat").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                if op.kind == OpKind::Tasche {
+                    ui.label("Räumstrategie");
+                    egui::ComboBox::from_id_salt("pstrat").selected_text(op.strategy.label()).width(190.0).show_ui(ui, |ui| {
+                        ui.selectable_value(&mut op.strategy, PocketStrategy::Konturparallel, PocketStrategy::Konturparallel.label()).on_hover_text("Bahnen parallel zur Kontur, von innen nach außen – gleichmäßiger Eingriff, immer Gleich- oder Gegenlauf");
+                        ui.selectable_value(&mut op.strategy, PocketStrategy::Zeilen, PocketStrategy::Zeilen.label()).on_hover_text("Zick-Zack-Zeilen unter einem Winkel (Räumwinkel wie in Estlcam), am Ende einmal an der Kontur entlang – schnell bei großen, einfachen Taschen");
+                        ui.selectable_value(&mut op.strategy, PocketStrategy::ZeilenEinseitig, PocketStrategy::ZeilenEinseitig.label()).on_hover_text("Alle Zeilen in derselben Richtung (nur Gleich- bzw. Gegenlauf), dazwischen kurz abheben – gleichmäßigere Oberfläche am Boden, etwas langsamer");
+                        ui.selectable_value(&mut op.strategy, PocketStrategy::Wirbel, PocketStrategy::Wirbel.label()).on_hover_text("Wirbelfräsen in der Tasche: konturparallele Bahnen aus kleinen Kreisen. Wenig Umschlingung, dafür große Zustellung (ganze Schneidenlänge) – für Alu, Stahl und tiefe Taschen.");
+                    });
+                    ui.end_row();
+                    if matches!(op.strategy, PocketStrategy::Zeilen | PocketStrategy::ZeilenEinseitig) {
+                        num(ui, "Räumwinkel", &mut op.line_angle, 1.0, -180.0..=180.0, "°");
+                    }
+                    if op.strategy == PocketStrategy::Wirbel {
+                        let mut w = if op.troch_width > 0.0 { op.troch_width } else { tool_d * 1.6 };
+                        ui.label("Bahnbreite");
+                        if ui.add(egui::DragValue::new(&mut w).speed(0.1).range(0.1..=200.0).suffix(" mm").max_decimals(2)).on_hover_text("Breite, die ein Wirbelgang ausräumt (größer als der Werkzeug-Ø)").changed() {
+                            op.troch_width = w;
+                        }
+                        ui.end_row();
+                        num(ui, "Vorschub je Kreis", &mut op.troch_step, 0.5, 1.0..=100.0, " % Ø");
+                    } else {
+                        num(ui, "Bahnüberlappung", &mut op.stepover_pct, 1.0, 5.0..=95.0, " % Ø");
+                    }
+                    ui.label("Restmaterial");
+                    let cur = if op.rest_tool == 0 { "aus".to_string() } else { tools.iter().find(|t| t.id == op.rest_tool).map(|t| format!("nach {}", t.label())).unwrap_or(format!("nach T{} (fehlt)", op.rest_tool)) };
+                    egui::ComboBox::from_id_salt("rest").selected_text(cur).width(190.0).show_ui(ui, |ui| {
+                        ui.selectable_value(&mut op.rest_tool, 0, "aus – ganze Tasche räumen");
+                        for t in tools.iter().filter(|t| t.diameter > tool_d + 1e-6) {
+                            ui.selectable_value(&mut op.rest_tool, t.id, format!("nur was {} stehen ließ", t.label()));
+                        }
+                    }).response.on_hover_text("Restmaterial wie in großen CAM-Programmen: zuerst die Tasche mit einem großen Fräser, dann diese Tasche mit dem kleinen Fräser nur in den Ecken und engen Stellen, an die der große nicht hinkam.");
+                    ui.end_row();
+                }
+                if op.kind == OpKind::Kreistasche {
+                    num(ui, "Bahnüberlappung", &mut op.stepover_pct, 1.0, 5.0..=95.0, " % Ø");
+                }
+                if (op.kind != OpKind::AufLinie || !op.troch) && op.kind != OpKind::Fase && op.rest_tool == 0 {
+                    ui.label("Eintauchen");
+                    ui.horizontal(|ui| {
+                        ui.radio_value(&mut op.entry, Entry::Senkrecht, "senkrecht");
+                        if op.kind != OpKind::Kreistasche {
+                            ui.radio_value(&mut op.entry, Entry::Rampe, "Rampe");
+                        }
+                        if matches!(op.kind, OpKind::Tasche | OpKind::Kreistasche) {
+                            ui.radio_value(&mut op.entry, Entry::Helix, "Helix");
+                        }
+                    });
+                    ui.end_row();
+                }
+                if !matches!(op.kind, OpKind::Tasche | OpKind::Kreistasche) && op.entry == Entry::Helix {
+                    op.entry = Entry::Rampe;
+                }
+                if op.kind == OpKind::Kreistasche && op.entry == Entry::Rampe {
+                    op.entry = Entry::Helix;
+                }
+                let entry_shown = (op.kind != OpKind::AufLinie || !op.troch) && op.kind != OpKind::Fase && op.rest_tool == 0;
+                if entry_shown && op.entry != Entry::Senkrecht {
+                    num(ui, if op.entry == Entry::Helix { "Helix-Steigung" } else { "Rampenwinkel" }, &mut op.ramp_angle, 0.5, 0.5..=45.0, "°");
+                }
+                if entry_shown && op.entry == Entry::Helix && op.kind == OpKind::Tasche {
+                    num(ui, "Helix-Ø", &mut op.helix_pct, 1.0, 10.0..=95.0, " % Wkz.");
+                }
+            });
+            if matches!(op.kind, OpKind::KonturAussen | OpKind::KonturInnen | OpKind::AufLinie) {
+                ui.checkbox(&mut op.troch, "Wirbelfräsen (trochoidal)").on_hover_text("Das Werkzeug fährt kleine Kreise und schiebt sich dabei vorwärts: breite Nut in voller Tiefe mit wenig Umschlingung – schonend für Werkzeug und Maschine (wie in Estlcam).");
+                if op.troch {
+                    egui::Grid::new("troch").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                        let mut w = if op.troch_width > 0.0 { op.troch_width } else { tool_d * 1.6 };
+                        ui.label("Nutbreite");
+                        if ui.add(egui::DragValue::new(&mut w).speed(0.1).range(0.1..=200.0).suffix(" mm").max_decimals(2)).changed() {
+                            op.troch_width = w;
+                        }
+                        ui.end_row();
+                        num(ui, "Vorschub je Kreis", &mut op.troch_step, 0.5, 1.0..=100.0, " % Ø");
+                    });
+                    ui.label(RichText::new("Zustellung: „Zustellung“ oben oder 0 = ganze Schneidenlänge in einem Durchgang").small().color(Color32::GRAY));
+                }
+            }
+            if matches!(op.kind, OpKind::KonturAussen | OpKind::KonturInnen | OpKind::Tasche | OpKind::Kreistasche) {
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut op.finish_pass, "Schlichtbahn").on_hover_text("Erst mit Schlichtzugabe schruppen, dann die Wand in voller Tiefe (so tief die Schneide reicht) in einem Durchgang schlichten – saubere, gerade Wände.");
+                    if op.finish_pass {
+                        ui.label("Zugabe");
+                        ui.add(egui::DragValue::new(&mut op.finish_allow).speed(0.01).range(0.0..=5.0).suffix(" mm").max_decimals(2));
+                    }
+                });
+                if op.kind != OpKind::Kreistasche {
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut op.corners, "Ecken räumen").on_hover_text("Für Steckverbindungen: In Innenecken fährt das Werkzeug bis in die Ecke, damit der Fräsradius nicht stört und eckige Gegenstücke (Zapfen, Platten, Holzverbindungen) hineinpassen.");
+                        if op.corners {
+                            egui::ComboBox::from_id_salt("cstyle").selected_text(op.corner_style.label()).width(170.0).show_ui(ui, |ui| {
+                                for st in [CornerStyle::Diagonal, CornerStyle::X, CornerStyle::Y, CornerStyle::LangeKante] {
+                                    ui.selectable_value(&mut op.corner_style, st, st.label()).on_hover_text(match st {
+                                        CornerStyle::Diagonal => "Schräg in die Ecke – kleinste Ausbuchtung, sitzt in beiden Wänden",
+                                        CornerStyle::X => "Seitlich in X-Richtung (T-Bone): Ausbuchtung nur in den Wänden quer zu X",
+                                        CornerStyle::Y => "Seitlich in Y-Richtung (T-Bone): Ausbuchtung nur in den Wänden quer zu Y",
+                                        CornerStyle::LangeKante => "Fährt entlang der längeren Wand, die Ausbuchtung sitzt in der kürzeren – die langen Seiten bleiben gerade",
+                                    });
+                                }
+                            });
+                        }
+                    });
+                }
+            }
+            ui.horizontal(|ui| {
+                ui.label("Startpunkt");
+                let txt = match op.start_pt {
+                    Some(p) => format!("X {:.1} Y {:.1}", p.x - zero_o.x, p.y - zero_o.y),
+                    None => "automatisch".to_string(),
+                };
+                ui.label(RichText::new(txt).color(Color32::GRAY));
+                if ui.small_button("setzen").on_hover_text("Danach auf die Kontur klicken").clicked() {
+                    pick = true;
+                }
+                if op.start_pt.is_some() && ui.small_button("auto").clicked() {
+                    op.start_pt = None;
+                }
+            });
+        }
+
+        if matches!(op.kind, OpKind::KonturAussen | OpKind::KonturInnen) {
+            ui.separator();
+            ui.checkbox(&mut op.tabs, "Haltestege");
+            if op.tabs {
+                egui::Grid::new("tabs").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                    ui.label("Anzahl");
+                    ui.add(egui::DragValue::new(&mut op.tab_count).range(1..=50));
+                    ui.end_row();
+                    num(ui, "Breite", &mut op.tab_width, 0.1, 0.1..=100.0, " mm");
+                    num(ui, "Höhe", &mut op.tab_height, 0.05, 0.05..=100.0, " mm");
+                    ui.label("Form");
+                    ui.horizontal(|ui| {
+                        ui.radio_value(&mut op.tab_tri, false, "rechteckig");
+                        ui.radio_value(&mut op.tab_tri, true, "dreieckig (3D)").on_hover_text("Das Werkzeug fährt schräg über den Steg – weniger Ruck, Steg lässt sich leichter heraustrennen");
+                    });
+                    ui.end_row();
+                });
+            }
+        }
+
+        if op.kind.is_thread() {
+            ui.separator();
+            ui.label(RichText::new("Gewinde").strong());
+            let internal = op.kind == OpKind::GewindeInnen;
+            egui::Grid::new("thr").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                ui.label("Größe");
+                egui::ComboBox::from_id_salt("thrsel").selected_text(op.thread.standard.clone()).height(400.0).show_ui(ui, |ui| {
+                    for t in thread::TABLE {
+                        if ui.selectable_label(op.thread.standard == t.name, format!("{}  (P {:.3})", t.name, t.pitch)).clicked() {
+                            op.thread.standard = t.name.to_string();
+                            op.thread.major = t.major;
+                            op.thread.pitch = t.pitch;
+                            op.thread.angle = t.angle;
+                            op.name = format!("{} {}", op.kind.label(), t.name);
+                        }
+                    }
+                    if ui.selectable_label(op.thread.standard == "Benutzerdefiniert", "Benutzerdefiniert").clicked() {
+                        op.thread.standard = "Benutzerdefiniert".into();
+                    }
+                });
+                ui.end_row();
+                let custom = op.thread.standard == "Benutzerdefiniert";
+                ui.add_enabled_ui(custom, |ui| {
+                    ui.label("Nenn-Ø");
+                });
+                ui.add_enabled(custom, egui::DragValue::new(&mut op.thread.major).speed(0.1).range(0.5..=500.0).suffix(" mm"));
+                ui.end_row();
+                ui.label("Steigung");
+                ui.add_enabled(custom, egui::DragValue::new(&mut op.thread.pitch).speed(0.01).range(0.1..=20.0).suffix(" mm"));
+                ui.end_row();
+                ui.label("Flankenwinkel");
+                ui.add_enabled(custom, egui::DragValue::new(&mut op.thread.angle).speed(1.0).range(29.0..=90.0).suffix("°"));
+                ui.end_row();
+                ui.label("Richtung");
+                ui.horizontal(|ui| {
+                    ui.radio_value(&mut op.thread.right_hand, true, "Rechts");
+                    ui.radio_value(&mut op.thread.right_hand, false, "Links");
+                });
+                ui.end_row();
+                ui.label("Radiale Durchgänge");
+                ui.add(egui::DragValue::new(&mut op.thread.passes).range(1..=20));
+                ui.end_row();
+                ui.label("Leerdurchgänge");
+                ui.add(egui::DragValue::new(&mut op.thread.spring_passes).range(0..=5));
+                ui.end_row();
+                num(ui, "Korrektur (+ tiefer)", &mut op.thread.correction, 0.005, -2.0..=2.0, " mm");
+                ui.label("Vorschub");
+                ui.checkbox(&mut op.thread.feed_comp, "an der Schneide");
+                ui.end_row();
+            });
+            if let Some(tool) = tools.iter().find(|t| t.id == op.tool_id) {
+                let c = thread::calc(op, tool, internal);
+                ui.add_space(4.0);
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    if internal {
+                        ui.label(RichText::new(format!("Kernloch vorbohren: Ø {:.2} mm", c.core_drill)).strong());
+                        ui.label(format!("Kern-Ø Mutter D1: {:.3}   Nenn-Ø: {:.3}", c.minor, c.major));
+                    } else {
+                        ui.label(RichText::new(format!("Zapfen-Ø: {:.2} mm (≈ Nenn-Ø − 0,1·P: {:.2})", c.major, c.major - 0.1 * op.thread.pitch)).strong());
+                        ui.label(format!("Kern-Ø Bolzen d3: {:.3}", c.minor));
+                    }
+                    ui.label(format!("Profiltiefe radial: {:.3}   Bahnradius: {:.3}", c.h, c.r_final));
+                    ui.label(format!(
+                        "{}: {} Umdrehung(en) je Durchgang, {} Durchgänge",
+                        if tool.teeth > 1 { format!("Mehrzahn ({} Zähne)", tool.teeth) } else { "Einzahn".to_string() },
+                        c.revolutions,
+                        c.radii.len()
+                    ));
+                    let ccw = internal == op.climb;
+                    let up = ccw == op.thread.right_hand;
+                    ui.label(format!("Bahn: {} , {}", if ccw { "G3 (gegen Uhrzeiger)" } else { "G2 (im Uhrzeiger)" }, if up { "von unten nach oben" } else { "von oben nach unten" }));
+                    for e in &c.errors {
+                        ui.label(RichText::new(format!("⛔ {}", e)).color(Color32::from_rgb(255, 90, 90)));
+                    }
+                    for w in &c.warnings {
+                        ui.label(RichText::new(format!("⚠ {}", w)).color(Color32::from_rgb(240, 200, 80)));
+                    }
+                });
+                if let Some(&ci) = op.contours.first() {
+                    if let Some((_, r)) = contours.get(ci).and_then(|c| c.circle) {
+                        ui.label(RichText::new(format!("Gewählter Kreis: Ø {:.3}", 2.0 * r)).small());
+                    }
+                }
+            }
+        }
+        let _ = tool_changed;
+        if pick {
+            self.pick_start = true;
+            self.view.d3 = false;
+        }
+        let Project { ops, tools, .. } = &mut self.project;
+        let op = &mut ops[oi];
+        ui.separator();
+        if let Some(t) = tools.iter().find(|t| t.id == op.tool_id) {
+            ui.label(RichText::new(format!(
+                "Werkzeugwerte: {} U/min · F {} · Eintauchen {} · Zustellung {} mm",
+                fmt_num(t.rpm),
+                fmt_num(t.feed),
+                fmt_num(t.plunge),
+                fmt_num(t.stepdown)
+            ))
+            .small()
+            .color(Color32::GRAY));
+            // Grenzwerte des Werkzeugs (werden beim Berechnen eingehalten)
+            let mut w = Vec::new();
+            let _ = cam::apply_limits(op, t, &mut w);
+            for x in w {
+                ui.label(RichText::new(format!("⚠ {}", x.split_once(": ").map(|q| q.1).unwrap_or(&x))).small().color(Color32::from_rgb(255, 190, 90)));
+            }
+        }
+    }
+
+    /// Aktuelles Fräsprojekt für die Sicherung
+    pub fn machine_connected(&self) -> bool {
+        self.sender.snapshot().connected
+    }
+
+    pub fn backup_entry(&self) -> Option<(String, Vec<u8>, Option<std::path::PathBuf>)> {
+        if self.project.contours.is_empty() && self.project.ops.is_empty() {
+            return None;
+        }
+        let name = format!("{}.fcam", if self.project.source_name.is_empty() { "fraesteil" } else { &self.project.source_name });
+        serde_json::to_string(&self.project).ok().map(|s| (name, s.into_bytes(), None))
+    }
+
+    pub fn tool_library(&mut self, ui: &mut egui::Ui) {
+        if self.project.tools.is_empty() {
+            self.project.tools.extend(default_tools());
+        }
+        let before = serde_json::to_string(&self.project.tools).unwrap_or_default();
+        self.tool_library_ui(ui);
+        // Werkzeugliste gilt für alle Projekte (wie in Estlcam): jede Änderung gleich speichern
+        if serde_json::to_string(&self.project.tools).unwrap_or_default() != before {
+            if let Err(e) = save_tools(&self.project.tools) {
+                self.status = format!("Werkzeugliste nicht gespeichert: {}", e);
+            }
+        }
+    }
+
+    /// Werkzeuge der gespeicherten Werkzeugliste ergänzen, die im Projekt fehlen
+    fn merge_tool_library(&mut self) {
+        let Some(lib) = load_tools() else { return };
+        let mut added = 0;
+        let mut differ = Vec::new();
+        for t in lib {
+            match self.project.tools.iter().find(|x| x.id == t.id) {
+                None => {
+                    self.project.tools.push(t);
+                    added += 1;
+                }
+                Some(x) if x.name != t.name || x.kind != t.kind || (x.diameter - t.diameter).abs() > 1e-9 => differ.push(format!("T{}", t.id)),
+                _ => {}
+            }
+        }
+        self.project.tools.sort_by_key(|t| t.id);
+        if added > 0 || !differ.is_empty() {
+            self.status = format!(
+                "{}{}{}",
+                self.status,
+                if added > 0 { format!(" · {} Werkzeug(e) aus der Werkzeugliste ergänzt", added) } else { String::new() },
+                if differ.is_empty() { String::new() } else { format!(" · {} im Projekt anders als in der Werkzeugliste (Projekt gilt)", differ.join(", ")) }
+            );
+        }
+    }
+
+    fn tool_library_ui(&mut self, ui: &mut egui::Ui) {
+        if self.sel_tool >= self.project.tools.len() {
+            self.sel_tool = 0;
+        }
+        ui.horizontal_top(|ui| {
+            // Liste
+            ui.vertical(|ui| {
+                ui.set_width(250.0);
+                egui::ScrollArea::vertical().id_salt("ftools").max_height(420.0).show(ui, |ui| {
+                    for (i, t) in self.project.tools.iter().enumerate() {
+                        let sel = self.sel_tool == i;
+                        let fr = egui::Frame::new().fill(if sel { Color32::from_rgb(28, 60, 90) } else { Color32::TRANSPARENT }).corner_radius(4.0).inner_margin(egui::Margin::symmetric(4, 2));
+                        let r = fr.show(ui, |ui| {
+                            ui.set_width(236.0);
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(format!("T{}", t.id)).strong().monospace());
+                                ui.vertical(|ui| {
+                                    ui.label(RichText::new(&t.name).strong());
+                                    ui.label(RichText::new(format!("{} · Ø{}", t.kind.label(), fmt_mm(t.diameter))).small().color(Color32::GRAY));
+                                });
+                            });
+                        });
+                        if r.response.interact(Sense::click()).clicked() {
+                            self.sel_tool = i;
+                        }
+                    }
+                });
+            });
+            ui.separator();
+            ui.vertical(|ui| {
+                ui.set_width(360.0);
+                self.tool_editor(ui);
+            });
+            ui.separator();
+            ui.vertical(|ui| {
+                if let Some(t) = self.project.tools.get(self.sel_tool).cloned() {
+                    ui.horizontal_top(|ui| {
+                        mill_tool_drawing(ui, &t);
+                        // 3D-Ansicht des Werkzeugs (mit der Maus drehbar)
+                        let (resp, painter) = ui.allocate_painter(Vec2::new(240.0, 420.0), Sense::click_and_drag());
+                        let rect = resp.rect;
+                        painter.rect_filled(rect, 5.0, Color32::from_rgb(26, 28, 33));
+                        let h = t.stickout_eff().max(t.diameter);
+                        if !self.tool_cam.fitted {
+                            let rmax = t.profile().iter().map(|q| q.1).fold(0.0, f64::max).max(0.5);
+                            self.tool_cam.fit([-rmax, -rmax, 0.0], [rmax, rmax, h], rect);
+                            self.tool_cam.c = [0.0, 0.0, h / 2.0];
+                            self.tool_cam.s = ((rect.height() as f64 - 50.0) / (h + rmax)).min((rect.width() as f64 - 30.0) / (2.2 * rmax)).clamp(0.05, 500.0);
+                        }
+                        self.tool_cam.input(ui, &resp, true);
+                        if resp.double_clicked() {
+                            self.tool_cam.fitted = false;
+                        }
+                        let m = mill_tool_mesh(&t, P3::new(0.0, 0.0, 0.0));
+                        crate::gl3d::paint(&painter, rect, &self.tool_cam, vec![std::sync::Arc::new(m)]);
+                        painter.text(rect.left_bottom() + Vec2::new(6.0, -6.0), egui::Align2::LEFT_BOTTOM, "3D · ziehen = drehen · Doppelklick = einpassen", egui::FontId::proportional(10.5), Color32::GRAY);
+                    });
+                }
+            });
+        });
+    }
+
+    fn tool_editor(&mut self, ui: &mut egui::Ui) {
+        let tools = &mut self.project.tools;
+        ui.horizontal(|ui| {
+            if ui.button("Neu").on_hover_text("Kopie des gewählten Werkzeugs als neues Werkzeug").clicked() {
+                let id = tools.iter().map(|t| t.id).max().unwrap_or(0) + 1;
+                let mut t = tools[self.sel_tool].clone();
+                t.id = id;
+                t.name = "Neues Werkzeug".into();
+                tools.push(t);
+                self.sel_tool = tools.len() - 1;
+                self.tool_cam.fitted = false;
+            }
+            if ui.button("Löschen").clicked() && tools.len() > 1 {
+                tools.remove(self.sel_tool);
+                self.sel_tool = 0;
+            }
+            ui.label(RichText::new("wird automatisch gespeichert und gilt für alle Projekte").small().color(Color32::GRAY));
+        });
+        ui.separator();
+        ui.horizontal(|ui| {
+            for (k, l) in ["Werkzeug", "Geometrie", "Schnittdaten", "Grenzen"].iter().enumerate() {
+                ui.selectable_value(&mut self.tool_tab, k as u8, *l);
+            }
+        });
+        ui.add_space(4.0);
+        let sel = self.sel_tool;
+        let taken: Vec<(u32, String)> = tools.iter().enumerate().filter(|(i, _)| *i != sel).map(|(_, t)| (t.id, t.label())).collect();
+        let mut renumber: Option<(u32, u32)> = None;
+        let mut id_msg: Option<String> = None;
+        let t = &mut tools[self.sel_tool];
+        let before = (t.kind, t.diameter, t.flute_len, t.shank_d, t.stickout);
+        match self.tool_tab {
+            0 => {
+                egui::Grid::new("tool0").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                    ui.label("Nummer T");
+                    let mut id = t.id;
+                    if ui.add(egui::DragValue::new(&mut id).range(1..=999)).changed() && id != t.id {
+                        if let Some((_, other)) = taken.iter().find(|(x, _)| *x == id) {
+                            id_msg = Some(format!("T{} ist schon vergeben ({})", id, other));
+                        } else {
+                            renumber = Some((t.id, id));
+                            t.id = id;
+                        }
+                    }
+                    ui.end_row();
+                    ui.label("Name");
+                    ui.text_edit_singleline(&mut t.name);
+                    ui.end_row();
+                    ui.label("Typ");
+                    egui::ComboBox::from_id_salt("tkind").selected_text(t.kind.label()).width(200.0).show_ui(ui, |ui| {
+                        for k in ToolKind::ALL {
+                            ui.selectable_value(&mut t.kind, k, k.label());
+                        }
+                    });
+                    ui.end_row();
+                    ui.label("Schneidstoff");
+                    egui::ComboBox::from_id_salt("tmat").selected_text(if t.tool_mat.is_empty() { "VHM" } else { t.tool_mat.as_str() }).show_ui(ui, |ui| {
+                        for m in ["VHM", "HSS", "HSS-E (Kobalt)", "VHM beschichtet", "Diamant (PKD)"] {
+                            ui.selectable_value(&mut t.tool_mat, m.to_string(), m);
+                        }
+                    });
+                    ui.end_row();
+                    ui.label("Notiz");
+                    ui.add(egui::TextEdit::multiline(&mut t.note).desired_rows(2).desired_width(220.0).hint_text("Hersteller, Bestellnummer …"));
+                    ui.end_row();
+                });
+                ui.add_space(6.0);
+                ui.label(RichText::new(match t.kind {
+                    ToolKind::Schaftfraeser => "Schaftfräser: Konturen, Taschen, Bohrungen (Helix). Stirn flach.",
+                    ToolKind::Kugelfraeser => "Kugelfräser: Stirn als Halbkugel – für Rundungen und 3D-Flächen. Taschenboden wird wellig.",
+                    ToolKind::Torusfraeser => "Torusfräser: Schaftfräser mit Eckenradius – stabile Ecken, Boden mit Radius zur Wand.",
+                    ToolKind::Planfraeser => "Planfräser: großer Ø, kurze Schneide – zum Planen der Oberfläche.",
+                    ToolKind::Bohrer => "Bohrer: Bohren mit Spitzenwinkel.",
+                    ToolKind::Gravierstichel => "Gravierstichel (V): Gravur auf Linie. Breite hängt von der Tiefe ab.",
+                    ToolKind::Fasenfraeser => "Fasenfräser / Senker: Fasen und Senkungen, mit Spitzen-Ø.",
+                    ToolKind::Gewindefraeser => "Gewindefräser: Innen- und Außengewinde per Helix (Einzahn oder mehrere Zahnreihen).",
+                }).small().color(Color32::GRAY));
+            }
+            1 => {
+                egui::Grid::new("tool1").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                    num(ui, if t.kind == ToolKind::Gewindefraeser { "Ø an Zahnspitze" } else { "Schneiden-Ø" }, &mut t.diameter, 0.01, 0.05..=200.0, " mm");
+                    ui.label("Schneiden (Zähne)");
+                    ui.add(egui::DragValue::new(&mut t.flutes).range(1..=16));
+                    ui.end_row();
+                    ui.label("Schneidenlänge").on_hover_text("0 = automatisch (3 × Ø)");
+                    ui.horizontal(|ui| {
+                        ui.add(egui::DragValue::new(&mut t.flute_len).speed(0.1).range(0.0..=200.0).suffix(" mm").max_decimals(2));
+                        if t.flute_len <= 0.0 {
+                            ui.label(RichText::new(format!("auto {}", fmt_mm(t.flute_len_eff()))).small().color(Color32::GRAY));
+                        }
+                    });
+                    ui.end_row();
+                    ui.label("Schaft-Ø").on_hover_text("0 = wie Schneiden-Ø");
+                    ui.horizontal(|ui| {
+                        ui.add(egui::DragValue::new(&mut t.shank_d).speed(0.1).range(0.0..=50.0).suffix(" mm").max_decimals(2));
+                        if t.shank_d <= 0.0 {
+                            ui.label(RichText::new(format!("auto {}", fmt_mm(t.shank_d_eff()))).small().color(Color32::GRAY));
+                        }
+                    });
+                    ui.end_row();
+                    ui.label("Ausspannlänge").on_hover_text("Länge ab Spannzange (0 = automatisch). Wichtig für tiefe Taschen.");
+                    ui.horizontal(|ui| {
+                        ui.add(egui::DragValue::new(&mut t.stickout).speed(0.2).range(0.0..=300.0).suffix(" mm").max_decimals(1));
+                        if t.stickout <= 0.0 {
+                            ui.label(RichText::new(format!("auto {}", fmt_mm(t.stickout_eff()))).small().color(Color32::GRAY));
+                        }
+                    });
+                    ui.end_row();
+                    if t.kind == ToolKind::Torusfraeser {
+                        num(ui, "Eckenradius", &mut t.corner_r, 0.05, 0.0..=50.0, " mm");
+                    }
+                    if matches!(t.kind, ToolKind::Gravierstichel | ToolKind::Bohrer | ToolKind::Fasenfraeser | ToolKind::Gewindefraeser) {
+                        num(ui, if t.kind == ToolKind::Gewindefraeser { "Profilwinkel" } else { "Spitzenwinkel" }, &mut t.angle, 1.0, 0.0..=180.0, "°");
+                    }
+                    if matches!(t.kind, ToolKind::Gravierstichel | ToolKind::Fasenfraeser) {
+                        num(ui, "Spitzen-Ø", &mut t.tip_d, 0.01, 0.0..=50.0, " mm");
+                    }
+                    if t.kind == ToolKind::Gewindefraeser {
+                        ui.label("Zahnreihen");
+                        ui.add(egui::DragValue::new(&mut t.teeth).range(1..=60)).on_hover_text("1 = Einzahn-Gewindefräser (fräst die ganze Länge per Helix). Mehr Zähne: je Abschnitt eine Umdrehung.");
+                        ui.end_row();
+                    }
+                });
+            }
+            3 => {
+                ui.label(RichText::new("Schutz vor Tippfehlern: Beim Berechnen werden Schritte auf diese Werte begrenzt (mit Hinweis). 0 = keine Grenze.").small().color(Color32::GRAY));
+                ui.add_space(4.0);
+                egui::Grid::new("tool3").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                    ui.label("Eintauchwinkel max.").on_hover_text("Größter Winkel beim Eintauchen: 90° = darf senkrecht eintauchen (Bohrer, über Mitte schneidende Fräser). Planfräser oder Fräser ohne Stirnschneide z. B. 2–10°. Schritte mit „senkrecht“ tauchen dann mit Rampe bzw. Helix ein.");
+                    ui.add(egui::DragValue::new(&mut t.max_ramp).speed(0.5).range(0.0..=90.0).suffix("°").max_decimals(1));
+                    ui.end_row();
+                    ui.label("Zustellung max.").on_hover_text("Größte Zustellung je Durchgang – auch für Wirbelfräsen und Schlichtbahnen „in ganzer Schneidenlänge“");
+                    ui.add(egui::DragValue::new(&mut t.max_stepdown).speed(0.05).range(0.0..=200.0).suffix(" mm").max_decimals(2));
+                    ui.end_row();
+                    ui.label("Vorschub max.");
+                    ui.add(egui::DragValue::new(&mut t.max_feed).speed(10.0).range(0.0..=30000.0).suffix(" mm/min").max_decimals(0));
+                    ui.end_row();
+                    ui.label("Drehzahl max.").on_hover_text("z. B. für große Planfräser oder Werkzeuge mit Drehzahlgrenze laut Hersteller");
+                    ui.add(egui::DragValue::new(&mut t.max_rpm).speed(100.0).range(0.0..=60000.0).suffix(" U/min").max_decimals(0));
+                    ui.end_row();
+                });
+                ui.add_space(4.0);
+                if ui.button("Typische Werte vorschlagen").on_hover_text("Eintauchwinkel nach Werkzeugart, Zustellung höchstens die Schneidenlänge").clicked() {
+                    t.max_ramp = match t.kind {
+                        ToolKind::Planfraeser => 10.0,
+                        ToolKind::Gewindefraeser => 2.0,
+                        _ => 90.0,
+                    };
+                    t.max_stepdown = (t.flute_len_eff() * 10.0).floor() / 10.0;
+                }
+                let mut hints = Vec::new();
+                if t.max_stepdown > 0.0 && t.stepdown > t.max_stepdown + 1e-9 {
+                    hints.push(format!("Zustellung im Reiter Schnittdaten ({} mm) ist größer als das Maximum", fmt_mm(t.stepdown)));
+                }
+                if t.max_feed > 0.0 && t.feed > t.max_feed + 1e-9 {
+                    hints.push(format!("Vorschub ({:.0} mm/min) ist größer als das Maximum", t.feed));
+                }
+                if t.max_rpm > 0.0 && t.rpm > t.max_rpm + 0.5 {
+                    hints.push(format!("Drehzahl ({:.0} U/min) ist größer als das Maximum", t.rpm));
+                }
+                for h in hints {
+                    ui.label(RichText::new(format!("⚠ {}", h)).small().color(Color32::from_rgb(255, 190, 90)));
+                }
+            }
+            _ => {
+                // Richtwerte: vc und fz je Werkstoff (für VHM, HSS etwa 35 %)
+                const MATS: [(&str, f64, f64, f64); 7] = [
+                    ("Weichholz / MDF", 600.0, 0.08, 1.0),
+                    ("Hartholz / Multiplex", 450.0, 0.06, 0.8),
+                    ("Kunststoff (POM, PA, PE)", 300.0, 0.05, 0.5),
+                    ("Aluminium", 300.0, 0.03, 0.3),
+                    ("Messing", 200.0, 0.025, 0.25),
+                    ("Stahl (Baustahl)", 100.0, 0.02, 0.15),
+                    ("Edelstahl", 60.0, 0.015, 0.1),
+                ];
+                ui.horizontal(|ui| {
+                    ui.label("Richtwerte für");
+                    egui::ComboBox::from_id_salt("cutmat").selected_text(MATS[self.cut_mat.min(MATS.len() - 1)].0).width(190.0).show_ui(ui, |ui| {
+                        for (k, m) in MATS.iter().enumerate() {
+                            ui.selectable_value(&mut self.cut_mat, k, m.0);
+                        }
+                    });
+                    if ui.button("übernehmen").on_hover_text("vc, fz, Zustellung und Eintauchvorschub für diesen Werkstoff, Ø und Schneidstoff eintragen").clicked() {
+                        let (_, vc, fz6, apf) = MATS[self.cut_mat.min(MATS.len() - 1)];
+                        let hss = t.tool_mat.starts_with("HSS");
+                        t.vc = if hss { vc * 0.35 } else { vc };
+                        t.fz = ((fz6 * (t.diameter / 6.0).powf(0.7)).clamp(0.005, 0.3) * 1000.0).round() / 1000.0;
+                        t.stepdown = ((t.diameter * apf).max(0.1) * 10.0).round() / 10.0;
+                        if t.max_stepdown > 0.0 {
+                            t.stepdown = t.stepdown.min(t.max_stepdown);
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+                egui::Grid::new("tool2").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                    ui.label("Schnittgeschwindigkeit vc").on_hover_text("0 = Drehzahl fest eintragen");
+                    ui.add(egui::DragValue::new(&mut t.vc).speed(1.0).range(0.0..=3000.0).suffix(" m/min").max_decimals(0));
+                    ui.end_row();
+                    ui.label("Vorschub je Zahn fz").on_hover_text("0 = Vorschub fest eintragen");
+                    ui.add(egui::DragValue::new(&mut t.fz).speed(0.001).range(0.0..=1.0).suffix(" mm").max_decimals(4));
+                    ui.end_row();
+                    // aus vc / fz rechnen
+                    let max_rpm = if t.max_rpm > 0.0 { t.max_rpm.min(24000.0) } else { 24000.0 };
+                    if t.vc > 0.0 && t.diameter > 0.0 {
+                        t.rpm = (t.vc * 1000.0 / (std::f64::consts::PI * t.diameter)).min(max_rpm).round();
+                    }
+                    if t.fz > 0.0 && t.rpm > 0.0 {
+                        t.feed = (t.rpm * t.flutes.max(1) as f64 * t.fz).round().max(1.0);
+                        if t.max_feed > 0.0 {
+                            t.feed = t.feed.min(t.max_feed);
+                        }
+                    }
+                    ui.label("Drehzahl");
+                    ui.add_enabled(t.vc <= 0.0, egui::DragValue::new(&mut t.rpm).speed(100.0).range(0.0..=60000.0).suffix(" U/min"));
+                    ui.end_row();
+                    ui.label("Vorschub");
+                    ui.add_enabled(t.fz <= 0.0, egui::DragValue::new(&mut t.feed).speed(10.0).range(1.0..=30000.0).suffix(" mm/min"));
+                    ui.end_row();
+                    num(ui, "Eintauchvorschub", &mut t.plunge, 10.0, 1.0..=20000.0, " mm/min");
+                    num(ui, "Zustellung (ap)", &mut t.stepdown, 0.05, 0.01..=100.0, " mm");
+                });
+                if t.rpm >= 24000.0 && t.vc > 0.0 {
+                    ui.label(RichText::new("Drehzahl auf 24 000 U/min begrenzt (Spindel)").small().color(Color32::from_rgb(255, 190, 90)));
+                }
+                if t.rpm > 0.0 && t.flutes > 0 {
+                    ui.label(RichText::new(format!("ergibt: vc = {:.0} m/min · fz = {:.4} mm · Zustellung = {:.0} % vom Ø", std::f64::consts::PI * t.diameter * t.rpm / 1000.0, t.feed / (t.rpm * t.flutes as f64), 100.0 * t.stepdown / t.diameter.max(0.01))).small().color(Color32::GRAY));
+                }
+            }
+        }
+        if before != (t.kind, t.diameter, t.flute_len, t.shank_d, t.stickout) {
+            self.tool_cam.fitted = false;
+        }
+        if let Some(m) = id_msg {
+            self.status = m;
+        }
+        // Schritte, die das Werkzeug benutzen, gehen mit auf die neue Nummer
+        if let Some((old, new)) = renumber {
+            for o in self.project.ops.iter_mut().filter(|o| o.tool_id == old) {
+                o.tool_id = new;
+            }
+            for o in self.project.ops.iter_mut().filter(|o| o.rest_tool == old) {
+                o.rest_tool = new;
+            }
+        }
+    }
+
+    pub fn settings_editor(&mut self, ui: &mut egui::Ui) {
+        let s = &mut self.project.settings;
+        egui::Grid::new("set").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+            num(ui, "Sicherheitshöhe Z", &mut s.safe_z, 0.5, 0.5..=200.0, " mm");
+            num(ui, "Abstand über Oberfläche", &mut s.clearance, 0.1, 0.1..=50.0, " mm");
+            ui.label("Steuerprogramm").on_hover_text("Für wen der G-Code geschrieben wird.\nEstlcam: nur G00–G03 und M00/M03/M05/M06, Vollkreise werden geteilt, Verweilzeiten fallen weg (Spindel-Hochlaufzeit in Estlcam einstellen).\n„An Maschine“ im eingebauten Sender nimmt immer grblHAL.");
+            egui::ComboBox::from_id_salt("target")
+                .selected_text(match s.target {
+                    Target::GrblHal => "grblHAL",
+                    Target::Estlcam => "Estlcam (Controller XL)",
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut s.target, Target::GrblHal, "grblHAL");
+                    ui.selectable_value(&mut s.target, Target::Estlcam, "Estlcam (Controller XL)");
+                });
+            ui.end_row();
+            ui.label("Werkzeugwechsel");
+            egui::ComboBox::from_id_salt("tc")
+                .selected_text(match s.tool_change {
+                    ToolChangeMode::M6 => "M6 (grblHAL / eingebauter Sender)",
+                    ToolChangeMode::M0 => "M0-Pause (Grbl 1.1)",
+                    ToolChangeMode::Dateien => "Eigene Datei je Werkzeug",
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut s.tool_change, ToolChangeMode::M6, "M6 (grblHAL / eingebauter Sender)");
+                    ui.selectable_value(&mut s.tool_change, ToolChangeMode::M0, "M0-Pause (Grbl 1.1)");
+                    ui.selectable_value(&mut s.tool_change, ToolChangeMode::Dateien, "Eigene Datei je Werkzeug");
+                });
+            ui.end_row();
+            num(ui, "Spindel-Anlaufzeit", &mut s.spindle_delay, 0.5, 0.0..=30.0, " s");
+            ui.label("Bögen erkennen (G2/G3)");
+            ui.checkbox(&mut s.arc_fit, "");
+            ui.end_row();
+            num(ui, "Toleranz", &mut s.arc_tol, 0.001, 0.001..=0.1, " mm");
+            num(ui, "Eilgang (Zeitschätzung)", &mut s.rapid_feed, 100.0, 100.0..=30000.0, " mm/min");
+            num(ui, "DXF Verbindungstoleranz", &mut s.join_tol, 0.01, 0.001..=2.0, " mm");
+        });
+        ui.label(RichText::new("Die Verbindungstoleranz gilt beim nächsten DXF-Import: Linienenden, die näher als dieser Wert beieinander liegen, werden zu einer Kontur verbunden.").small().color(Color32::GRAY));
+    }
+
+    /// Daten der Fräse: Spindel, Vorschub, Arbeitsbereich (Einstellungen → Fräse, für alle Projekte)
+    pub fn machine_ui(&mut self, ui: &mut egui::Ui) {
+        let before = self.area.clone();
+        let a = &mut self.area;
+        egui::Grid::new("millmach").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+            ui.label("Name");
+            ui.text_edit_singleline(&mut a.name);
+            ui.end_row();
+            num(ui, "Höchstdrehzahl Spindel", &mut a.max_rpm, 100.0, 0.0..=60000.0, " U/min");
+            num(ui, "Mindestdrehzahl Spindel", &mut a.min_rpm, 100.0, 0.0..=30000.0, " U/min");
+            num(ui, "Spindelleistung", &mut a.spindle_kw, 0.1, 0.0..=50.0, " kW");
+            num(ui, "Höchster Vorschub", &mut a.max_feed, 100.0, 0.0..=50000.0, " mm/min");
+        });
+        ui.label(RichText::new("0 = keine Prüfung. Liegt ein Werkzeug darüber, erscheint ein Hinweis – es wird nichts blockiert.").small().color(Color32::GRAY));
+        ui.add_space(8.0);
+        ui.checkbox(&mut a.enabled, RichText::new("Arbeitsbereich der Fräse prüfen").strong()).on_hover_text("Zeigt den Verfahrbereich in der Ansicht und warnt, wenn das Programm nicht hineinpasst. Es wird nichts blockiert.");
+        if a.enabled {
+            egui::Grid::new("area").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                num(ui, "Verfahrweg X", &mut a.x, 1.0, 1.0..=5000.0, " mm");
+                num(ui, "Verfahrweg Y", &mut a.y, 1.0, 1.0..=5000.0, " mm");
+                num(ui, "Verfahrweg Z", &mut a.z, 1.0, 1.0..=1000.0, " mm");
+                ui.label("Lage des Nullpunkts");
+                let mut known = a.zero.is_some();
+                if ui.checkbox(&mut known, "bekannt").on_hover_text("Ohne Lage wird nur geprüft, ob das Teil von der Größe her passt.").changed() {
+                    a.zero = if known { Some(P::new(a.x / 2.0, a.y / 2.0)) } else { None };
+                }
+                ui.end_row();
+                if let Some(z) = a.zero.as_mut() {
+                    num(ui, "  X ab linker Kante", &mut z.x, 1.0, -5000.0..=5000.0, " mm");
+                    num(ui, "  Y ab vorderer Kante", &mut z.y, 1.0, -5000.0..=5000.0, " mm");
+                }
+            });
+            ui.label(RichText::new("Gilt für alle Fräsprojekte. Geprüft werden alle Bahnen samt Werkzeugradius und der Z-Weg von der Sicherheitshöhe bis zum tiefsten Punkt.").small().color(Color32::GRAY));
+        }
+        if self.area != before {
+            if let Err(e) = save_area(&self.area) {
+                self.status = format!("Arbeitsbereich nicht gespeichert: {}", e);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ Maschine
+
+    fn machine_left(&mut self, ui: &mut egui::Ui, st: &sender::Shared) {
+        ui.add_space(4.0);
+        ui.label(RichText::new("Verbindung").strong().size(15.0));
+        ui.horizontal(|ui| {
+            egui::ComboBox::from_id_salt("port").selected_text(if self.port.is_empty() { "—".to_string() } else { self.port.clone() }).width(130.0).show_ui(ui, |ui| {
+                for p in &self.ports {
+                    ui.selectable_value(&mut self.port, p.clone(), p);
+                }
+            });
+            if ui.small_button("⟳").on_hover_text("Ports neu suchen").clicked() {
+                self.ports = sender::list_ports();
+                if !self.ports.contains(&self.port) {
+                    self.port = self.ports.first().cloned().unwrap_or_default();
+                }
+            }
+            egui::ComboBox::from_id_salt("baud").selected_text(self.baud.to_string()).width(80.0).show_ui(ui, |ui| {
+                for b in [115200u32, 250000, 500000, 921600, 57600] {
+                    ui.selectable_value(&mut self.baud, b, b.to_string());
+                }
+            });
+        });
+        ui.horizontal(|ui| {
+            if !st.connected {
+                if ui.add_enabled(!self.port.is_empty(), egui::Button::new("🔌 Verbinden")).clicked() {
+                    self.sender.send(Cmd::SetRxBuffer(self.rx_buf));
+                    self.sender.send(Cmd::Connect { port: self.port.clone(), baud: self.baud });
+                }
+            } else if ui.button("Trennen").clicked() {
+                self.sender.send(Cmd::Disconnect);
+            }
+            ui.label("Puffer");
+            if ui.add(egui::DragValue::new(&mut self.rx_buf).range(64..=16384)).on_hover_text("Empfangspuffer des Controllers in Byte. grblHAL meist 1024 (Wert 1000), Grbl 1.1: 127").changed() {
+                self.sender.send(Cmd::SetRxBuffer(self.rx_buf));
+            }
+        });
+        if !st.version.is_empty() {
+            ui.label(RichText::new(&st.version).small().color(Color32::GRAY));
+        }
+        ui.separator();
+        let state_col = if st.state.starts_with("Idle") {
+            Color32::from_rgb(90, 220, 120)
+        } else if st.state.starts_with("Run") || st.state.starts_with("Jog") {
+            Color32::from_rgb(110, 170, 255)
+        } else if st.state.starts_with("Hold") || st.state.starts_with("Door") || st.state.starts_with("Tool") {
+            Color32::from_rgb(240, 200, 80)
+        } else if st.state.starts_with("Alarm") {
+            Color32::from_rgb(255, 80, 80)
+        } else {
+            Color32::GRAY
+        };
+        ui.label(RichText::new(&st.state).size(22.0).strong().color(state_col));
+        let w = st.wpos();
+        let mut zero: Option<&str> = None;
+        for (i, ax) in ["X", "Y", "Z"].iter().enumerate() {
+            ui.horizontal(|ui| {
+                ui.add(egui::Label::new(RichText::new(*ax).size(24.0).strong()).wrap_mode(egui::TextWrapMode::Extend));
+                ui.add(egui::Label::new(RichText::new(format!("{:>9.3}", w[i])).monospace().size(24.0)).wrap_mode(egui::TextWrapMode::Extend));
+                if ui.button(format!("{}0", ax)).on_hover_text(format!("{} hier auf Null setzen", ax)).clicked() {
+                    zero = Some(ax);
+                }
+            });
+            ui.add(egui::Label::new(RichText::new(format!("    Maschine {:>9.3}", st.mpos[i])).monospace().size(10.5).color(Color32::GRAY)).wrap_mode(egui::TextWrapMode::Extend));
+        }
+        if let Some(ax) = zero {
+            self.sender.line(&format!("G10 L20 P0 {}0", ax));
+        }
+        ui.horizontal(|ui| {
+            if ui.button("XY0").clicked() {
+                self.sender.line("G10 L20 P0 X0 Y0");
+            }
+            if ui.button("XYZ0").clicked() {
+                self.sender.line("G10 L20 P0 X0 Y0 Z0");
+            }
+            if ui.button("Gehe zu XY0").on_hover_text("Fährt erst auf Sicherheitshöhe, dann zu X0 Y0").clicked() {
+                self.sender.line(&format!("G90 G0 Z{}", fmt_num(self.project.settings.safe_z)));
+                self.sender.line("G0 X0 Y0");
+            }
+        });
+        ui.label(RichText::new(format!("F {:.0} mm/min   S {:.0} U/min", st.feed, st.rpm)).monospace());
+        ui.separator();
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("🏠 Referenzfahrt").clicked() {
+                self.sender.line("$H");
+            }
+            if ui.button("🔓 Entsperren").on_hover_text("$X – Alarm aufheben").clicked() {
+                self.sender.line("$X");
+            }
+            if ui.button(RichText::new("Reset").color(Color32::from_rgb(255, 120, 120))).on_hover_text("Soft-Reset (Strg-X)").clicked() {
+                self.sender.rt(0x18);
+            }
+        });
+        ui.separator();
+        ui.label(RichText::new("Verfahren (Jog)").strong());
+        ui.horizontal(|ui| {
+            for s in [0.01, 0.1, 1.0, 10.0, 50.0] {
+                ui.selectable_value(&mut self.jog_step, s, fmt_num(s));
+            }
+            ui.label("mm");
+        });
+        ui.horizontal(|ui| {
+            ui.label("Vorschub");
+            ui.add(egui::DragValue::new(&mut self.jog_feed).range(10.0..=20000.0).suffix(" mm/min"));
+        });
+        let mut jog: Option<(char, f64)> = None;
+        let bs = Vec2::new(46.0, 34.0);
+        egui::Grid::new("jog").spacing([4.0, 4.0]).show(ui, |ui| {
+            ui.label("");
+            if ui.add(egui::Button::new("Y+").min_size(bs)).clicked() {
+                jog = Some(('Y', 1.0));
+            }
+            ui.label("");
+            if ui.add(egui::Button::new("Z+").min_size(bs)).clicked() {
+                jog = Some(('Z', 1.0));
+            }
+            ui.end_row();
+            if ui.add(egui::Button::new("X−").min_size(bs)).clicked() {
+                jog = Some(('X', -1.0));
+            }
+            ui.label("");
+            if ui.add(egui::Button::new("X+").min_size(bs)).clicked() {
+                jog = Some(('X', 1.0));
+            }
+            ui.label("");
+            ui.end_row();
+            ui.label("");
+            if ui.add(egui::Button::new("Y−").min_size(bs)).clicked() {
+                jog = Some(('Y', -1.0));
+            }
+            ui.label("");
+            if ui.add(egui::Button::new("Z−").min_size(bs)).clicked() {
+                jog = Some(('Z', -1.0));
+            }
+            ui.end_row();
+        });
+        ui.label(RichText::new("Tastatur: Pfeiltasten X/Y, Bild auf/ab Z (wenn kein Textfeld aktiv)").small().color(Color32::GRAY));
+        if !ui.ctx().wants_keyboard_input() {
+            ui.input(|i| {
+                if i.key_pressed(egui::Key::ArrowLeft) {
+                    jog = Some(('X', -1.0));
+                }
+                if i.key_pressed(egui::Key::ArrowRight) {
+                    jog = Some(('X', 1.0));
+                }
+                if i.key_pressed(egui::Key::ArrowUp) {
+                    jog = Some(('Y', 1.0));
+                }
+                if i.key_pressed(egui::Key::ArrowDown) {
+                    jog = Some(('Y', -1.0));
+                }
+                if i.key_pressed(egui::Key::PageUp) {
+                    jog = Some(('Z', 1.0));
+                }
+                if i.key_pressed(egui::Key::PageDown) {
+                    jog = Some(('Z', -1.0));
+                }
+            });
+        }
+        if let Some((ax, dir)) = jog {
+            self.sender.line(&format!("$J=G91 G21 {}{} F{}", ax, fmt_num(dir * self.jog_step), fmt_num(self.jog_feed)));
+        }
+        ui.separator();
+        ui.label(RichText::new("Override").strong());
+        ui.horizontal(|ui| {
+            ui.label(format!("Vorschub {:>3} %", st.ov[0]));
+            if ui.small_button("−10").clicked() {
+                self.sender.rt(0x92);
+            }
+            if ui.small_button("100").clicked() {
+                self.sender.rt(0x90);
+            }
+            if ui.small_button("+10").clicked() {
+                self.sender.rt(0x91);
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label(format!("Spindel  {:>3} %", st.ov[2]));
+            if ui.small_button("−10").clicked() {
+                self.sender.rt(0x9B);
+            }
+            if ui.small_button("100").clicked() {
+                self.sender.rt(0x99);
+            }
+            if ui.small_button("+10").clicked() {
+                self.sender.rt(0x9A);
+            }
+        });
+    }
+
+    fn machine_center(&mut self, ui: &mut egui::Ui, st: &sender::Shared) {
+        ui.horizontal(|ui| {
+            if ui.button("📂 G-Code laden").clicked() {
+                let mut d = rfd::FileDialog::new().add_filter("G-Code", &["nc", "gcode", "ngc", "tap", "txt"]);
+                if let Some(dir) = &self.last_dir {
+                    d = d.set_directory(dir);
+                }
+                if let Some(p) = d.pick_file() {
+                    match std::fs::read_to_string(&p) {
+                        Ok(s) => self.load_machine_program(p.file_name().unwrap_or_default().to_string_lossy().to_string(), &s),
+                        Err(e) => self.status = format!("Datei nicht lesbar: {}", e),
+                    }
+                }
+            }
+            let running = st.stream.running;
+            let can_start = st.connected && !running && self.mprog.is_some() && st.state.starts_with("Idle");
+            if ui.add_enabled(can_start, egui::Button::new(RichText::new("▶ Start").strong())).on_disabled_hover_text("Verbinden, Programm laden, Maschine muss im Zustand Idle sein").clicked() {
+                if let Some(mp) = &self.mprog {
+                    self.sender.send(Cmd::Start(mp.lines.clone()));
+                }
+            }
+            if ui.add_enabled(st.connected, egui::Button::new("⏸ Pause")).on_hover_text("Vorschub halten (!)").clicked() {
+                self.sender.rt(b'!');
+            }
+            if ui.add_enabled(st.connected, egui::Button::new("⏵ Weiter")).on_hover_text("Fortsetzen (~), auch nach M0").clicked() {
+                self.sender.rt(b'~');
+            }
+            if ui.add_enabled(running, egui::Button::new(RichText::new("⏹ Stopp").color(Color32::from_rgb(255, 120, 120)))).clicked() {
+                self.sender.send(Cmd::Stop);
+            }
+            ui.checkbox(&mut self.mview.d3, "3D");
+            if ui.button("Einpassen").clicked() {
+                self.mview.fitted = false;
+            }
+        });
+        if let Some(mp) = &self.mprog {
+            let s = &st.stream;
+            let frac = if s.total > 0 { s.acked as f32 / s.total as f32 } else { 0.0 };
+            ui.horizontal(|ui| {
+                ui.label(format!("{} · {} Zeilen", mp.name, mp.lines.len()));
+                ui.add(egui::ProgressBar::new(frac).show_percentage().desired_width(240.0));
+                if let Some(t) = s.started {
+                    let el = s.finished_after.unwrap_or_else(|| t.elapsed()).as_secs();
+                    ui.label(format!("{}:{:02} min", el / 60, el % 60));
+                }
+                if s.done {
+                    ui.label(RichText::new("✔ fertig").color(Color32::from_rgb(90, 220, 120)));
+                }
+            });
+            for e in mp.errors.iter().take(3) {
+                ui.label(RichText::new(format!("⚠ {}", e)).color(Color32::from_rgb(240, 200, 80)));
+            }
+            if let Some(e) = &s.error {
+                ui.label(RichText::new(format!("⛔ {}", e)).color(Color32::from_rgb(255, 90, 90)));
+            }
+        }
+        // Zeichenfläche
+        let (resp, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
+        let rect = resp.rect;
+        if !self.mview.fitted {
+            if let Some(mp) = &self.mprog {
+                self.mview.fit(mp.bbox, rect);
+            } else {
+                self.mview.fitted = true;
+            }
+        }
+        if resp.hovered() {
+            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+            if scroll != 0.0 {
+                if let Some(pos) = resp.hover_pos() {
+                    self.mview.zoom_at(rect, pos, (scroll as f64 * 0.0025).exp());
+                }
+            }
+        }
+        if resp.dragged_by(egui::PointerButton::Secondary) || resp.dragged_by(egui::PointerButton::Middle) || (!self.mview.d3 && resp.dragged_by(egui::PointerButton::Primary)) {
+            self.mview.pan(resp.drag_delta());
+        } else if self.mview.d3 && resp.dragged_by(egui::PointerButton::Primary) {
+            let d = resp.drag_delta();
+            self.mview.yaw -= d.x as f64 * 0.01;
+            self.mview.tilt = (self.mview.tilt + d.y as f64 * 0.01).clamp(0.0, std::f64::consts::FRAC_PI_2);
+        }
+        let v = &self.mview;
+        self.draw_grid(&painter, rect, v);
+        if let Some(mp) = &self.mprog {
+            let done_line = if st.stream.acked > 0 { st.stream.last_line } else { 0 };
+            self.draw_runs(&painter, rect, v, &mp.runs, Some(done_line));
+        } else {
+            painter.text(rect.center(), egui::Align2::CENTER_CENTER, "Kein Programm geladen\n(im CAM „An Maschine“ drücken oder G-Code laden)", egui::FontId::proportional(18.0), Color32::from_gray(120));
+        }
+        if st.connected {
+            let w = st.wpos();
+            let p = v.to_screen(rect, w[0], w[1], w[2]);
+            painter.circle_stroke(p, 7.0, Stroke::new(2.0f32, Color32::from_rgb(255, 80, 80)));
+            painter.line_segment([p - Vec2::new(11.0, 0.0), p + Vec2::new(11.0, 0.0)], Stroke::new(1.5f32, Color32::from_rgb(255, 80, 80)));
+            painter.line_segment([p - Vec2::new(0.0, 11.0), p + Vec2::new(0.0, 11.0)], Stroke::new(1.5f32, Color32::from_rgb(255, 80, 80)));
+        }
+    }
+
+    fn console(&mut self, ui: &mut egui::Ui, st: &sender::Shared) {
+        ui.horizontal(|ui| {
+            ui.label("Befehl:");
+            let r = ui.add(egui::TextEdit::singleline(&mut self.mdi).desired_width(300.0).hint_text("z. B. G0 X10 oder $$"));
+            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if (ui.button("Senden").clicked() || enter) && !self.mdi.trim().is_empty() {
+                self.sender.line(self.mdi.trim());
+                self.mdi.clear();
+                r.request_focus();
+            }
+            if ui.button("$$").on_hover_text("Einstellungen anzeigen").clicked() {
+                self.sender.line("$$");
+            }
+            if ui.button("$G").on_hover_text("Aktive G-Code-Modi").clicked() {
+                self.sender.line("$G");
+            }
+        });
+        egui::ScrollArea::vertical().stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {
+            for l in &st.console {
+                let col = if l.starts_with('!') || l.contains("error") || l.contains("ALARM") {
+                    Color32::from_rgb(255, 110, 110)
+                } else if l.starts_with('>') {
+                    Color32::from_rgb(150, 190, 255)
+                } else {
+                    Color32::from_gray(190)
+                };
+                ui.label(RichText::new(l).monospace().size(11.5).color(col));
+            }
+        });
+    }
+}
+
+fn num(ui: &mut egui::Ui, label: &str, v: &mut f64, speed: f64, range: std::ops::RangeInclusive<f64>, suffix: &str) {
+    ui.label(label);
+    ui.add(egui::DragValue::new(v).speed(speed).range(range).suffix(suffix).max_decimals(3));
+    ui.end_row();
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Dateien per Drag & Drop
+        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
+        for p in dropped {
+            let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+            if ext == "dxf" || ext == "fcam" {
+                self.mode = Mode::Cam;
+            }
+            self.open_path(p);
+        }
+        // Tastatur
+        if !ctx.wants_keyboard_input() && self.mode == Mode::Cam {
+            ctx.input(|i| {
+                if i.key_pressed(egui::Key::F) {
+                    self.view.fitted = false;
+                }
+                if i.key_pressed(egui::Key::Escape) {
+                    self.sel.clear();
+                }
+                if i.modifiers.command && i.key_pressed(egui::Key::A) {
+                    self.sel = (0..self.project.contours.len()).collect();
+                }
+            });
+            let (z, y) = ctx.input(|i| {
+                // Modifikatoren aus dem Tastenereignis selbst (Strg kann im selben Bild schon wieder los sein)
+                let hit = |k: egui::Key, shift: bool| {
+                    i.events.iter().any(|e| matches!(e, egui::Event::Key { key, pressed: true, modifiers, .. } if *key == k && modifiers.command && modifiers.shift == shift))
+                };
+                (hit(egui::Key::Z, false), hit(egui::Key::Y, false) || hit(egui::Key::Z, true))
+            });
+            if z {
+                self.do_undo();
+            }
+            if y {
+                self.do_redo();
+            }
+            // Entf löscht die gewählte Bearbeitung (wie beim Drehen)
+            if ctx.input(|i| i.key_pressed(egui::Key::Delete)) {
+                if let Some(i) = self.sel_op {
+                    self.op_action(i, 0);
+                }
+            }
+        }
+        self.track_changes(ctx);
+        self.refresh_program();
+        let st = self.sender.snapshot();
+
+        egui::TopBottomPanel::top("top").show(ctx, |ui| {
+            egui::MenuBar::new().ui(ui, |ui| {
+                ui.menu_button("Datei", |ui| {
+                    if ui.button("DXF öffnen…").clicked() {
+                        ui.close();
+                        self.open_dxf_dialog();
+                    }
+                    if ui.button("Projekt öffnen…").clicked() {
+                        ui.close();
+                        self.open_project();
+                    }
+                    if ui.button("Projekt speichern…").clicked() {
+                        ui.close();
+                        self.save_project();
+                    }
+                    ui.separator();
+                    if ui.button("G-Code speichern…").clicked() {
+                        ui.close();
+                        self.export_gcode();
+                    }
+                    if ui.add_enabled(!self.project.ops.is_empty(), egui::Button::new("Mit Estlcam CNC fräsen")).clicked() {
+                        ui.close();
+                        self.mill_with_estlcam(ctx);
+                    }
+                    ui.separator();
+                    if ui.button("Beenden").clicked() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                });
+                ui.menu_button("Ansicht", |ui| {
+                    ui.checkbox(&mut self.view.d3, "3D-Ansicht");
+                    ui.checkbox(&mut self.show_width, "Fräserbreite zeigen");
+                    ui.checkbox(&mut self.show_rapids, "Eilgänge zeigen");
+                    if ui.button("Einpassen (F)").clicked() {
+                        self.view.fitted = false;
+                        ui.close();
+                    }
+                });
+                if ui.button("Hilfe").clicked() {
+                    self.dialog = Some(Dialog::Hilfe);
+                }
+                ui.separator();
+                if ui.add_enabled(!self.undo.is_empty(), egui::Button::new("⟲")).on_hover_text("Rückgängig (Strg+Z)").clicked() {
+                    self.do_undo();
+                }
+                if ui.add_enabled(!self.redo.is_empty(), egui::Button::new("⟳")).on_hover_text("Wiederholen (Strg+Y)").clicked() {
+                    self.do_redo();
+                }
+                ui.separator();
+                let cam = self.mode == Mode::Cam && !self.sim_on;
+                if ui.selectable_label(cam, RichText::new("✏ CAM").strong()).clicked() {
+                    self.mode = Mode::Cam;
+                    self.sim_on = false;
+                }
+                let sim = self.mode == Mode::Cam && self.sim_on;
+                if ui.selectable_label(sim, RichText::new("▶ Simulation").strong()).on_hover_text("Programm abspielen und Materialabtrag ansehen").clicked() {
+                    self.mode = Mode::Cam;
+                    if !self.sim_on {
+                        self.sim_on = true;
+                        self.build_sim();
+                    }
+                }
+                if ui.selectable_label(self.mode == Mode::Maschine, RichText::new("⚙ Steuerung").strong()).on_hover_text("Eingebauter grblHAL-Sender: verbinden, nullen, verfahren, Programm abfahren").clicked() {
+                    self.mode = Mode::Maschine;
+                }
+                if self.mode == Mode::Cam {
+                    ui.separator();
+                    if ui.selectable_label(!self.view.d3, RichText::new("2D").strong()).on_hover_text("Draufsicht").clicked() {
+                        self.view.d3 = false;
+                    }
+                    if ui.selectable_label(self.view.d3, RichText::new("3D").strong()).on_hover_text("Werkstück und Fräsbahnen räumlich: links ziehen = drehen, rechts/Mitte = verschieben, Rad = zoomen").clicked() {
+                        self.view.d3 = true;
+                    }
+                    if self.view.d3 {
+                        ui.checkbox(&mut self.paths3d, "Bahnen").on_hover_text("Fräsbahnen über dem Werkstück zeigen");
+                        let lbl = |r: f64| match r as i64 {
+                            0..=350 => "grob",
+                            351..=700 => "mittel",
+                            701..=1100 => "fein",
+                            _ => "sehr fein",
+                        };
+                        let old = self.mesh_res;
+                        egui::ComboBox::from_id_salt("mres").selected_text(format!("Feinheit: {}", lbl(self.mesh_res))).width(120.0).show_ui(ui, |ui| {
+                            for r in [300.0, 600.0, 1000.0, 1500.0] {
+                                ui.selectable_value(&mut self.mesh_res, r, format!("{} ({} Zellen)", lbl(r), r as i64));
+                            }
+                        }).response.on_hover_text("Auflösung des Werkstücks in 3D und in der Simulation. Wände und Bohrungen werden in jeder Stufe rund dargestellt; feiner zeigt kleine Details (Gravuren, Schriften) genauer, braucht aber mehr Rechenzeit.");
+                        if self.mesh_res != old {
+                            self.preview_hm = None;
+                            self.hm_mesh = None;
+                            if let Some(sim) = self.sim.as_mut() {
+                                let o = &sim.hm;
+                                let bb = BBox { min: P::new(o.x0, o.y0), max: P::new(o.x0 + (o.nx - 1) as f64 * o.cell, o.y0 + (o.ny - 1) as f64 * o.cell) };
+                                sim.hm = cam::HeightMap::with_res(bb, o.top, o.bottom, self.mesh_res);
+                                sim.tex = None;
+                            }
+                        }
+                    }
+                    if self.view.d3 && ui.small_button("Ansicht zurücksetzen").clicked() {
+                        self.view.yaw = -0.6;
+                        self.view.tilt = 0.9;
+                        self.view.fitted = false;
+                    }
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let (txt, col) = if st.connected {
+                        (format!("● {} {}", st.port, st.state), Color32::from_rgb(90, 220, 120))
+                    } else {
+                        ("○ nicht verbunden".to_string(), Color32::GRAY)
+                    };
+                    ui.label(RichText::new(txt).color(col));
+                    ui.add_space(6.0);
+                    let has = !self.project.ops.is_empty();
+                    let b = egui::Button::new(RichText::new("▶ Mit Estlcam CNC fräsen").strong().color(crate::theme::ON_ACCENT)).fill(crate::theme::accent());
+                    if ui.add_enabled(has, b).on_hover_text("Speichert das Programm im Estlcam-Format und öffnet es in der Estlcam-Steuerung (Estlcam12_CNC). Es fährt nichts von selbst los.").clicked() {
+                        self.est_req = true;
+                    }
+                });
+            });
+        });
+        if self.est_req && self.prog.is_some() {
+            self.est_req = false;
+            self.mill_with_estlcam(ctx);
+        }
+        egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
+            ui.label(RichText::new(&self.status).small());
+        });
+
+        if self.mode == Mode::Cam && !self.sim_on {
+            egui::TopBottomPanel::top("ribbon").show(ctx, |ui| self.ribbon(ui));
+        }
+        match self.mode {
+            Mode::Cam => {
+                if self.sim_on {
+                    // Aufbau wie die Simulation beim Drehen: oben Bedienung, links Anzeige, rechts G-Code
+                    egui::TopBottomPanel::top("simbar").show(ctx, |ui| self.sim_bar(ui));
+                    egui::SidePanel::left("simdro").resizable(false).exact_width(240.0).show(ctx, |ui| {
+                        egui::ScrollArea::vertical().id_salt("simdroscroll").show(ui, |ui| self.sim_dro(ui));
+                    });
+                    egui::SidePanel::right("simcode").resizable(true).default_width(300.0).show(ctx, |ui| self.sim_code(ui));
+                } else {
+                    egui::SidePanel::left("left").resizable(true).default_width(290.0).show(ctx, |ui| {
+                        egui::ScrollArea::vertical().id_salt("leftscroll").show(ui, |ui| self.left_panel(ui));
+                    });
+                    egui::SidePanel::right("right").resizable(true).default_width(330.0).show(ctx, |ui| self.right_panel(ui));
+                }
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| self.cam_canvas(ui));
+            }
+            Mode::Maschine => {
+                egui::SidePanel::left("mleft").resizable(true).default_width(300.0).show(ctx, |ui| {
+                    egui::ScrollArea::vertical().id_salt("mleftscroll").show(ui, |ui| self.machine_left(ui, &st));
+                });
+                egui::TopBottomPanel::bottom("console").resizable(true).default_height(170.0).show(ctx, |ui| self.console(ui, &st));
+                egui::CentralPanel::default().show(ctx, |ui| self.machine_center(ui, &st));
+            }
+        }
+
+        self.est_window(ctx);
+        if self.zero_open {
+            let mut open = true;
+            egui::Window::new("Nullpunkt (X0 Y0 Z0)").open(&mut open).resizable(false).default_pos(egui::pos2(700.0, 170.0)).show(ctx, |ui| self.zero_editor(ui));
+            if !open {
+                self.zero_open = false;
+            }
+        }
+        // Werkzeugwechsel-Dialog
+        if let Some(tc) = &st.stream.tool_change {
+            egui::Window::new("Werkzeugwechsel").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_TOP, [0.0, 60.0]).show(ctx, |ui| {
+                ui.label(RichText::new(tc).strong());
+                ui.label("Das Programm wartet. Die Spindel ist aus.\n\n1. Werkzeug wechseln\n2. Z auf der Oberfläche neu nullen (links „Z0“, Verfahren mit Jog)\n3. Wieder auf sichere Höhe fahren\n4. „Weiter“ drücken");
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button(RichText::new("✔ Weiter").strong()).clicked() {
+                        self.sender.send(Cmd::ToolChangeDone);
+                    }
+                    if ui.button("Programm abbrechen").clicked() {
+                        self.sender.send(Cmd::Stop);
+                    }
+                });
+            });
+            if self.mode != Mode::Maschine {
+                self.mode = Mode::Maschine;
+            }
+        }
+
+        // Dialoge
+        let mut close = false;
+        let mut add: Option<Contour> = None;
+        if let Some(d) = &mut self.dialog {
+            match d {
+                Dialog::Kreis { x, y, d } => {
+                    egui::Window::new("Kreis einfügen").collapsible(false).show(ctx, |ui| {
+                        egui::Grid::new("kr").num_columns(2).show(ui, |ui| {
+                            num(ui, "Mitte X", x, 0.1, -10000.0..=10000.0, " mm");
+                            num(ui, "Mitte Y", y, 0.1, -10000.0..=10000.0, " mm");
+                            num(ui, "Durchmesser", d, 0.1, 0.1..=10000.0, " mm");
+                        });
+                        ui.horizontal(|ui| {
+                            if ui.button("Einfügen").clicked() {
+                                let c = P::new(*x, *y);
+                                add = Some(Contour { pts: circle_points(c, *d / 2.0, 0.002), closed: true, circle: Some((c, *d / 2.0)), depth: 0, parent: None, from_sketch: false });
+                            }
+                            if ui.button("Schließen").clicked() {
+                                close = true;
+                            }
+                        });
+                    });
+                }
+                Dialog::Rechteck { x, y, w, h } => {
+                    egui::Window::new("Rechteck einfügen").collapsible(false).show(ctx, |ui| {
+                        egui::Grid::new("re").num_columns(2).show(ui, |ui| {
+                            num(ui, "Ecke X", x, 0.1, -10000.0..=10000.0, " mm");
+                            num(ui, "Ecke Y", y, 0.1, -10000.0..=10000.0, " mm");
+                            num(ui, "Breite", w, 0.1, 0.1..=10000.0, " mm");
+                            num(ui, "Höhe", h, 0.1, 0.1..=10000.0, " mm");
+                        });
+                        ui.horizontal(|ui| {
+                            if ui.button("Einfügen").clicked() {
+                                add = Some(Contour {
+                                    pts: vec![P::new(*x, *y), P::new(*x + *w, *y), P::new(*x + *w, *y + *h), P::new(*x, *y + *h)],
+                                    closed: true,
+                                    circle: None,
+                                    depth: 0,
+                                    parent: None,
+                                    from_sketch: false,
+                                });
+                            }
+                            if ui.button("Schließen").clicked() {
+                                close = true;
+                            }
+                        });
+                    });
+                }
+                Dialog::Hilfe => {
+                    egui::Window::new("Hilfe").collapsible(false).default_width(520.0).show(ctx, |ui| {
+                        ui.label(HELP);
+                        if ui.button("Schließen").clicked() {
+                            close = true;
+                        }
+                    });
+                }
+            }
+        }
+        if let Some(c) = add {
+            self.project.contours.push(c);
+            analyze_nesting(&mut self.project.contours);
+            self.sel.clear();
+            self.sel.insert(self.project.contours.len() - 1);
+            if self.project.contours.len() == 1 {
+                self.view.fitted = false;
+            }
+        }
+        if close {
+            self.dialog = None;
+        }
+
+        if st.connected {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+    }
+}
+
+const HELP: &str = "ABLAUF\n\
+1. DXF laden (Datei > DXF öffnen oder ins Fenster ziehen). Maßeinheit mm, Zeichnungsnullpunkt = Werkstücknullpunkt.\n\
+2. Konturen anklicken (Shift/Strg für mehrere, Rahmen ziehen).\n\
+3. Links eine Bearbeitung wählen. Rechts Werkzeug, Tiefe usw. einstellen.\n\
+4. Reihenfolge links mit ▲▼ festlegen. „G-Code speichern“ oder „An Maschine“.\n\n\
+Z-NULL: Z = 0 ist die Werkstückoberfläche, Tiefen werden positiv eingegeben.\n\n\
+GEWINDE: Kreis der Bohrung (bzw. des Zapfens) wählen, dann „Gewinde innen/außen“. Das Programm schlägt anhand des Kreises die Größe vor. Innengewinde brauchen ein vorgebohrtes Kernloch (Ø wird angezeigt). Einzahn-Fräser fahren eine durchgehende Helix, Mehrzahn-Fräser je Abschnitt eine Umdrehung. Bei Passungsproblemen „Korrektur“ in kleinen Schritten (0,02 mm) erhöhen.\n\n\
+MASCHINE: grblHAL-Controller per USB verbinden. Nullpunkt setzen (X0/Y0/Z0), Programm starten. Bei M6 hält das Programm an, damit du das Werkzeug wechseln und Z neu nullen kannst.";
+
+
+fn op_icon(k: OpKind) -> Icon {
+    match k {
+        OpKind::KonturAussen => Icon::MillOut,
+        OpKind::KonturInnen => Icon::MillIn,
+        OpKind::AufLinie => Icon::Engrave,
+        OpKind::Tasche => Icon::Pocket,
+        OpKind::Bohren => Icon::DrillTop,
+        OpKind::GewindeInnen => Icon::ThreadMillIn,
+        OpKind::GewindeAussen => Icon::ThreadMillOut,
+        OpKind::Kreistasche => Icon::CirclePocket,
+        OpKind::Fase => Icon::Chamfer,
+    }
+}
+
+fn short_label(k: OpKind) -> &'static str {
+    match k {
+        OpKind::KonturAussen => "Kontur außen",
+        OpKind::KonturInnen => "Kontur innen",
+        OpKind::AufLinie => "Gravur / Linie",
+        OpKind::Tasche => "Tasche",
+        OpKind::Bohren => "Bohren",
+        OpKind::GewindeInnen => "Gewinde innen",
+        OpKind::GewindeAussen => "Gewinde außen",
+        OpKind::Kreistasche => "Kreistasche",
+        OpKind::Fase => "Fase",
+    }
+}
+
+fn fmt_mm(v: f64) -> String {
+    let s = format!("{:.2}", v);
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+/// Seitenansicht des Fräswerkzeugs mit Maßen (wie beim Drehen)
+fn mill_tool_drawing(ui: &mut egui::Ui, t: &Tool) {
+    let (resp, painter) = ui.allocate_painter(Vec2::new(240.0, 420.0), Sense::hover());
+    let rect = resp.rect;
+    painter.rect_filled(rect, 5.0, Color32::from_rgb(26, 28, 33));
+    let prof = t.profile();
+    let total = prof.iter().map(|q| q.0).fold(0.0, f64::max).max(1.0);
+    let rmax = prof.iter().map(|q| q.1).fold(0.0, f64::max).max(0.1);
+    let sc = ((rect.height() as f64 - 120.0) / total).min((rect.width() as f64 - 100.0) / (2.0 * rmax));
+    let cx = rect.center().x - 14.0;
+    let bottom = rect.bottom() - 44.0;
+    let to = |x: f64, y: f64| Pos2::new(cx + (x * sc) as f32, bottom - (y * sc) as f32);
+    let fl = t.flute_len_eff();
+    let steel = Color32::from_rgb(150, 156, 168);
+    let gold = Color32::from_rgb(214, 160, 40);
+    let edge = Stroke::new(1.0f32, Color32::from_rgb(70, 72, 80));
+    // Umriss als Streifen (Höhe, Radius) → beide Seiten; Schneide gold, Schaft grau
+    for w in prof.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        if (a.0 - b.0).abs() < 1e-9 && a.1.min(b.1) <= 1e-9 {
+            continue;
+        }
+        let col = if 0.5 * (a.0 + b.0) < fl - 1e-6 { gold } else { steel };
+        let poly = vec![to(-a.1, a.0), to(a.1, a.0), to(b.1, b.0), to(-b.1, b.0)];
+        painter.add(Shape::convex_polygon(poly, col, Stroke::NONE));
+    }
+    let outline: Vec<Pos2> = prof.iter().map(|q| to(q.1, q.0)).chain(prof.iter().rev().map(|q| to(-q.1, q.0))).collect();
+    painter.add(Shape::closed_line(outline, edge));
+    // Spannuten andeuten
+    if t.kind.is_endmill() || t.kind == ToolKind::Bohrer {
+        let r = t.diameter / 2.0;
+        let n = 6;
+        let start = if t.kind == ToolKind::Bohrer { t.cone_len() } else { t.corner_r_eff() };
+        for k in 0..n {
+            let y = start + (fl - start) * (k as f64 + 0.3) / n as f64;
+            painter.line_segment([to(-r, y), to(r, y + (fl - start) / n as f64 * 0.7)], Stroke::new(1.1f32, Color32::from_rgb(120, 85, 10)));
+        }
+    }
+    // Maße
+    let dimc = Color32::from_rgb(110, 170, 255);
+    let st = Stroke::new(1.0f32, dimc);
+    let f = egui::FontId::proportional(12.0);
+    let r = t.diameter / 2.0;
+    let y = bottom + 16.0;
+    painter.line_segment([Pos2::new(to(-r, 0.0).x, y), Pos2::new(to(r, 0.0).x, y)], st);
+    painter.text(Pos2::new(cx, y + 2.0), egui::Align2::CENTER_TOP, format!("Ø {}", fmt_mm(t.diameter)), f.clone(), dimc);
+    let x = to(rmax, 0.0).x + 12.0;
+    painter.line_segment([Pos2::new(x, bottom), Pos2::new(x, to(0.0, fl).y)], st);
+    painter.text(Pos2::new(x + 3.0, (bottom + to(0.0, fl).y) / 2.0), egui::Align2::LEFT_CENTER, format!("{}", fmt_mm(fl)), f.clone(), dimc);
+    let x2 = x + 34.0;
+    painter.line_segment([Pos2::new(x2, bottom), Pos2::new(x2, to(0.0, total).y)], st);
+    painter.text(Pos2::new(x2 + 3.0, to(0.0, total * 0.6).y), egui::Align2::LEFT_CENTER, format!("{}", fmt_mm(total)), f.clone(), dimc);
+    let extra = match t.kind {
+        ToolKind::Gravierstichel | ToolKind::Fasenfraeser => format!("{}° · Spitze Ø{}", fmt_mm(t.angle), fmt_mm(t.tip_d)),
+        ToolKind::Bohrer => format!("Spitze {}°", fmt_mm(t.angle)),
+        ToolKind::Gewindefraeser => format!("{} Zahnreihen", t.teeth),
+        ToolKind::Kugelfraeser => format!("R{} · z = {}", fmt_mm(t.diameter / 2.0), t.flutes),
+        ToolKind::Torusfraeser => format!("R{} · z = {}", fmt_mm(t.corner_r_eff()), t.flutes),
+        _ => format!("z = {}", t.flutes),
+    };
+    painter.text(rect.left_top() + Vec2::new(8.0, 6.0), egui::Align2::LEFT_TOP, format!("T{} · {}", t.id, t.kind.label()), egui::FontId::proportional(12.0), Color32::from_gray(200));
+    painter.text(rect.left_top() + Vec2::new(8.0, 24.0), egui::Align2::LEFT_TOP, extra, egui::FontId::proportional(11.0), Color32::GRAY);
+    if t.rpm > 0.0 {
+        painter.text(rect.left_top() + Vec2::new(8.0, 40.0), egui::Align2::LEFT_TOP, format!("{:.0} U/min · F{:.0}", t.rpm, t.feed), egui::FontId::proportional(11.0), Color32::GRAY);
+    }
+}
+
+/// Höhenfeld als Netz (Oberfläche mit Normalen, Seitenwände, Boden)
+fn heightmap_mesh(hm: &cam::HeightMap) -> crate::gl3d::MeshData {
+    use crate::gl3d::MeshData;
+    let mut m = MeshData::default();
+    let (nx, ny) = (hm.nx, hm.ny);
+    if nx < 2 || ny < 2 {
+        return m;
+    }
+    let c = hm.cell;
+    let h = |i: usize, j: usize| hm.h[j * nx + i] as f64;
+    let xs = |i: usize| hm.x0 + (i as f64 + 0.5) * c;
+    let ys = |j: usize| hm.y0 + (j as f64 + 0.5) * c;
+    // ab diesem Höhensprung zwischen Nachbarn ist es eine Wand (keine Schräge)
+    let steep = (2.5 * c).max(0.05);
+    let span = (hm.top - hm.bottom).max(0.01);
+    let top_col = [0.80f32, 0.70, 0.52, 1.0];
+    let col_at = |z: f64| -> [f32; 4] {
+        let f = ((hm.top - z) / span).clamp(0.0, 1.0) as f32;
+        if f < 1e-3 {
+            top_col
+        } else {
+            [0.55 + 0.2 * (1.0 - f), 0.68 + 0.12 * (1.0 - f), 0.86, 1.0]
+        }
+    };
+    let wall_col = |z_lo: f64, z_hi: f64| -> [f32; 4] {
+        let c = col_at(0.5 * (z_lo + z_hi));
+        [c[0] * 0.92, c[1] * 0.92, c[2] * 0.95, 1.0]
+    };
+    // gemeinsame Gitterpunkte für alle glatten Stellen (Normale nur aus Nachbarn ohne Wand)
+    for j in 0..ny {
+        for i in 0..nx {
+            let hc = h(i, j);
+            let grad = |a: Option<f64>, b: Option<f64>| -> f64 {
+                let mut g = 0.0;
+                let mut n = 0.0;
+                if let Some(v) = a.filter(|v| (v - hc).abs() < steep) {
+                    g += hc - v;
+                    n += 1.0;
+                }
+                if let Some(v) = b.filter(|v| (v - hc).abs() < steep) {
+                    g += v - hc;
+                    n += 1.0;
+                }
+                if n > 0.0 {
+                    g / (n * c)
+                } else {
+                    0.0
+                }
+            };
+            let gx = grad((i > 0).then(|| h(i - 1, j)), (i + 1 < nx).then(|| h(i + 1, j)));
+            let gy = grad((j > 0).then(|| h(i, j - 1)), (j + 1 < ny).then(|| h(i, j + 1)));
+            m.vertex([xs(i), ys(j), hc], [-gx, -gy, 1.0], col_at(hc));
+        }
+    }
+    // Schnittpunkt der Wand auf der Kante zwischen tieferer Zelle lo und höherer Zelle hi
+    let cross = |lo: (usize, usize), hi: (usize, usize)| -> [f64; 2] {
+        let (kl, kh) = (lo.1 * nx + lo.0, hi.1 * nx + hi.0);
+        let pl = [xs(lo.0), ys(lo.1)];
+        let ph = [xs(hi.0), ys(hi.1)];
+        let len = ((ph[0] - pl[0]).powi(2) + (ph[1] - pl[1]).powi(2)).sqrt();
+        let hl = hm.h[kl];
+        // Wand von der unberührten Oberfläche: Abstand zur gesamten gefrästen Fläche (jede Tiefe)
+        if hm.h[kh] as f64 >= hm.top - 1e-3 && hm.sda[kl].is_finite() && hm.sda[kh].is_finite() && hm.sda[kl] < 0.0 && hm.sda[kh] >= 0.0 {
+            let (a, b) = (-hm.sda[kl] as f64, hm.sda[kh] as f64);
+            let t = if a + b > 1e-9 { (a / (a + b)).clamp(0.02, 0.98) } else { 0.5 };
+            return [pl[0] + (ph[0] - pl[0]) * t, pl[1] + (ph[1] - pl[1]) * t];
+        }
+        let dl = if hm.sd[kl].is_finite() { (-hm.sd[kl] as f64).max(0.0) } else { 0.5 * len };
+        let t = if (hm.zn[kh] - hl).abs() <= 0.15 && hm.sdn[kh].is_finite() && dl + (hm.sdn[kh] as f64) > 1e-9 {
+            dl / (dl + hm.sdn[kh] as f64)
+        } else {
+            dl / len
+        };
+        let t = t.clamp(0.02, 0.98);
+        [pl[0] + (ph[0] - pl[0]) * t, pl[1] + (ph[1] - pl[1]) * t]
+    };
+    let up = [0.0, 0.0, 1.0];
+    let tri = |m: &mut MeshData, a: (usize, usize), b: (usize, usize), cc: (usize, usize)| {
+        let ids = [a, b, cc];
+        let hs = [h(a.0, a.1), h(b.0, b.1), h(cc.0, cc.1)];
+        let hmax = hs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let hmin = hs.iter().copied().fold(f64::INFINITY, f64::min);
+        if hmax - hmin < steep {
+            let v = |q: (usize, usize)| (q.1 * nx + q.0) as u32;
+            m.tri(v(a), v(b), v(cc));
+            return;
+        }
+        // Wand: eine Ecke steht allein auf der einen Seite
+        let mid = 0.5 * (hmax + hmin);
+        let high = [hs[0] > mid, hs[1] > mid, hs[2] > mid];
+        let lone = if high[0] != high[1] && high[0] != high[2] {
+            0
+        } else if high[1] != high[0] && high[1] != high[2] {
+            1
+        } else {
+            2
+        };
+        let (o1, o2) = ((lone + 1) % 3, (lone + 2) % 3);
+        let (pl, p1, p2) = (ids[lone], ids[o1], ids[o2]);
+        let (hl, h1, h2) = (hs[lone], hs[o1], hs[o2]);
+        let x1 = if high[lone] { cross(p1, pl) } else { cross(pl, p1) };
+        let x2 = if high[lone] { cross(p2, pl) } else { cross(pl, p2) };
+        let pos = |q: (usize, usize), z: f64| [xs(q.0), ys(q.1), z];
+        // allein stehende Ecke
+        let cl = col_at(hl);
+        let a0 = m.vertex(pos(pl, hl), up, cl);
+        let a1 = m.vertex([x1[0], x1[1], hl], up, cl);
+        let a2 = m.vertex([x2[0], x2[1], hl], up, cl);
+        m.tri(a0, a1, a2);
+        // die beiden anderen
+        let b1 = m.vertex([x1[0], x1[1], h1], up, col_at(h1));
+        let b2 = m.vertex(pos(p1, h1), up, col_at(h1));
+        let b3 = m.vertex(pos(p2, h2), up, col_at(h2));
+        let b4 = m.vertex([x2[0], x2[1], h2], up, col_at(h2));
+        m.tri(b1, b2, b3);
+        m.tri(b1, b3, b4);
+        // senkrechte Wand zwischen den Schnittpunkten, Normale zur tieferen Seite
+        let d = [x2[0] - x1[0], x2[1] - x1[1]];
+        let l = (d[0] * d[0] + d[1] * d[1]).sqrt();
+        if l > 1e-9 {
+            let mut n = [-d[1] / l, d[0] / l, 0.0];
+            let lowp = if high[lone] { [xs(p1.0), ys(p1.1)] } else { [xs(pl.0), ys(pl.1)] };
+            if (lowp[0] - x1[0]) * n[0] + (lowp[1] - x1[1]) * n[1] < 0.0 {
+                n = [-n[0], -n[1], 0.0];
+            }
+            let wc = wall_col(hl.min(h1).min(h2), hl.max(h1).max(h2));
+            let w0 = m.vertex([x1[0], x1[1], hl], n, wc);
+            let w1 = m.vertex([x2[0], x2[1], hl], n, wc);
+            let w2 = m.vertex([x2[0], x2[1], h2], n, wc);
+            let w3 = m.vertex([x1[0], x1[1], h1], n, wc);
+            m.tri(w0, w1, w2);
+            m.tri(w0, w2, w3);
+        }
+    };
+    for j in 0..ny - 1 {
+        for i in 0..nx - 1 {
+            let (a, b, cc, d) = ((i, j), (i + 1, j), (i + 1, j + 1), (i, j + 1));
+            // Diagonale mit dem kleineren Höhenunterschied
+            if (h(a.0, a.1) - h(cc.0, cc.1)).abs() <= (h(b.0, b.1) - h(d.0, d.1)).abs() {
+                tri(&mut m, a, b, cc);
+                tri(&mut m, a, cc, d);
+            } else {
+                tri(&mut m, a, b, d);
+                tri(&mut m, b, cc, d);
+            }
+        }
+    }
+    // Seitenwände bis zum Boden und Boden
+    let wall = [0.70f32, 0.60, 0.44, 1.0];
+    let bot = hm.bottom - 0.01;
+    let edges: [(Vec<(usize, usize)>, [f64; 3]); 4] = [
+        ((0..nx).map(|i| (i, 0)).collect(), [0.0, -1.0, 0.0]),
+        ((0..nx).map(|i| (i, ny - 1)).collect(), [0.0, 1.0, 0.0]),
+        ((0..ny).map(|j| (0, j)).collect(), [-1.0, 0.0, 0.0]),
+        ((0..ny).map(|j| (nx - 1, j)).collect(), [1.0, 0.0, 0.0]),
+    ];
+    for (pts, n) in edges.iter() {
+        for w in pts.windows(2) {
+            let (i0, j0) = w[0];
+            let (i1, j1) = w[1];
+            m.flat_quad([[xs(i0), ys(j0), h(i0, j0)], [xs(i1), ys(j1), h(i1, j1)], [xs(i1), ys(j1), bot], [xs(i0), ys(j0), bot]], *n, wall);
+        }
+    }
+    m.flat_quad([[xs(0), ys(0), bot], [xs(nx - 1), ys(0), bot], [xs(nx - 1), ys(ny - 1), bot], [xs(0), ys(ny - 1), bot]], [0.0, 0.0, -1.0], wall);
+    m
+}
+
+/// Fräser als 3D-Körper (Schneide hell, Schaft dunkler), Spitze bei p
+fn mill_tool_mesh(t: &Tool, p: P3) -> crate::gl3d::MeshData {
+    use crate::gl3d::MeshData;
+    let prof = t.profile();
+    let fl = t.flute_len_eff();
+    let mut m = MeshData::default();
+    let cut = Color32::from_rgb(222, 205, 150);
+    let shank = Color32::from_rgb(150, 156, 168);
+    let pp = prof.clone();
+    crate::view3d::revolve(&mut m, &prof, 0.0, std::f64::consts::TAU, 48, &|e| if pp.get(e).map_or(false, |q| q.0 < fl - 1e-6) { cut } else { shank }, shank);
+    // Achse X → Z drehen und an die Spitze setzen
+    m.transform(|q| [p.x + q[1], p.y + q[2], p.z + q[0]], |n| [n[1], n[2], n[0]]);
+    m
+}

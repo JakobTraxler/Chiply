@@ -1,0 +1,1950 @@
+//! Werkzeugwege erzeugen.
+
+use crate::fraes::geom::*;
+use crate::fraes::model::*;
+use crate::fraes::thread;
+use std::f64::consts::PI;
+
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct P3 {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+}
+
+impl P3 {
+    pub const fn new(x: f64, y: f64, z: f64) -> Self {
+        P3 { x, y, z }
+    }
+    pub fn xy(&self) -> P {
+        P::new(self.x, self.y)
+    }
+    pub fn dist(&self, o: P3) -> f64 {
+        ((self.x - o.x).powi(2) + (self.y - o.y).powi(2) + (self.z - o.z).powi(2)).sqrt()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum Mv {
+    Rapid(P3),
+    Feed { to: P3, f: f64 },
+    /// Kreisbogen / Helix in der XY-Ebene, Mittelpunkt absolut
+    Arc { to: P3, c: P, ccw: bool, f: f64 },
+    Comment(String),
+    ToolChange(Tool),
+    Spindle { rpm: f64, delay: f64 },
+    SpindleOff,
+    Dwell(f64),
+    /// Markiert den Beginn einer Bearbeitung (Index in Project.ops)
+    OpStart(usize),
+}
+
+/// Sammelt Bewegungen und merkt sich die aktuelle Position
+pub struct Em {
+    pub mv: Vec<Mv>,
+    pub pos: P3,
+    pub safe_z: f64,
+    pub clearance: f64,
+}
+
+impl Em {
+    pub fn new(safe_z: f64, clearance: f64) -> Self {
+        Em { mv: Vec::new(), pos: P3::new(0.0, 0.0, safe_z), safe_z, clearance }
+    }
+    pub fn comment(&mut self, s: String) {
+        self.mv.push(Mv::Comment(s));
+    }
+    pub fn rapid(&mut self, p: P3) {
+        if p.dist(self.pos) > 1e-9 {
+            self.mv.push(Mv::Rapid(p));
+            self.pos = p;
+        }
+    }
+    pub fn feed(&mut self, p: P3, f: f64) {
+        if p.dist(self.pos) > 1e-9 {
+            self.mv.push(Mv::Feed { to: p, f });
+            self.pos = p;
+        }
+    }
+    pub fn arc(&mut self, to: P3, c: P, ccw: bool, f: f64) {
+        self.mv.push(Mv::Arc { to, c, ccw, f });
+        self.pos = to;
+    }
+    pub fn retract_safe(&mut self) {
+        if self.pos.z < self.safe_z - 1e-9 {
+            self.rapid(P3::new(self.pos.x, self.pos.y, self.safe_z));
+        }
+    }
+    /// Auf Sicherheitshöhe zur Position fahren und bis kurz über `z_air` absenken
+    pub fn go_above_z(&mut self, p: P, z_air: f64) {
+        let same_xy = self.pos.xy().dist(p) < 1e-6;
+        if !same_xy {
+            self.retract_safe();
+            self.rapid(P3::new(p.x, p.y, self.pos.z.max(self.safe_z)));
+        }
+        if self.pos.z > z_air {
+            self.rapid(P3::new(p.x, p.y, z_air));
+        }
+    }
+    /// Zur Position über der Oberfläche (z_top + Sicherheitsabstand)
+    pub fn go_above(&mut self, p: P, z_top: f64) {
+        let za = z_top + self.clearance;
+        self.go_above_z(p, za);
+    }
+    pub fn retract_clear(&mut self, z_top: f64) {
+        let za = z_top + self.clearance;
+        if self.pos.z < za {
+            self.rapid(P3::new(self.pos.x, self.pos.y, za));
+        }
+    }
+}
+
+pub struct Program {
+    pub moves: Vec<Mv>,
+    pub warnings: Vec<String>,
+    pub errors: Vec<String>,
+}
+
+/// Tiefenstufen von z_top bis z_bottom
+fn layers(z_top: f64, depth: f64, step: f64) -> Vec<f64> {
+    let step = if step <= 0.0 { depth } else { step };
+    let n = (depth / step - 1e-9).ceil().max(1.0) as usize;
+    (1..=n).map(|i| z_top - depth * i as f64 / n as f64).collect()
+}
+
+/// Geschlossene Schleife mit Bogenlängen-Parametrisierung
+struct LoopWalker<'a> {
+    pts: &'a [P],
+    cum: Vec<f64>,
+    per: f64,
+}
+
+impl<'a> LoopWalker<'a> {
+    fn new(pts: &'a [P]) -> Self {
+        let n = pts.len();
+        let mut cum = vec![0.0; n + 1];
+        for i in 0..n {
+            cum[i + 1] = cum[i] + pts[i].dist(pts[(i + 1) % n]);
+        }
+        let per = cum[n];
+        LoopWalker { pts, cum, per }
+    }
+    fn at(&self, s: f64) -> P {
+        let n = self.pts.len();
+        let s = s.rem_euclid(self.per);
+        // binäre Suche
+        let i = match self.cum.binary_search_by(|v| v.partial_cmp(&s).unwrap()) {
+            Ok(i) => i.min(n - 1),
+            Err(i) => (i - 1).min(n - 1),
+        };
+        let l = self.cum[i + 1] - self.cum[i];
+        let t = if l > 1e-12 { (s - self.cum[i]) / l } else { 0.0 };
+        self.pts[i].lerp(self.pts[(i + 1) % n], t)
+    }
+    /// Bruchstellen (Eckpunkte) im Intervall (s0, s1)
+    fn vertices_between(&self, s0: f64, s1: f64) -> Vec<f64> {
+        let mut v = Vec::new();
+        if self.per <= 0.0 {
+            return v;
+        }
+        let k0 = (s0 / self.per).floor() as i64;
+        let k1 = (s1 / self.per).floor() as i64;
+        for k in k0..=k1 {
+            let base = k as f64 * self.per;
+            for c in &self.cum[..self.pts.len()] {
+                let s = base + c;
+                if s > s0 + 1e-9 && s < s1 - 1e-9 {
+                    v.push(s);
+                }
+            }
+        }
+        v
+    }
+}
+
+struct Tabs {
+    /// Intervalle auf [0, per)
+    spans: Vec<(f64, f64)>,
+    z: f64,
+    /// dreieckige Haltestege: Mitten, halbe Länge des flachen Stücks (Werkzeugradius), Länge der Schräge
+    tri: bool,
+    centers: Vec<f64>,
+    flat: f64,
+    slope: f64,
+    zb: f64,
+    /// alle Knickstellen (für die Zerlegung der Bahn)
+    marks: Vec<f64>,
+}
+
+impl Tabs {
+    fn none() -> Tabs {
+        Tabs { spans: Vec::new(), z: f64::NEG_INFINITY, tri: false, centers: Vec::new(), flat: 0.0, slope: 1.0, zb: f64::NEG_INFINITY, marks: Vec::new() }
+    }
+    fn contains(&self, s: f64, per: f64) -> bool {
+        let s = s.rem_euclid(per);
+        self.spans.iter().any(|&(a, b)| {
+            if a <= b {
+                s > a && s < b
+            } else {
+                s > a || s < b
+            }
+        })
+    }
+    /// Höhe der Werkzeugspitze über einem dreieckigen Steg an der Stelle s (−∞ außerhalb)
+    fn tri_z(&self, s: f64, per: f64) -> f64 {
+        let mut best = f64::NEG_INFINITY;
+        for &c in &self.centers {
+            let mut d = (s - c).rem_euclid(per);
+            if d > per / 2.0 {
+                d = per - d;
+            }
+            let t = 1.0 - (d - self.flat).max(0.0) / self.slope.max(1e-6);
+            if t > 0.0 {
+                best = best.max(self.zb + (self.z - self.zb) * t.min(1.0));
+            }
+        }
+        best
+    }
+    fn bounds_between(&self, s0: f64, s1: f64, per: f64) -> Vec<f64> {
+        let mut v = Vec::new();
+        let k0 = (s0 / per).floor() as i64;
+        let k1 = (s1 / per).floor() as i64;
+        for k in k0..=k1 {
+            for &x in &self.marks {
+                let s = k as f64 * per + x;
+                if s > s0 + 1e-9 && s < s1 - 1e-9 {
+                    v.push(s);
+                }
+            }
+        }
+        v
+    }
+}
+
+/// Entlang der Schleife von s0 über `len` fahren; Z linear von z0 nach z1, Haltestege berücksichtigen
+fn walk(em: &mut Em, w: &LoopWalker, s0: f64, len: f64, z0: f64, z1: f64, tabs: &Tabs, f: f64) {
+    if len <= 1e-9 {
+        return;
+    }
+    let s1 = s0 + len;
+    let mut bps = w.vertices_between(s0, s1);
+    let tab_b = tabs.bounds_between(s0, s1, w.per);
+    bps.extend(tab_b.iter().copied());
+    bps.push(s1);
+    bps.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let zbase = |s: f64| z0 + (z1 - z0) * ((s - s0) / len).clamp(0.0, 1.0);
+    let has_tabs = !tabs.spans.is_empty();
+    let mut prev_s = s0;
+    for s in bps {
+        if s - prev_s < 1e-9 && s < s1 - 1e-9 {
+            continue;
+        }
+        let p = w.at(s);
+        let zb = zbase(s);
+        if has_tabs && tabs.tri {
+            // dreieckiger Steg: Werkzeug fährt schräg darüber
+            em.feed(P3::new(p.x, p.y, zb.max(tabs.tri_z(s, w.per))), f);
+        } else if has_tabs {
+            let mid_in = tabs.contains((prev_s + s) / 2.0, w.per);
+            let z_here = if mid_in { zb.max(tabs.z) } else { zb };
+            // Steg-Grenze: senkrecht hoch/runter
+            if mid_in && em.pos.z < tabs.z - 1e-9 {
+                em.feed(P3::new(em.pos.x, em.pos.y, tabs.z), f);
+            }
+            em.feed(P3::new(p.x, p.y, z_here), f);
+            let next_in = tabs.contains(s + 1e-6, w.per);
+            if mid_in && !next_in && zb < tabs.z {
+                em.feed(P3::new(p.x, p.y, zb), f);
+            }
+        } else {
+            em.feed(P3::new(p.x, p.y, zb), f);
+        }
+        prev_s = s;
+    }
+}
+
+/// Geschlossene Schleife auf allen Tiefen fräsen (mit Rampe), Start bei loop[0]
+#[allow(clippy::too_many_arguments)]
+fn cut_loop_layers(em: &mut Em, lp: &[P], zs: &[f64], z_start: f64, tool: &Tool, ramp_deg: f64, tabs: &Tabs) {
+    let w = LoopWalker::new(lp);
+    if w.per < 1e-6 {
+        return;
+    }
+    em.go_above(lp[0], z_start);
+    em.feed(P3::new(lp[0].x, lp[0].y, z_start), tool.plunge);
+    let mut s = 0.0;
+    let mut zp = z_start;
+    for &z in zs {
+        if ramp_deg > 0.1 && ramp_deg < 89.0 {
+            let len = (zp - z) / ramp_deg.to_radians().tan();
+            walk(em, &w, s, len, zp, z, tabs, tool.feed);
+            s += len;
+        } else {
+            em.feed(P3::new(em.pos.x, em.pos.y, z), tool.plunge);
+        }
+        walk(em, &w, s, w.per, z, z, tabs, tool.feed);
+        s += w.per;
+        zp = z;
+    }
+}
+
+fn order_nearest<T, F: Fn(&T) -> P>(items: Vec<T>, start: P, pos: F) -> Vec<T> {
+    let mut rest = items;
+    let mut out = Vec::with_capacity(rest.len());
+    let mut cur = start;
+    while !rest.is_empty() {
+        let mut bi = 0;
+        let mut bd = f64::INFINITY;
+        for (i, it) in rest.iter().enumerate() {
+            let d = pos(it).dist(cur);
+            if d < bd {
+                bd = d;
+                bi = i;
+            }
+        }
+        let it = rest.swap_remove(bi);
+        cur = pos(&it);
+        out.push(it);
+    }
+    out
+}
+
+fn reversed(l: &[P]) -> Vec<P> {
+    let mut v = l.to_vec();
+    v.reverse();
+    v
+}
+
+/// Bogenlänge des Punkts der Schleife, der p am nächsten liegt
+fn nearest_s(w: &LoopWalker, p: P) -> f64 {
+    let n = w.pts.len();
+    let mut best = (f64::INFINITY, 0.0);
+    for i in 0..n {
+        let a = w.pts[i];
+        let b = w.pts[(i + 1) % n];
+        let ab = b.sub(a);
+        let l2 = ab.dot(ab);
+        let t = if l2 > 1e-18 { (p.sub(a).dot(ab) / l2).clamp(0.0, 1.0) } else { 0.0 };
+        let d = a.lerp(b, t).dist(p);
+        if d < best.0 {
+            best = (d, w.cum[i] + t * (w.cum[i + 1] - w.cum[i]));
+        }
+    }
+    best.1
+}
+
+/// Haltestege auf einer Schleife: gleichmäßig verteilt oder an vorgegebenen Stellen (Punkte nahe der Bahn)
+fn make_tabs(op: &Operation, tool: &Tool, w: &LoopWalker, z_bottom: f64, at: &[P], maxd: f64) -> Tabs {
+    if !op.tabs || op.tab_count == 0 || op.tab_height <= 0.0 || w.per < 1e-6 {
+        return Tabs::none();
+    }
+    let per = w.per;
+    let len = op.tab_width + tool.diameter;
+    let centers: Vec<f64> = if at.is_empty() {
+        if len * op.tab_count as f64 > per * 0.8 {
+            return Tabs::none();
+        }
+        let n = op.tab_count as usize;
+        (0..n).map(|i| per * (i as f64 + 0.5) / n as f64).collect()
+    } else {
+        at.iter()
+            .filter_map(|&q| {
+                let s = nearest_s(w, q);
+                (w.at(s).dist(q) < maxd).then_some(s)
+            })
+            .collect()
+    };
+    if centers.is_empty() {
+        return Tabs::none();
+    }
+    let spans: Vec<(f64, f64)> = centers.iter().map(|&c| ((c - len / 2.0).rem_euclid(per), (c + len / 2.0).rem_euclid(per))).collect();
+    let r = tool.diameter / 2.0;
+    let mut marks: Vec<f64> = spans.iter().flat_map(|&(a, b)| [a, b]).collect();
+    if op.tab_tri {
+        for &c in &centers {
+            marks.push((c - r).rem_euclid(per));
+            marks.push((c + r).rem_euclid(per));
+        }
+    }
+    Tabs { spans, z: z_bottom + op.tab_height, tri: op.tab_tri, centers, flat: r, slope: (op.tab_width / 2.0).max(0.05), zb: z_bottom, marks }
+}
+
+/// Schleife am Punkt der Bahn beginnen lassen, der p am nächsten liegt (Punkt wird eingefügt)
+fn rotate_to_point(l: &[P], p: P) -> Vec<P> {
+    let n = l.len();
+    if n < 2 {
+        return l.to_vec();
+    }
+    let mut best = (f64::INFINITY, 0usize, 0.0);
+    for i in 0..n {
+        let a = l[i];
+        let b = l[(i + 1) % n];
+        let ab = b.sub(a);
+        let l2 = ab.dot(ab);
+        let t = if l2 > 1e-18 { (p.sub(a).dot(ab) / l2).clamp(0.0, 1.0) } else { 0.0 };
+        let d = a.lerp(b, t).dist(p);
+        if d < best.0 {
+            best = (d, i, t);
+        }
+    }
+    let (_, i, t) = best;
+    let q = l[i].lerp(l[(i + 1) % n], t);
+    let mut v = vec![q];
+    for k in 1..=n {
+        let pt = l[(i + k) % n];
+        if pt.dist(*v.last().unwrap()) > 1e-9 {
+            v.push(pt);
+        }
+    }
+    while v.len() > 1 && v.last().unwrap().dist(q) < 1e-9 {
+        v.pop();
+    }
+    v
+}
+
+/// Ecken räumen: an scharfen Ecken der Werkzeugbahn bis an die Konturecke hinein- und zurückfahren.
+/// Diagonal (Dogbone) oder seitlich entlang einer Wand (T-Bone). `wall` = Abstand Werkzeugmitte–Wand (Radius + Aufmaß).
+fn dogbone(l: &[P], region: &[Vec<P>], wall: f64, style: CornerStyle) -> Vec<P> {
+    let n = l.len();
+    if n < 3 {
+        return l.to_vec();
+    }
+    let mut out = Vec::with_capacity(n + 16);
+    for i in 0..n {
+        let prev = l[(i + n - 1) % n];
+        let v = l[i];
+        let next = l[(i + 1) % n];
+        out.push(v);
+        let d1 = v.sub(prev).norm();
+        let d2 = next.sub(v).norm();
+        let turn = d1.cross(d2).atan2(d1.dot(d2)).abs();
+        if turn < 15f64.to_radians() || turn > 170f64.to_radians() {
+            continue;
+        }
+        // nächste Ecke der Kontur (mit Nachbarpunkten für die Wandrichtungen)
+        let mut best = (f64::INFINITY, v, v, v);
+        for lp in region {
+            let m = lp.len();
+            for (k, q) in lp.iter().enumerate() {
+                let dd = q.dist(v);
+                if dd < best.0 {
+                    best = (dd, *q, lp[(k + m - 1) % m], lp[(k + 1) % m]);
+                }
+            }
+        }
+        let (dd, c, ca, cb) = best;
+        // echte Ecke: Abstand passt zum Knickwinkel und liegt außen am Knick
+        let expect = wall / (turn / 2.0).cos();
+        let u = c.sub(v).norm();
+        let outward = d1.sub(d2).norm();
+        if (dd - expect).abs() > 0.1 * wall + 0.05 || u.dot(outward) < 0.85 || dd < wall + 0.01 {
+            continue;
+        }
+        let target = match style {
+            CornerStyle::Diagonal => v.add(u.mul(dd - wall)),
+            _ => {
+                // entlang einer Wand: Mitte bleibt im Abstand `wall` zu dieser Wand und berührt die Ecke
+                let e1 = c.sub(ca).norm();
+                let e2 = cb.sub(c).norm();
+                let n_of = |e: P| {
+                    let w = v.sub(c);
+                    w.sub(e.mul(w.dot(e))).norm()
+                };
+                let along1 = match style {
+                    CornerStyle::X => e1.x.abs() >= e2.x.abs(),
+                    CornerStyle::Y => e1.y.abs() >= e2.y.abs(),
+                    _ => c.dist(ca) >= c.dist(cb),
+                };
+                let e = if along1 { e1 } else { e2 };
+                c.add(n_of(e).mul(wall))
+            }
+        };
+        out.push(target);
+        out.push(v);
+    }
+    out
+}
+
+/// Helix-Eintauchen um Mittelpunkt c; endet auf dem Kreis (bei c + (rh, 0)) auf Tiefe z
+#[allow(clippy::too_many_arguments)]
+fn helix_down(em: &mut Em, c: P, rh: f64, zp: f64, z: f64, ang_deg: f64, ccw: bool, f: f64) {
+    let p0 = P::new(c.x + rh, c.y);
+    em.feed(P3::new(p0.x, p0.y, zp), f);
+    let dz = (2.0 * PI * rh * ang_deg.to_radians().tan()).max(0.01);
+    let turns = ((zp - z) / dz).ceil().clamp(1.0, 500.0) as usize;
+    for i in 1..=turns {
+        let zi = zp - (zp - z) * i as f64 / turns as f64;
+        em.arc(P3::new(p0.x, p0.y, zi), c, ccw, f);
+    }
+    // Boden glätten
+    em.arc(P3::new(p0.x, p0.y, z), c, ccw, f);
+}
+
+/// Bahn eines Taschenschritts: geschlossene Schleife oder offene Linie (Zick-Zack)
+enum Cut {
+    Loop(Vec<P>),
+    Line(Vec<P>),
+    /// offene Bahn, zu der nie in der Tiefe verbunden wird (einseitige Zeilen, Restmaterial)
+    Row(Vec<P>),
+}
+
+impl Cut {
+    fn pts(&self) -> &[P] {
+        match self {
+            Cut::Loop(l) | Cut::Line(l) | Cut::Row(l) => l,
+        }
+    }
+    /// Schleife zum Rampen (offene Linie: hin und zurück)
+    fn ramp_loop(&self) -> Vec<P> {
+        match self {
+            Cut::Loop(l) => l.clone(),
+            Cut::Line(l) | Cut::Row(l) => {
+                let mut v = l.clone();
+                if l.len() > 2 {
+                    v.extend(l[1..l.len() - 1].iter().rev());
+                }
+                v
+            }
+        }
+    }
+}
+
+/// Rampe entlang der Bahn von zp nach z; endet am Bahnanfang
+fn ramp_on(em: &mut Em, cut: &Cut, zp: f64, z: f64, ang_deg: f64, tool: &Tool) {
+    let rl = cut.ramp_loop();
+    let w = LoopWalker::new(&rl);
+    if ang_deg <= 0.1 || ang_deg >= 89.0 || w.per < 0.05 {
+        em.feed(P3::new(rl[0].x, rl[0].y, z), tool.plunge);
+        return;
+    }
+    let len = (zp - z) / ang_deg.to_radians().tan();
+    walk(em, &w, 0.0, len, zp, z, &Tabs::none(), tool.feed);
+    let back = (w.per - len.rem_euclid(w.per)).rem_euclid(w.per);
+    walk(em, &w, len, back, z, z, &Tabs::none(), tool.feed);
+}
+
+fn bbox_center(pts: &[P]) -> P {
+    let mut bb = BBox::empty();
+    for p in pts {
+        bb.add(*p);
+    }
+    P::new((bb.min.x + bb.max.x) / 2.0, (bb.min.y + bb.max.y) / 2.0)
+}
+
+/// Taschenbahnen Ebene für Ebene abfahren, mit Eintauchstrategie
+#[allow(clippy::too_many_arguments)]
+fn run_layers(em: &mut Em, op: &Operation, tool: &Tool, seq: &[Cut], zs: &[f64], safe_link: &dyn Fn(P, P) -> bool, helix_fits: &dyn Fn(P, f64) -> bool) {
+    let mut zp = op.z_top;
+    for &z in zs {
+        let mut first = true;
+        for cut in seq {
+            let path = cut.pts();
+            if path.is_empty() {
+                continue;
+            }
+            let start = path[0];
+            let is_row = matches!(cut, Cut::Row(_));
+            let linked = !first && !is_row && em.pos.z <= z + 1e-9 && safe_link(em.pos.xy(), start);
+            if linked {
+                em.feed(P3::new(start.x, start.y, z), tool.feed);
+            } else {
+                // über bereits geräumter Ebene positionieren
+                if first && (zp - op.z_top).abs() < 1e-9 {
+                    em.go_above(start, op.z_top);
+                } else if !first && safe_link(em.pos.xy(), start) {
+                    // kurz abheben: über der vorigen Ebene ist innerhalb der Tasche alles frei
+                    let zh = (zp + 0.5).min(op.z_top + 0.5);
+                    em.rapid(P3::new(em.pos.x, em.pos.y, zh.max(em.pos.z)));
+                    em.rapid(P3::new(start.x, start.y, em.pos.z));
+                } else {
+                    em.retract_clear(op.z_top);
+                    em.go_above_z(start, zp + 0.5);
+                }
+                em.feed(P3::new(start.x, start.y, zp), tool.plunge);
+                if zp - z > 1e-9 {
+                    let mut done = false;
+                    if op.entry == Entry::Helix && op.ramp_angle > 0.1 {
+                        let rh = (op.helix_pct.clamp(10.0, 95.0) / 100.0 * tool.diameter) / 2.0;
+                        let mut cands = vec![start];
+                        if path.len() >= 2 {
+                            cands.push(path[0].lerp(path[1], 0.5));
+                        }
+                        cands.push(bbox_center(path));
+                        for c in cands {
+                            if helix_fits(c, rh) && (c.dist(start) < 1e-9 || safe_link(c, start)) {
+                                if c.dist(start) > 1e-9 {
+                                    em.feed(P3::new(c.x, c.y, zp), tool.feed);
+                                }
+                                helix_down(em, c, rh, zp, z, op.ramp_angle, op.climb, tool.feed);
+                                em.feed(P3::new(start.x, start.y, z), tool.feed);
+                                done = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !done {
+                        let ang = if op.entry == Entry::Senkrecht { 0.0 } else { op.ramp_angle };
+                        ramp_on(em, cut, zp, z, ang, tool);
+                    }
+                }
+            }
+            match cut {
+                Cut::Loop(l) => {
+                    let w = LoopWalker::new(l);
+                    walk(em, &w, 0.0, w.per, z, z, &Tabs::none(), tool.feed);
+                }
+                Cut::Line(l) | Cut::Row(l) => {
+                    for q in &l[1..] {
+                        em.feed(P3::new(q.x, q.y, z), tool.feed);
+                    }
+                }
+            }
+            first = false;
+        }
+        zp = z;
+    }
+}
+
+/// Zick-Zack-Zeilen innerhalb der Bahnbegrenzung `bnd` (Werkzeugmitte), Winkel in Grad
+fn zigzag_chains(bnd: &[Vec<P>], angle_deg: f64, stepover: f64, safe: &dyn Fn(P, P) -> bool) -> Vec<Vec<P>> {
+    let (sa, ca) = angle_deg.to_radians().sin_cos();
+    let rot = |p: P| P::new(p.x * ca + p.y * sa, -p.x * sa + p.y * ca);
+    let unrot = |p: P| P::new(p.x * ca - p.y * sa, p.x * sa + p.y * ca);
+    let loops: Vec<Vec<P>> = bnd.iter().map(|l| l.iter().map(|&p| rot(p)).collect()).collect();
+    let (mut ymin, mut ymax) = (f64::INFINITY, f64::NEG_INFINITY);
+    for l in &loops {
+        for p in l {
+            ymin = ymin.min(p.y);
+            ymax = ymax.max(p.y);
+        }
+    }
+    let h = ymax - ymin;
+    if !(h > 1e-6) {
+        return Vec::new();
+    }
+    let n = (h / stepover).ceil().max(1.0) as usize;
+    let sp = h / n as f64;
+    let ys: Vec<f64> = if n <= 1 { vec![(ymin + ymax) / 2.0] } else { (1..n).map(|i| ymin + sp * i as f64).collect() };
+    let mut rows: Vec<Vec<(f64, f64)>> = Vec::new();
+    for &y in &ys {
+        let mut xs: Vec<f64> = Vec::new();
+        for l in &loops {
+            let m = l.len();
+            for i in 0..m {
+                let a = l[i];
+                let b = l[(i + 1) % m];
+                if (a.y > y) != (b.y > y) {
+                    xs.push(a.x + (b.x - a.x) * (y - a.y) / (b.y - a.y));
+                }
+            }
+        }
+        xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        rows.push(xs.chunks(2).filter(|c| c.len() == 2 && c[1] - c[0] > 1e-6).map(|c| (c[0], c[1])).collect());
+    }
+    let mut used: Vec<Vec<bool>> = rows.iter().map(|r| vec![false; r.len()]).collect();
+    let mut chains = Vec::new();
+    loop {
+        let Some((mut i, mut j)) = (0..rows.len()).find_map(|i| used[i].iter().position(|u| !u).map(|j| (i, j))) else { break };
+        let mut chain: Vec<P> = Vec::new();
+        let mut fwd = true;
+        loop {
+            used[i][j] = true;
+            let (x0, x1) = rows[i][j];
+            let (a, b) = if fwd { (x0, x1) } else { (x1, x0) };
+            chain.push(unrot(P::new(a, ys[i])));
+            chain.push(unrot(P::new(b, ys[i])));
+            if i + 1 >= rows.len() {
+                break;
+            }
+            let mut best: Option<(usize, f64)> = None;
+            for (k, &(u0, u1)) in rows[i + 1].iter().enumerate() {
+                if used[i + 1][k] {
+                    continue;
+                }
+                let e = if fwd { u1 } else { u0 };
+                let d = (e - b).abs();
+                if best.map_or(true, |bb| d < bb.1) {
+                    best = Some((k, d));
+                }
+            }
+            let Some((k, _)) = best else { break };
+            let e = if fwd { rows[i + 1][k].1 } else { rows[i + 1][k].0 };
+            if !safe(unrot(P::new(b, ys[i])), unrot(P::new(e, ys[i + 1]))) {
+                break;
+            }
+            i += 1;
+            j = k;
+            fwd = !fwd;
+        }
+        chains.push(chain);
+    }
+    chains
+}
+
+/// Bahnpunkte beim Wirbelfräsen entlang einer Mittellinie: Kreise mit Radius `rho`, je Kreis `step` weiter.
+/// Beginnt bei Mittellinie(0) + rho zur Seite; offene Linien enden mit einem vollen Kreis.
+fn troch_points(path: &[P], closed: bool, rho: f64, step: f64, climb: bool) -> Vec<P> {
+    let n = path.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let segs = if closed { n } else { n.saturating_sub(1) };
+    let mut cum = vec![0.0];
+    for i in 0..segs {
+        cum.push(cum[i] + path[i].dist(path[(i + 1) % n]));
+    }
+    let per = cum[segs];
+    let at = |s: f64| -> (P, P) {
+        if segs == 0 || per < 1e-9 {
+            return (path[0], P::new(1.0, 0.0));
+        }
+        let s = if closed { s.rem_euclid(per) } else { s.clamp(0.0, per) };
+        let i = cum.partition_point(|&v| v <= s).saturating_sub(1).min(segs - 1);
+        let a = path[i];
+        let b = path[(i + 1) % n];
+        let l = cum[i + 1] - cum[i];
+        let t = if l > 1e-12 { (s - cum[i]) / l } else { 0.0 };
+        (a.lerp(b, t), b.sub(a).norm())
+    };
+    // Gleichlauf: Kreise gegen den Uhrzeiger (Seite = rechte Normale)
+    let side = |t: P| if climb { P::new(t.y, -t.x) } else { t.left() };
+    let k = 24usize;
+    let step = step.max(0.01);
+    let nloops = ((per / step).ceil() as usize).max(1);
+    let (c0, t0) = at(0.0);
+    let mut out = vec![c0.add(side(t0).mul(rho))];
+    for j in 1..=nloops * k {
+        let th = 2.0 * PI * j as f64 / k as f64;
+        let s = (step * th / (2.0 * PI)).min(per);
+        let (c, t) = at(s);
+        let a = side(t);
+        out.push(c.add(a.mul(rho * th.cos())).add(t.mul(rho * th.sin())));
+    }
+    if !closed {
+        // offenes Ende rund ausfräsen
+        let (c, t) = at(per);
+        let a = side(t);
+        for j in 1..=k {
+            let th = 2.0 * PI * j as f64 / k as f64;
+            out.push(c.add(a.mul(rho * th.cos())).add(t.mul(rho * th.sin())));
+        }
+    }
+    out
+}
+
+/// Wirbelfräsen entlang einer Mittellinie in Ebenen, Eintauchen per Helix auf dem ersten Kreis
+#[allow(clippy::too_many_arguments)]
+fn troch_path(em: &mut Em, path: &[P], closed: bool, zs: &[f64], op: &Operation, tool: &Tool, rho: f64, step: f64) {
+    let pts = troch_points(path, closed, rho, step, op.climb);
+    if pts.is_empty() {
+        return;
+    }
+    let p0 = pts[0];
+    // Kreismitte des ersten Kreises und Lage auf dem Kreis
+    let c0 = path[0];
+    let a0 = p0.sub(c0);
+    let t0 = if path.len() > 1 { path[1].sub(path[0]).norm() } else { P::new(1.0, 0.0) };
+    let k = 24usize;
+    let ang = if op.entry == Entry::Senkrecht { 0.0 } else { op.ramp_angle };
+    let mut zp = op.z_top;
+    for (li, &z) in zs.iter().enumerate() {
+        if li == 0 {
+            em.go_above(p0, op.z_top);
+        } else {
+            em.retract_clear(op.z_top);
+            em.go_above_z(p0, zp + 0.5);
+        }
+        em.feed(P3::new(p0.x, p0.y, zp), tool.plunge);
+        // Eintauchen: Helix auf dem ersten Kreis
+        if ang > 0.1 && ang < 89.0 && rho > 1e-6 {
+            let dz_rad = (rho * ang.to_radians().tan()).max(1e-4);
+            let total = (zp - z) / dz_rad;
+            let m = (((total / (2.0 * PI)).ceil().max(1.0) * k as f64) as usize).min(500 * k);
+            for j in 1..=m {
+                let th = 2.0 * PI * j as f64 / k as f64;
+                let q = c0.add(a0.mul(th.cos())).add(t0.mul(rho * th.sin()));
+                em.feed(P3::new(q.x, q.y, (zp - dz_rad * th).max(z)), tool.feed);
+            }
+        } else {
+            em.feed(P3::new(p0.x, p0.y, z), tool.plunge);
+        }
+        for q in &pts[1..] {
+            em.feed(P3::new(q.x, q.y, z), tool.feed);
+        }
+        zp = z;
+    }
+    em.retract_safe();
+}
+
+/// Zeilen, alle in derselben Richtung (Gleichlauf: Material rechts), Winkel in Grad
+fn oneway_rows(bnd: &[Vec<P>], angle_deg: f64, stepover: f64, climb: bool) -> Vec<Vec<P>> {
+    let (sa, ca) = angle_deg.to_radians().sin_cos();
+    let rot = |p: P| P::new(p.x * ca + p.y * sa, -p.x * sa + p.y * ca);
+    let unrot = |p: P| P::new(p.x * ca - p.y * sa, p.x * sa + p.y * ca);
+    let loops: Vec<Vec<P>> = bnd.iter().map(|l| l.iter().map(|&p| rot(p)).collect()).collect();
+    let (mut ymin, mut ymax) = (f64::INFINITY, f64::NEG_INFINITY);
+    for l in &loops {
+        for p in l {
+            ymin = ymin.min(p.y);
+            ymax = ymax.max(p.y);
+        }
+    }
+    let h = ymax - ymin;
+    if !(h > 1e-6) {
+        return Vec::new();
+    }
+    let n = (h / stepover).ceil().max(1.0) as usize;
+    let sp = h / n as f64;
+    let ys: Vec<f64> = if n <= 1 { vec![(ymin + ymax) / 2.0] } else { (1..n).map(|i| ymin + sp * i as f64).collect() };
+    let mut out = Vec::new();
+    for &y in &ys {
+        let mut xs: Vec<f64> = Vec::new();
+        for l in &loops {
+            let m = l.len();
+            for i in 0..m {
+                let (a, b) = (l[i], l[(i + 1) % m]);
+                if (a.y > y) != (b.y > y) {
+                    xs.push(a.x + (b.x - a.x) * (y - a.y) / (b.y - a.y));
+                }
+            }
+        }
+        xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        for c in xs.chunks(2).filter(|c| c.len() == 2 && c[1] - c[0] > 1e-6) {
+            // Zeilen werden von unten nach oben abgearbeitet: noch stehendes Material liegt bei +y.
+            // Gleichlauf = Material rechts der Fahrtrichtung → in −x fahren.
+            let (a, b) = if climb { (c[1], c[0]) } else { (c[0], c[1]) };
+            out.push(vec![unrot(P::new(a, y)), unrot(P::new(b, y))]);
+        }
+    }
+    out
+}
+
+fn op_contour(em: &mut Em, p: &Project, op: &Operation, tool: &Tool, warn: &mut Vec<String>) {
+    let r = tool.diameter / 2.0;
+    let tol = p.settings.arc_tol;
+    let inside = op.kind == OpKind::KonturInnen;
+    let sgn = if inside { 1.0 } else { -1.0 };
+    let fa = if op.finish_pass { op.finish_allow.max(0.0) } else { 0.0 };
+    let step = if op.stepdown > 0.0 { op.stepdown } else { tool.stepdown };
+    let zs = layers(op.z_top, op.depth, step);
+    let z_bottom = op.z_top - op.depth;
+    let fin_zs = layers(op.z_top, op.depth, tool.flute_len_eff().max(0.1));
+    let ramp = if op.entry == Entry::Senkrecht { 0.0 } else { op.ramp_angle };
+    let tw = if op.troch_width > 0.0 { op.troch_width } else { tool.diameter * 1.6 };
+    let troch = op.troch && tw > tool.diameter * 1.05;
+    if op.troch && !troch {
+        warn.push(format!("{}: Wirbelfräsen – Nutbreite muss größer als der Werkzeug-Ø sein", op.name));
+    }
+    if troch && op.tabs {
+        warn.push(format!("{}: Haltestege werden beim Wirbelfräsen nur in der Schlichtbahn berücksichtigt", op.name));
+    }
+    let rho = (tw - tool.diameter) / 2.0;
+    let troch_zs = layers(op.z_top, op.depth, if op.stepdown > 0.0 { op.stepdown } else { tool.flute_len_eff().max(0.1) });
+    let orient = |l: Vec<P>, d: f64| if (d > 0.0) == op.climb { l } else { reversed(&l) };
+    struct Job {
+        rough: Vec<Vec<P>>,
+        fin: Vec<Vec<P>>,
+        region: Vec<Vec<P>>,
+    }
+    let mut jobs: Vec<Job> = Vec::new();
+    for &ci in &op.contours {
+        let Some(c) = p.contours.get(ci) else { continue };
+        if !c.closed {
+            warn.push(format!("{}: offene Kontur übersprungen (nur „Auf Linie“ möglich)", op.name));
+            continue;
+        }
+        let region = vec![c.pts.clone()];
+        let dw = sgn * (r + op.allowance);
+        let wall = offset_region(&region, dw, tol);
+        if wall.is_empty() {
+            warn.push(format!("{}: Werkzeug Ø{} passt nicht in Kontur ({})", op.name, fmt_num(tool.diameter), c.describe()));
+            continue;
+        }
+        let dr = sgn * (r + op.allowance + fa + if troch { rho } else { 0.0 });
+        let rough = if (dr - dw).abs() > 1e-9 { offset_region(&region, dr, tol) } else { wall.clone() };
+        if rough.is_empty() {
+            warn.push(format!("{}: Nut/Schlichtzugabe zu groß für Kontur ({})", op.name, c.describe()));
+            continue;
+        }
+        let rough = rough.into_iter().map(|l| orient(l, dr)).collect();
+        let fin = if fa > 0.0 || troch { wall.into_iter().map(|l| orient(l, dw)).collect() } else { Vec::new() };
+        jobs.push(Job { rough, fin, region });
+    }
+    let refp = op.start_pt.unwrap_or(em.pos.xy());
+    let jobs = order_nearest(jobs, refp, |j| {
+        let mut best = j.rough[0][0];
+        for q in &j.rough[0] {
+            if q.dist(refp) < best.dist(refp) {
+                best = *q;
+            }
+        }
+        best
+    });
+    for job in jobs {
+        let refp = op.start_pt.unwrap_or(em.pos.xy());
+        let mut rough: Vec<Vec<P>> = job.rough.iter().map(|l| rotate_to_point(l, refp)).collect();
+        let mut fin: Vec<Vec<P>> = job.fin.iter().map(|l| rotate_to_point(l, refp)).collect();
+        // ohne Schlichtzugabe beim Wirbelfräsen: Wandbahn nur für Ecken/Stege nötig
+        let fin_needed = fa > 0.0 || (troch && (op.corners || op.tabs));
+        if !fin_needed {
+            fin.clear();
+        }
+        if op.corners {
+            if !troch {
+                rough = rough.iter().map(|l| dogbone(l, &job.region, r + op.allowance + fa, op.corner_style)).collect();
+            }
+            fin = fin.iter().map(|l| dogbone(l, &job.region, r + op.allowance, op.corner_style)).collect();
+        }
+        // Lage der Haltestege aus der letzten Wandbahn (bei Schruppen + Schlichten an gleicher Stelle)
+        let wall_loops = if !fin.is_empty() { &fin } else { &rough };
+        let mut tab_pts: Vec<P> = Vec::new();
+        for l in wall_loops {
+            let w = LoopWalker::new(l);
+            let t = make_tabs(op, tool, &w, z_bottom, &[], 0.0);
+            tab_pts.extend(t.centers.iter().map(|&c| w.at(c)));
+        }
+        let maxd = 2.0 * (fa + rho) + 0.5;
+        for l in &rough {
+            if troch {
+                troch_path(em, l, true, &troch_zs, op, tool, rho, op.troch_step.clamp(1.0, 100.0) / 100.0 * tool.diameter);
+            } else {
+                let w = LoopWalker::new(l);
+                let tabs = make_tabs(op, tool, &w, z_bottom, &tab_pts, maxd);
+                cut_loop_layers(em, l, &zs, op.z_top, tool, ramp, &tabs);
+            }
+            em.retract_safe();
+        }
+        // Schlichtbahn in voller Tiefe (so tief die Schneide reicht), senkrecht im geschruppten Spalt eintauchen
+        for l in &fin {
+            let w = LoopWalker::new(l);
+            let tabs = make_tabs(op, tool, &w, z_bottom, &tab_pts, maxd);
+            em.comment("Schlichtbahn".into());
+            cut_loop_layers(em, l, &fin_zs, op.z_top, tool, 0.0, &tabs);
+            em.retract_safe();
+        }
+    }
+}
+
+fn op_on_line(em: &mut Em, p: &Project, op: &Operation, tool: &Tool, warn: &mut Vec<String>) {
+    let step = if op.stepdown > 0.0 { op.stepdown } else { tool.stepdown };
+    let zs = layers(op.z_top, op.depth, step);
+    let tw = if op.troch_width > 0.0 { op.troch_width } else { tool.diameter * 1.6 };
+    let troch = op.troch && tw > tool.diameter * 1.05;
+    if op.troch && !troch {
+        warn.push(format!("{}: Wirbelfräsen – Nutbreite muss größer als der Werkzeug-Ø sein", op.name));
+    }
+    let troch_zs = layers(op.z_top, op.depth, if op.stepdown > 0.0 { op.stepdown } else { tool.flute_len_eff().max(0.1) });
+    let items: Vec<&Contour> = op.contours.iter().filter_map(|&i| p.contours.get(i)).collect();
+    let refp = op.start_pt.unwrap_or(em.pos.xy());
+    let items = order_nearest(items, refp, |c| c.pts[0]);
+    for c in items {
+        let refp = op.start_pt.unwrap_or(em.pos.xy());
+        if c.closed {
+            let mut l = c.pts.clone();
+            if area(&l) < 0.0 {
+                l.reverse();
+            }
+            let l = rotate_to_point(&l, refp);
+            if troch {
+                troch_path(em, &l, true, &troch_zs, op, tool, (tw - tool.diameter) / 2.0, op.troch_step.clamp(1.0, 100.0) / 100.0 * tool.diameter);
+            } else {
+                cut_loop_layers(em, &l, &zs, op.z_top, tool, 0.0, &Tabs::none());
+            }
+        } else {
+            let mut path = c.pts.clone();
+            // am näheren Ende beginnen
+            if path.last().unwrap().dist(refp) < path[0].dist(refp) {
+                path.reverse();
+            }
+            if troch {
+                troch_path(em, &path, false, &troch_zs, op, tool, (tw - tool.diameter) / 2.0, op.troch_step.clamp(1.0, 100.0) / 100.0 * tool.diameter);
+            } else {
+                em.go_above(path[0], op.z_top);
+                for &z in &zs {
+                    em.feed(P3::new(em.pos.x, em.pos.y, z), tool.plunge);
+                    for q in &path[1..] {
+                        em.feed(P3::new(q.x, q.y, z), tool.feed);
+                    }
+                    path.reverse();
+                }
+            }
+        }
+        em.retract_safe();
+    }
+}
+
+fn op_pocket(em: &mut Em, p: &Project, op: &Operation, tool: &Tool, warn: &mut Vec<String>) {
+    let r = tool.diameter / 2.0;
+    let tol = p.settings.arc_tol;
+    let fa = if op.finish_pass { op.finish_allow.max(0.0) } else { 0.0 };
+    let d0 = r + op.allowance + fa;
+    let stepover = (tool.diameter * op.stepover_pct.clamp(5.0, 95.0) / 100.0).max(0.01);
+    let step = if op.stepdown > 0.0 { op.stepdown } else { tool.stepdown };
+    let zs = layers(op.z_top, op.depth, step);
+    let fin_zs = layers(op.z_top, op.depth, tool.flute_len_eff().max(0.1));
+    // Mitgewählte Kinder einer gewählten Kontur sind Inseln, keine eigenen Taschen
+    // (Enkel einer Insel sind wieder Taschen usw.)
+    let is_island = |mut ci: usize| -> bool {
+        let mut island = false;
+        let mut n = 0;
+        while let Some(par) = p.contours.get(ci).and_then(|c| c.parent) {
+            if !op.contours.contains(&par) || n > 64 {
+                break;
+            }
+            island = !island;
+            ci = par;
+            n += 1;
+        }
+        island
+    };
+    for &ci in &op.contours {
+        let Some(c) = p.contours.get(ci) else { continue };
+        if !c.closed {
+            warn.push(format!("{}: offene Kontur übersprungen", op.name));
+            continue;
+        }
+        if is_island(ci) {
+            continue;
+        }
+        // Inseln: direkte Kinder dieser Kontur
+        let mut region = vec![c.pts.clone()];
+        for (j, o) in p.contours.iter().enumerate() {
+            if o.closed && o.parent == Some(ci) && j != ci {
+                region.push(o.pts.clone());
+            }
+        }
+        let oriented = orient_region(&region);
+        let idx = EdgeIndex::new(&oriented, r.max(0.5));
+        let safe_link = |a: P, b: P| -> bool {
+            let n = ((a.dist(b) / 0.3).ceil() as usize).max(1);
+            (0..=n).all(|i| {
+                let q = a.lerp(b, i as f64 / n as f64);
+                idx.inside(q) && idx.clear_of(q, d0 - 1e-3)
+            })
+        };
+        let helix_fits = |q: P, rh: f64| idx.inside(q) && idx.clear_of(q, d0 + rh - 1e-3);
+        let dir = |l: Vec<P>| if op.climb { l } else { reversed(&l) };
+        let mut seq: Vec<Cut> = Vec::new();
+        let mut cur = em.pos.xy();
+        // Restmaterial: nur dort fräsen, wo ein größeres Werkzeug nicht hinkam
+        if op.rest_tool != 0 {
+            let Some(big) = p.tools.iter().find(|t| t.id == op.rest_tool) else {
+                warn.push(format!("{}: Werkzeug T{} für das Restmaterial fehlt", op.name, op.rest_tool));
+                continue;
+            };
+            let rb = big.diameter / 2.0;
+            if rb <= r + 1e-6 {
+                warn.push(format!("{}: Restmaterial – T{} ist nicht größer als das eigene Werkzeug", op.name, big.id));
+                continue;
+            }
+            let db = rb + op.allowance + fa;
+            let cbig = offset_region(&region, db, tol);
+            let cidx = if cbig.is_empty() { None } else { Some(EdgeIndex::new(&orient_region(&cbig), rb.max(0.5))) };
+            // Werkzeugmitte q schneidet Restmaterial, wenn die kleine Scheibe nicht in der Bahn des großen liegt
+            let rest_at = |q: P| -> bool {
+                match &cidx {
+                    None => true,
+                    Some(ci) => !(ci.inside(q) || ci.min_dist(q) <= rb - r - 0.02),
+                }
+            };
+            let mut levels: Vec<Vec<Vec<P>>> = Vec::new();
+            let mut k = 0;
+            loop {
+                let dd = d0 + k as f64 * stepover;
+                if dd > db + stepover || k > 3000 {
+                    break;
+                }
+                let res = offset_region(&region, dd, tol);
+                if res.is_empty() {
+                    break;
+                }
+                levels.push(res);
+                k += 1;
+            }
+            for lev in levels.into_iter().rev() {
+                for l in lev.into_iter().map(dir) {
+                    let l = if op.corners { dogbone(&l, &region, d0, op.corner_style) } else { l };
+                    // Schleife fein abtasten und in Stücke mit Restmaterial teilen
+                    let w = LoopWalker::new(&l);
+                    let n = ((w.per / 0.2).ceil() as usize).max(8);
+                    let flags: Vec<bool> = (0..n).map(|i| rest_at(w.at(w.per * i as f64 / n as f64))).collect();
+                    if !flags.iter().any(|f| *f) {
+                        continue;
+                    }
+                    if flags.iter().all(|f| *f) {
+                        seq.push(Cut::Loop(rotate_to_nearest(&l, cur)));
+                        continue;
+                    }
+                    // Anfang an einer Stelle ohne Rest, dann Stücke sammeln (eine Stützstelle Zugabe je Seite)
+                    let s0 = flags.iter().position(|f| !*f).unwrap();
+                    let mut i = 0;
+                    while i < n {
+                        let idx0 = (s0 + i) % n;
+                        if flags[idx0] {
+                            let a = i;
+                            while i < n && flags[(s0 + i) % n] {
+                                i += 1;
+                            }
+                            let (sa, sb) = ((s0 + a) as f64 - 1.0, (s0 + i) as f64);
+                            let mut run = vec![w.at(w.per * sa / n as f64)];
+                            let m = ((sb - sa) * 2.0).ceil().max(1.0) as usize;
+                            for q in 1..=m {
+                                run.push(w.at(w.per * (sa + (sb - sa) * q as f64 / m as f64) / n as f64));
+                            }
+                            cur = *run.last().unwrap();
+                            seq.push(Cut::Row(simplify(&run, false, 0.002)));
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
+            }
+            if seq.is_empty() {
+                warn.push(format!("{}: kein Restmaterial – T{} kommt überall hin", op.name, big.id));
+                continue;
+            }
+            // im Restmaterial unten ist es frei (großes Werkzeug war schon da): senkrecht eintauchen
+            let mut op2 = op.clone();
+            op2.entry = Entry::Senkrecht;
+            run_layers(em, &op2, tool, &seq, &zs, &safe_link, &helix_fits);
+            em.retract_safe();
+            continue;
+        }
+        match op.strategy {
+            PocketStrategy::Konturparallel => {
+                // Bahnen von innen nach außen sammeln
+                let mut levels: Vec<Vec<Vec<P>>> = Vec::new();
+                let mut k = 0;
+                loop {
+                    let dd = d0 + k as f64 * stepover;
+                    let res = offset_region(&region, dd, tol);
+                    if res.is_empty() || k > 3000 {
+                        break;
+                    }
+                    levels.push(res);
+                    k += 1;
+                }
+                if levels.is_empty() {
+                    warn.push(format!("{}: Werkzeug Ø{} zu groß für Tasche ({})", op.name, fmt_num(tool.diameter), c.describe()));
+                    continue;
+                }
+                if op.corners {
+                    levels[0] = levels[0].iter().map(|l| dogbone(l, &region, d0, op.corner_style)).collect();
+                }
+                // Reihenfolge: tiefste Ebene zuerst
+                for lev in levels.into_iter().rev() {
+                    let lev: Vec<Vec<P>> = lev.into_iter().map(dir).collect();
+                    let ordered = order_nearest(lev, cur, |l| {
+                        let mut best = l[0];
+                        for q in l {
+                            if q.dist(cur) < best.dist(cur) {
+                                best = *q;
+                            }
+                        }
+                        best
+                    });
+                    for l in ordered {
+                        let l = rotate_to_nearest(&l, cur);
+                        cur = l[0];
+                        seq.push(Cut::Loop(l));
+                    }
+                }
+            }
+            PocketStrategy::ZeilenEinseitig => {
+                let bnd = offset_region(&region, d0, tol);
+                if bnd.is_empty() {
+                    warn.push(format!("{}: Werkzeug Ø{} zu groß für Tasche ({})", op.name, fmt_num(tool.diameter), c.describe()));
+                    continue;
+                }
+                for row in oneway_rows(&bnd, op.line_angle, stepover, op.climb) {
+                    cur = row[1];
+                    seq.push(Cut::Row(row));
+                }
+                let bnd: Vec<Vec<P>> = bnd.into_iter().map(dir).map(|l| if op.corners { dogbone(&l, &region, d0, op.corner_style) } else { l }).collect();
+                for l in order_nearest(bnd, cur, |l| l[0]) {
+                    let l = rotate_to_nearest(&l, cur);
+                    cur = l[0];
+                    seq.push(Cut::Loop(l));
+                }
+            }
+            PocketStrategy::Wirbel => {
+                let tw = if op.troch_width > 0.0 { op.troch_width } else { tool.diameter * 1.6 };
+                if tw <= tool.diameter * 1.05 {
+                    warn.push(format!("{}: Wirbelfräsen – Bahnbreite muss größer als der Werkzeug-Ø sein", op.name));
+                    continue;
+                }
+                let rho = (tw - tool.diameter) / 2.0;
+                let spacing = 2.0 * rho + 0.8 * tool.diameter;
+                let step_t = op.troch_step.clamp(1.0, 100.0) / 100.0 * tool.diameter;
+                // Mittellinien der Wirbelgänge: am Rand beginnend nach innen, zuletzt eine halbe Stufe extra
+                let mut levels: Vec<Vec<Vec<P>>> = Vec::new();
+                let mut dd = d0 + rho;
+                loop {
+                    let res = offset_region(&region, dd, tol);
+                    if res.is_empty() || levels.len() > 2000 {
+                        break;
+                    }
+                    levels.push(res);
+                    dd += spacing;
+                }
+                if levels.is_empty() {
+                    warn.push(format!("{}: Tasche zu schmal für Wirbelfräsen mit {} mm Bahnbreite – kleinere Bahnbreite oder Konturparallel", op.name, fmt_num(tw)));
+                    continue;
+                }
+                let extra = offset_region(&region, dd - spacing / 2.0, tol);
+                if !extra.is_empty() {
+                    levels.push(extra);
+                }
+                for lev in levels.into_iter().rev() {
+                    let lev: Vec<Vec<P>> = lev.into_iter().map(dir).collect();
+                    for l in order_nearest(lev, cur, |l| l[0]) {
+                        let l = rotate_to_nearest(&l, cur);
+                        let pts = troch_points(&l, true, rho, step_t, op.climb);
+                        if let Some(last) = pts.last() {
+                            cur = *last;
+                        }
+                        seq.push(Cut::Line(pts));
+                    }
+                }
+                // Wand am Ende jeder Ebene glatt nachfahren
+                let bnd: Vec<Vec<P>> = offset_region(&region, d0, tol).into_iter().map(dir).map(|l| if op.corners { dogbone(&l, &region, d0, op.corner_style) } else { l }).collect();
+                for l in order_nearest(bnd, cur, |l| l[0]) {
+                    let l = rotate_to_nearest(&l, cur);
+                    cur = l[0];
+                    seq.push(Cut::Loop(l));
+                }
+            }
+            PocketStrategy::Zeilen => {
+                let bnd = offset_region(&region, d0, tol);
+                if bnd.is_empty() {
+                    warn.push(format!("{}: Werkzeug Ø{} zu groß für Tasche ({})", op.name, fmt_num(tool.diameter), c.describe()));
+                    continue;
+                }
+                let chains = zigzag_chains(&bnd, op.line_angle, stepover, &safe_link);
+                let chains = order_nearest(chains, cur, |ch| ch[0]);
+                for ch in chains {
+                    cur = *ch.last().unwrap();
+                    seq.push(Cut::Line(ch));
+                }
+                // am Ende jeder Ebene einmal an der Kontur entlang (Restmaterial an den Rändern)
+                let bnd: Vec<Vec<P>> = bnd.into_iter().map(dir).map(|l| if op.corners { dogbone(&l, &region, d0, op.corner_style) } else { l }).collect();
+                for l in order_nearest(bnd, cur, |l| l[0]) {
+                    let l = rotate_to_nearest(&l, cur);
+                    cur = l[0];
+                    seq.push(Cut::Loop(l));
+                }
+            }
+        }
+        let zs_used = if op.strategy == PocketStrategy::Wirbel && op.stepdown <= 0.0 { layers(op.z_top, op.depth, tool.flute_len_eff().max(0.1)) } else { zs.clone() };
+        run_layers(em, op, tool, &seq, &zs_used, &safe_link, &helix_fits);
+        em.retract_safe();
+        // Schlichtbahn an Wand und Inseln in voller Tiefe
+        if fa > 0.0 {
+            let fin = offset_region(&region, r + op.allowance, tol);
+            for l in order_nearest(fin.into_iter().map(dir).collect(), em.pos.xy(), |l| l[0]) {
+                let l = rotate_to_nearest(&l, op.start_pt.unwrap_or(em.pos.xy()));
+                let l = if op.corners { dogbone(&l, &region, r + op.allowance, op.corner_style) } else { l };
+                em.comment("Schlichtbahn".into());
+                cut_loop_layers(em, &l, &fin_zs, op.z_top, tool, 0.0, &Tabs::none());
+                em.retract_safe();
+            }
+        }
+    }
+}
+
+/// Fase: Abstand Werkzeugmitte–Kante (zur Luftseite) und Tiefe der Spitze; None ohne Spitzenwinkel
+pub fn chamfer_geom(op: &Operation, tool: &Tool) -> Option<(f64, f64)> {
+    let a = tool.angle;
+    if !(tool.kind.is_vbit() || tool.kind == ToolKind::Bohrer) || !(a > 1.0 && a < 179.0) {
+        return None;
+    }
+    let ta = (a / 2.0).to_radians().tan();
+    let h = op.chamfer.max(0.0) / ta;
+    let zt = h + op.chamfer_extra.max(0.0);
+    let o = tool.tip_d.max(0.0) / 2.0 + op.chamfer_extra.max(0.0) * ta;
+    Some((o, zt))
+}
+
+fn op_chamfer(em: &mut Em, p: &Project, op: &Operation, tool: &Tool, warn: &mut Vec<String>) {
+    let Some((o, zt)) = chamfer_geom(op, tool) else {
+        warn.push(format!("{}: für eine Fase einen Fasenfräser oder Gravierstichel (mit Spitzenwinkel) wählen", op.name));
+        return;
+    };
+    let ta = (tool.angle / 2.0).to_radians().tan();
+    if tool.tip_d.max(0.0) / 2.0 + zt * ta > tool.diameter / 2.0 + 1e-6 {
+        warn.push(format!("{}: Fase {} mm ist zu breit für {} (Kegel zu kurz)", op.name, fmt_num(op.chamfer), tool.label()));
+    }
+    let tol = p.settings.arc_tol;
+    let zs = if op.stepdown > 0.0 { layers(op.z_top, zt, op.stepdown) } else { vec![op.z_top - zt] };
+    let items: Vec<&Contour> = op.contours.iter().filter_map(|&i| p.contours.get(i)).collect();
+    let refp = op.start_pt.unwrap_or(em.pos.xy());
+    let items = order_nearest(items, refp, |c| c.pts[0]);
+    for c in items {
+        if !c.closed {
+            warn.push(format!("{}: offene Kontur übersprungen (Fase nur an geschlossenen Konturen)", op.name));
+            continue;
+        }
+        // Außenkonturen außen, Löcher/Taschen (ungerade Verschachtelung) innen anfasen
+        let inside = c.depth % 2 == 1;
+        let d = if inside { o } else { -o };
+        let loops = if o < 1e-6 {
+            let mut l = c.pts.clone();
+            if area(&l) < 0.0 {
+                l.reverse();
+            }
+            vec![l]
+        } else {
+            offset_region(&[c.pts.clone()], d, tol)
+        };
+        if loops.is_empty() {
+            warn.push(format!("{}: Fase passt nicht in Kontur ({})", op.name, c.describe()));
+            continue;
+        }
+        let sgn = if inside { 1.0 } else { -1.0 };
+        for l in loops {
+            let l = if (sgn > 0.0) == op.climb { l } else { reversed(&l) };
+            let l = rotate_to_point(&l, op.start_pt.unwrap_or(em.pos.xy()));
+            cut_loop_layers(em, &l, &zs, op.z_top, tool, 0.0, &Tabs::none());
+            em.retract_safe();
+        }
+    }
+}
+
+/// Kreistasche wie in Estlcam: Helix nach unten, dann Kreisbahnen nach außen
+fn op_circle_pocket(em: &mut Em, p: &Project, op: &Operation, tool: &Tool, warn: &mut Vec<String>) {
+    let r = tool.diameter / 2.0;
+    let fa = if op.finish_pass { op.finish_allow.max(0.0) } else { 0.0 };
+    let step = if op.stepdown > 0.0 { op.stepdown } else { tool.stepdown };
+    let so = (tool.diameter * op.stepover_pct.clamp(5.0, 95.0) / 100.0).max(0.01);
+    let z_bottom = op.z_top - op.depth;
+    let ang = if op.entry == Entry::Senkrecht { 0.0 } else { op.ramp_angle.max(0.5) };
+    let ccw = op.climb;
+    let items: Vec<&Contour> = op.contours.iter().filter_map(|&i| p.contours.get(i)).collect();
+    let items = order_nearest(items, em.pos.xy(), |c| c.center());
+    for c in items {
+        let Some((cc, rad)) = c.circle else {
+            warn.push(format!("{}: Kreistasche nur für Kreise – „{}“ übersprungen (Tasche verwenden)", op.name, c.describe()));
+            continue;
+        };
+        let rw = rad - r - op.allowance;
+        let rr = rw - fa;
+        if rr < -1e-6 {
+            warn.push(format!("{}: Fräser Ø{} ist zu groß für Ø{}", op.name, fmt_num(tool.diameter), fmt_num(2.0 * rad)));
+            continue;
+        }
+        // Steigung je Umdrehung auf dem Kreis mit Radius rho
+        let pitch = |rho: f64| -> f64 {
+            if ang > 0.0 && rho > 1e-3 {
+                (2.0 * PI * rho * ang.to_radians().tan()).min(step).max(0.02)
+            } else {
+                step
+            }
+        };
+        let at = |rho: f64, z: f64| P3::new(cc.x + rho, cc.y, z);
+        if rr < 0.02 {
+            // Loch so groß wie der Fräser: senkrecht bohren
+            em.go_above(cc, op.z_top);
+            em.feed(P3::new(cc.x, cc.y, z_bottom), tool.plunge);
+            em.retract_safe();
+            continue;
+        }
+        let rho0 = (0.5 * r).min(rr);
+        if rr <= 0.5 * r + 1e-9 {
+            // kleines Loch: durchgehende Helix bis zum Grund, dann ein Kreis am Grund
+            em.go_above(P::new(cc.x + rr, cc.y), op.z_top);
+            em.feed(at(rr, op.z_top), tool.plunge);
+            let dz = pitch(rr);
+            let turns = ((op.depth / dz).ceil() as usize).clamp(1, 5000);
+            for t in 1..=turns {
+                em.arc(at(rr, op.z_top - op.depth * t as f64 / turns as f64), cc, ccw, tool.feed);
+            }
+            em.arc(at(rr, z_bottom), cc, ccw, tool.feed);
+        } else {
+            let n = ((rr - rho0) / so).ceil().max(1.0) as usize;
+            let rings: Vec<f64> = (0..=n).map(|k| rho0 + (rr - rho0) * k as f64 / n as f64).collect();
+            let zs = layers(op.z_top, op.depth, step);
+            let mut zp = op.z_top;
+            for (li, &z) in zs.iter().enumerate() {
+                if li == 0 {
+                    em.go_above(P::new(cc.x + rho0, cc.y), op.z_top);
+                    em.feed(at(rho0, op.z_top), tool.plunge);
+                } else {
+                    // innen über der vorigen Ebene zurück zum innersten Kreis
+                    em.feed(at(rings[n], zp), tool.feed);
+                    em.feed(at(rho0, zp), tool.feed);
+                }
+                let dz = pitch(rho0);
+                let turns = (((zp - z) / dz).ceil() as usize).clamp(1, 5000);
+                for t in 1..=turns {
+                    em.arc(at(rho0, zp - (zp - z) * t as f64 / turns as f64), cc, ccw, tool.feed);
+                }
+                em.arc(at(rho0, z), cc, ccw, tool.feed);
+                for &rho in &rings[1..] {
+                    em.feed(at(rho, z), tool.feed);
+                    em.arc(at(rho, z), cc, ccw, tool.feed);
+                }
+                zp = z;
+            }
+        }
+        // Schlichtbahn: Wand in voller Tiefe (so tief die Schneide reicht)
+        if fa > 0.0 {
+            em.comment("Schlichtbahn".into());
+            for z in layers(op.z_top, op.depth, tool.flute_len_eff().max(0.1)) {
+                em.feed(at(rr, z), tool.feed);
+                em.feed(at(rw, z), tool.feed);
+                em.arc(at(rw, z), cc, ccw, tool.feed);
+                em.feed(at(rr, z), tool.feed);
+            }
+        }
+        // zur Mitte, dann gerade hoch
+        em.feed(P3::new(cc.x, cc.y, em.pos.z), tool.feed);
+        em.retract_safe();
+    }
+}
+
+fn op_drill(em: &mut Em, p: &Project, op: &Operation, tool: &Tool, warn: &mut Vec<String>) {
+    let z_bottom = op.z_top - op.depth;
+    let za = op.z_top + p.settings.clearance;
+    let mut pts: Vec<P> = Vec::new();
+    for &ci in &op.contours {
+        if let Some(c) = p.contours.get(ci) {
+            if let Some((_, r)) = c.circle {
+                if tool.diameter > 2.0 * r + 0.05 {
+                    warn.push(format!("{}: Bohrer Ø{} größer als Kreis Ø{:.2}", op.name, fmt_num(tool.diameter), 2.0 * r));
+                }
+            }
+            pts.push(c.center());
+        }
+    }
+    let pts = order_nearest(pts, em.pos.xy(), |q| *q);
+    for q in pts {
+        em.go_above(q, op.z_top);
+        if op.peck > 0.0 {
+            let mut z = op.z_top;
+            while z > z_bottom + 1e-9 {
+                let zn = (z - op.peck).max(z_bottom);
+                if z < op.z_top {
+                    em.rapid(P3::new(q.x, q.y, z + 0.3));
+                }
+                em.feed(P3::new(q.x, q.y, zn), tool.plunge);
+                z = zn;
+                if z > z_bottom + 1e-9 {
+                    em.rapid(P3::new(q.x, q.y, za));
+                }
+            }
+        } else {
+            em.feed(P3::new(q.x, q.y, z_bottom), tool.plunge);
+        }
+        if op.dwell > 0.0 {
+            em.mv.push(Mv::Dwell(op.dwell));
+        }
+        em.rapid(P3::new(q.x, q.y, za));
+    }
+    em.retract_safe();
+}
+
+fn op_thread(em: &mut Em, p: &Project, op: &Operation, tool: &Tool, warn: &mut Vec<String>, err: &mut Vec<String>) {
+    let internal = op.kind == OpKind::GewindeInnen;
+    let calc = thread::calc(op, tool, internal);
+    for w in &calc.warnings {
+        warn.push(format!("{}: {}", op.name, w));
+    }
+    if !calc.errors.is_empty() {
+        for e in &calc.errors {
+            err.push(format!("{}: {}", op.name, e));
+        }
+        return;
+    }
+    let mut centers: Vec<P> = Vec::new();
+    for &ci in &op.contours {
+        if let Some(c) = p.contours.get(ci) {
+            if let Some((_, r)) = c.circle {
+                let dia = 2.0 * r;
+                if internal && dia > op.thread.major + 0.01 {
+                    warn.push(format!("{}: Kreis Ø{:.2} ist größer als das Gewinde {} – stimmt die Auswahl?", op.name, dia, op.thread.standard));
+                }
+                if !internal && dia + 0.01 < op.thread.major * 0.9 {
+                    warn.push(format!("{}: Zapfen Ø{:.2} ist kleiner als Gewinde-Ø {:.2}", op.name, dia, op.thread.major));
+                }
+            } else {
+                warn.push(format!("{}: Kontur ist kein Kreis – Mitte des Umrisses verwendet", op.name));
+            }
+            centers.push(c.center());
+        }
+    }
+    let centers = order_nearest(centers, em.pos.xy(), |q| *q);
+    for c in centers {
+        em.comment(format!(
+            "{} {} {}  Tiefe {}",
+            if internal { "Innengewinde" } else { "Außengewinde" },
+            op.thread.standard,
+            if op.thread.right_hand { "rechts" } else { "links" },
+            fmt_num(op.depth)
+        ));
+        thread::thread_moves(em, op, tool, c, internal, &calc);
+        em.retract_safe();
+    }
+}
+
+/// Gesamtes Programm erzeugen
+pub fn generate(p: &Project) -> Program {
+    let mut em = Em::new(p.settings.safe_z, p.settings.clearance);
+    let mut warnings = Vec::new();
+    let mut errors = Vec::new();
+    let mut cur_tool: Option<u32> = None;
+    let mut cur_rpm: f64 = -1.0;
+    for (oi, op) in p.ops.iter().enumerate() {
+        if !op.enabled {
+            continue;
+        }
+        if p.tools.iter().filter(|t| t.id == op.tool_id).count() > 1 && !warnings.iter().any(|w: &String| w.contains(&format!("T{} ist doppelt", op.tool_id))) {
+            warnings.push(format!("Werkzeugnummer T{} ist doppelt vergeben – in der Werkzeugliste eine andere Nummer geben", op.tool_id));
+        }
+        let Some(tool) = p.tool(op.tool_id) else {
+            errors.push(format!("{}: Werkzeug T{} nicht gefunden", op.name, op.tool_id));
+            continue;
+        };
+        if op.contours.is_empty() {
+            warnings.push(format!("{}: keine Konturen zugewiesen", op.name));
+            continue;
+        }
+        if op.depth <= 0.0 && op.kind != OpKind::Fase {
+            warnings.push(format!("{}: Tiefe ist 0", op.name));
+            continue;
+        }
+        let rpm = if tool.max_rpm > 0.0 { tool.rpm.min(tool.max_rpm) } else { tool.rpm };
+        if cur_tool != Some(tool.id) {
+            em.retract_safe();
+            em.mv.push(Mv::ToolChange(tool.clone()));
+            em.mv.push(Mv::Spindle { rpm, delay: p.settings.spindle_delay });
+            cur_tool = Some(tool.id);
+            cur_rpm = rpm;
+        } else if (cur_rpm - rpm).abs() > 0.5 {
+            em.mv.push(Mv::Spindle { rpm, delay: 1.0 });
+            cur_rpm = rpm;
+        }
+        em.mv.push(Mv::OpStart(oi));
+        em.comment(format!("--- {} ({}) mit {} ---", op.name, op.kind.label(), tool.label()));
+        let (op_l, tool_l) = apply_limits(op, tool, &mut warnings);
+        let (op, tool) = (&op_l, &tool_l);
+        match op.kind {
+            OpKind::KonturAussen | OpKind::KonturInnen => op_contour(&mut em, p, op, tool, &mut warnings),
+            OpKind::AufLinie => op_on_line(&mut em, p, op, tool, &mut warnings),
+            OpKind::Tasche => op_pocket(&mut em, p, op, tool, &mut warnings),
+            OpKind::Bohren => op_drill(&mut em, p, op, tool, &mut warnings),
+            OpKind::GewindeInnen | OpKind::GewindeAussen => {
+                op_thread(&mut em, p, op, tool, &mut warnings, &mut errors)
+            }
+            OpKind::Kreistasche => op_circle_pocket(&mut em, p, op, tool, &mut warnings),
+            OpKind::Fase => op_chamfer(&mut em, p, op, tool, &mut warnings),
+        }
+        em.retract_safe();
+    }
+    if cur_tool.is_some() {
+        em.retract_safe();
+        em.mv.push(Mv::SpindleOff);
+    }
+    let _ = PI;
+    Program { moves: em.mv, warnings, errors }
+}
+
+/// Grenzwerte des Werkzeugs anwenden (Schutz vor Tippfehlern): Arbeitskopien von Schritt und Werkzeug, mit Hinweisen
+pub fn apply_limits(op: &Operation, tool: &Tool, warnings: &mut Vec<String>) -> (Operation, Tool) {
+    let mut o = op.clone();
+    let mut t = tool.clone();
+    let name = &op.name;
+    if t.max_feed > 0.0 {
+        if t.feed > t.max_feed + 1e-9 {
+            warnings.push(format!("{}: Vorschub {:.0} mm/min auf das Maximum von {} ({:.0} mm/min) begrenzt", name, t.feed, t.label(), t.max_feed));
+            t.feed = t.max_feed;
+        }
+        t.plunge = t.plunge.min(t.max_feed);
+    }
+    if t.max_rpm > 0.0 && t.rpm > t.max_rpm + 0.5 {
+        warnings.push(format!("{}: Drehzahl {:.0} auf das Maximum von {} ({:.0} U/min) begrenzt", name, t.rpm, t.label(), t.max_rpm));
+        t.rpm = t.max_rpm;
+    }
+    if t.max_stepdown > 0.0 {
+        let m = t.max_stepdown;
+        if o.stepdown > m + 1e-9 {
+            warnings.push(format!("{}: Zustellung {} mm ist größer als das Maximum von {} ({} mm) – begrenzt", name, fmt_num(o.stepdown), t.label(), fmt_num(m)));
+            o.stepdown = m;
+        }
+        if o.stepdown <= 0.0 && t.stepdown > m + 1e-9 {
+            warnings.push(format!("{}: Zustellung des Werkzeugs ({} mm) ist größer als sein Maximum ({} mm) – begrenzt", name, fmt_num(t.stepdown), fmt_num(m)));
+        }
+        t.stepdown = t.stepdown.min(m);
+        // „ganze Schneidenlänge“ (Wirbelfräsen, Schlichtbahn) ebenfalls begrenzen
+        if t.flute_len_eff() > m {
+            t.flute_len = m;
+        }
+    }
+    if t.max_ramp > 0.0 && t.max_ramp < 89.9 {
+        match o.kind {
+            OpKind::KonturAussen | OpKind::KonturInnen | OpKind::Tasche | OpKind::Kreistasche => {
+                if o.entry == Entry::Senkrecht && o.rest_tool == 0 {
+                    o.entry = if matches!(o.kind, OpKind::Tasche | OpKind::Kreistasche) { Entry::Helix } else { Entry::Rampe };
+                    warnings.push(format!("{}: {} darf nicht senkrecht eintauchen – taucht mit {}° ein", name, t.label(), fmt_num(t.max_ramp.min(o.ramp_angle.max(0.5)))));
+                }
+                if o.ramp_angle > t.max_ramp + 1e-9 || o.ramp_angle <= 0.1 {
+                    o.ramp_angle = t.max_ramp;
+                }
+            }
+            OpKind::AufLinie if o.troch => {
+                o.ramp_angle = if o.ramp_angle <= 0.1 { t.max_ramp } else { o.ramp_angle.min(t.max_ramp) };
+                o.entry = Entry::Rampe;
+            }
+            OpKind::Bohren | OpKind::AufLinie => {
+                warnings.push(format!("{}: {} darf laut Werkzeugdaten nur mit {}° eintauchen, hier wird senkrecht eingetaucht", name, t.label(), fmt_num(t.max_ramp)));
+            }
+            _ => {}
+        }
+    }
+    (o, t)
+}
+
+/// Bewegungen auf den Werkstück-Nullpunkt umrechnen (für die G-Code-Ausgabe): x − o.x, y − o.y, z + dz
+pub fn shift_moves(moves: &[Mv], o: P, dz: f64) -> Vec<Mv> {
+    let sp = |q: &P3| P3::new(q.x - o.x, q.y - o.y, q.z + dz);
+    moves
+        .iter()
+        .map(|m| match m {
+            Mv::Rapid(q) => Mv::Rapid(sp(q)),
+            Mv::Feed { to, f } => Mv::Feed { to: sp(to), f: *f },
+            Mv::Arc { to, c, ccw, f } => Mv::Arc { to: sp(to), c: P::new(c.x - o.x, c.y - o.y), ccw: *ccw, f: *f },
+            other => other.clone(),
+        })
+        .collect()
+}
+
+/// Prüft, ob das Programm in den Arbeitsbereich der Fräse passt (nur Hinweise, nichts wird blockiert)
+pub fn check_area(segs: &[PreviewSeg], p: &Project, a: &WorkArea) -> Vec<String> {
+    let mut out = Vec::new();
+    // Spindel und Vorschub der Fräse (Einstellungen → Fräse) – nur Hinweise
+    let mut seen = Vec::new();
+    for o in p.ops.iter().filter(|o| o.enabled) {
+        if seen.contains(&o.tool_id) {
+            continue;
+        }
+        seen.push(o.tool_id);
+        if let Some(t) = p.tool(o.tool_id) {
+            let rpm = if t.max_rpm > 0.0 { t.rpm.min(t.max_rpm) } else { t.rpm };
+            if a.max_rpm > 0.0 && rpm > a.max_rpm + 0.5 {
+                out.push(format!("Spindel: {} braucht {:.0} U/min, die Fräse schafft höchstens {:.0} U/min", t.label(), rpm, a.max_rpm));
+            }
+            if a.min_rpm > 0.0 && rpm + 0.5 < a.min_rpm {
+                out.push(format!("Spindel: {} mit {:.0} U/min liegt unter der kleinsten Drehzahl der Fräse ({:.0} U/min)", t.label(), rpm, a.min_rpm));
+            }
+            if a.max_feed > 0.0 && t.feed > a.max_feed + 0.5 {
+                out.push(format!("Vorschub: {} mit {:.0} mm/min ist schneller als die Fräse kann ({:.0} mm/min)", t.label(), t.feed, a.max_feed));
+            }
+        }
+    }
+    if !a.enabled || segs.is_empty() {
+        return out;
+    }
+    // in Programmkoordinaten (bezogen auf den Werkstück-Nullpunkt)
+    let (zo, _) = p.zero_xyz();
+    let (mut x0, mut x1, mut y0, mut y1, mut z0, mut z1) = (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
+    for s in segs {
+        let r = s.op.and_then(|i| p.ops.get(i)).and_then(|o| p.tool(o.tool_id)).map(|t| t.diameter / 2.0).unwrap_or(0.0);
+        for q in [s.a, s.b] {
+            let q = P3::new(q.x - zo.x, q.y - zo.y, q.z);
+            x0 = x0.min(q.x - r);
+            x1 = x1.max(q.x + r);
+            y0 = y0.min(q.y - r);
+            y1 = y1.max(q.y + r);
+            z0 = z0.min(q.z);
+            z1 = z1.max(q.z);
+        }
+    }
+    let (w, h, d) = (x1 - x0, y1 - y0, z1 - z0);
+    if w > a.x + 1e-6 {
+        out.push(format!("Arbeitsbereich: in X werden {} mm gebraucht, die Fräse hat {} mm – passt nicht", fmt_num(w), fmt_num(a.x)));
+    }
+    if h > a.y + 1e-6 {
+        out.push(format!("Arbeitsbereich: in Y werden {} mm gebraucht, die Fräse hat {} mm – passt nicht", fmt_num(h), fmt_num(a.y)));
+    }
+    if d > a.z + 1e-6 {
+        out.push(format!("Arbeitsbereich: in Z werden {} mm Weg gebraucht (Sicherheitshöhe bis tiefster Punkt), die Fräse hat {} mm", fmt_num(d), fmt_num(a.z)));
+    }
+    if let Some(zp) = a.zero {
+        let over = |v: f64| v > 1e-6;
+        if w <= a.x + 1e-6 {
+            if over(-(x0 + zp.x)) {
+                out.push(format!("Arbeitsbereich: ragt {} mm links (X−) hinaus – Nullpunkt weiter nach rechts legen", fmt_num(-(x0 + zp.x))));
+            }
+            if over(x1 + zp.x - a.x) {
+                out.push(format!("Arbeitsbereich: ragt {} mm rechts (X+) hinaus – Nullpunkt weiter nach links legen", fmt_num(x1 + zp.x - a.x)));
+            }
+        }
+        if h <= a.y + 1e-6 {
+            if over(-(y0 + zp.y)) {
+                out.push(format!("Arbeitsbereich: ragt {} mm vorne (Y−) hinaus – Nullpunkt weiter nach hinten legen", fmt_num(-(y0 + zp.y))));
+            }
+            if over(y1 + zp.y - a.y) {
+                out.push(format!("Arbeitsbereich: ragt {} mm hinten (Y+) hinaus – Nullpunkt weiter nach vorne legen", fmt_num(y1 + zp.y - a.y)));
+            }
+        }
+    }
+    out
+}
+
+/// Liniensegmente für die Vorschau: (von, nach, Eilgang?, Bearbeitungsindex)
+pub struct PreviewSeg {
+    pub a: P3,
+    pub b: P3,
+    pub rapid: bool,
+    pub op: Option<usize>,
+}
+
+pub fn preview(moves: &[Mv], start: P3) -> (Vec<PreviewSeg>, f64, f64) {
+    let mut segs = Vec::new();
+    let mut pos = start;
+    let mut op = None;
+    let mut cut_time = 0.0; // Minuten
+    let mut rapid_len = 0.0;
+    for m in moves {
+        match m {
+            Mv::Rapid(p) => {
+                rapid_len += pos.dist(*p);
+                segs.push(PreviewSeg { a: pos, b: *p, rapid: true, op });
+                pos = *p;
+            }
+            Mv::Feed { to, f } => {
+                cut_time += pos.dist(*to) / f.max(1.0);
+                segs.push(PreviewSeg { a: pos, b: *to, rapid: false, op });
+                pos = *to;
+            }
+            Mv::Arc { to, c, ccw, f } => {
+                let pts = arc3(pos, *to, *c, *ccw, 0.02);
+                for w in pts.windows(2) {
+                    cut_time += w[0].dist(w[1]) / f.max(1.0);
+                    segs.push(PreviewSeg { a: w[0], b: w[1], rapid: false, op });
+                }
+                pos = *to;
+            }
+            Mv::OpStart(i) => op = Some(*i),
+            Mv::Dwell(s) => cut_time += s / 60.0,
+            Mv::Spindle { delay, .. } => cut_time += delay / 60.0,
+            _ => {}
+        }
+    }
+    (segs, cut_time, rapid_len)
+}
+
+/// Bogen/Helix in Punkte zerlegen
+pub fn arc3(from: P3, to: P3, c: P, ccw: bool, tol: f64) -> Vec<P3> {
+    let r = from.xy().dist(c);
+    let a0 = from.xy().sub(c).angle();
+    let a1 = to.xy().sub(c).angle();
+    let mut sweep = a1 - a0;
+    if ccw {
+        while sweep <= 1e-9 {
+            sweep += 2.0 * PI;
+        }
+    } else {
+        while sweep >= -1e-9 {
+            sweep -= 2.0 * PI;
+        }
+    }
+    let n = arc_steps(r, sweep, tol);
+    (0..=n)
+        .map(|i| {
+            let t = i as f64 / n as f64;
+            let p = P::polar(c, r, a0 + sweep * t);
+            P3::new(p.x, p.y, from.z + (to.z - from.z) * t)
+        })
+        .collect()
+}
+
+/// Zeitlich aufgelöste Segmente für die Simulation
+#[derive(Clone)]
+pub struct TimedSeg {
+    pub a: P3,
+    pub b: P3,
+    pub rapid: bool,
+    pub t0: f64,
+    pub dur: f64,
+    pub tool: Option<Tool>,
+    pub op: Option<usize>,
+}
+
+pub fn timed(moves: &[Mv], start: P3, rapid_feed: f64) -> (Vec<TimedSeg>, f64) {
+    let mut out = Vec::new();
+    let mut pos = start;
+    let mut t = 0.0; // Sekunden
+    let mut tool: Option<Tool> = None;
+    let mut op = None;
+    for m in moves {
+        match m {
+            Mv::Rapid(p) => {
+                let d = pos.dist(*p) / rapid_feed.max(1.0) * 60.0;
+                out.push(TimedSeg { a: pos, b: *p, rapid: true, t0: t, dur: d, tool: tool.clone(), op });
+                t += d;
+                pos = *p;
+            }
+            Mv::Feed { to, f } => {
+                let d = pos.dist(*to) / f.max(1.0) * 60.0;
+                out.push(TimedSeg { a: pos, b: *to, rapid: false, t0: t, dur: d, tool: tool.clone(), op });
+                t += d;
+                pos = *to;
+            }
+            Mv::Arc { to, c, ccw, f } => {
+                for w in arc3(pos, *to, *c, *ccw, 0.01).windows(2) {
+                    let d = w[0].dist(w[1]) / f.max(1.0) * 60.0;
+                    out.push(TimedSeg { a: w[0], b: w[1], rapid: false, t0: t, dur: d, tool: tool.clone(), op });
+                    t += d;
+                }
+                pos = *to;
+            }
+            Mv::ToolChange(tl) => tool = Some(tl.clone()),
+            Mv::OpStart(i) => op = Some(*i),
+            Mv::Dwell(s) => t += s,
+            Mv::Spindle { delay, .. } => t += delay,
+            _ => {}
+        }
+    }
+    (out, t)
+}
+
+/// Höhenfeld des Rohteils (Draufsicht)
+/// Stempel innerhalb dieser Höhe gelten als „gleiche Tiefe“ (Helix, Rampen)
+const LVL_TOL: f32 = 0.1;
+
+pub struct HeightMap {
+    pub x0: f64,
+    pub y0: f64,
+    pub cell: f64,
+    pub nx: usize,
+    pub ny: usize,
+    pub top: f64,
+    pub bottom: f64,
+    pub h: Vec<f32>,
+    /// Abstand der Zellmitte zum Rand der Fläche auf der eigenen Tiefe (negativ = innen) – für glatte Wände in 3D
+    pub sd: Vec<f32>,
+    /// tiefste Stufe in der Nähe, die diese Zelle nicht mehr trifft, und der Abstand dorthin (positiv)
+    pub zn: Vec<f32>,
+    pub sdn: Vec<f32>,
+    /// Abstand zum Rand der insgesamt gefrästen Fläche (beliebige Tiefe; negativ = gefräst)
+    pub sda: Vec<f32>,
+    pub done_until: f64,
+    pub dirty: bool,
+}
+
+impl HeightMap {
+    pub fn new(bb: BBox, top: f64, bottom: f64) -> Self {
+        Self::with_res(bb, top, bottom, 900.0)
+    }
+    /// `res` = Zellen über die größte Ausdehnung (gröber = schneller)
+    pub fn with_res(bb: BBox, top: f64, bottom: f64, res: f64) -> Self {
+        let span = (bb.max.x - bb.min.x).max(bb.max.y - bb.min.y).max(1.0);
+        let cell = (span / res).max(0.02);
+        let nx = ((bb.max.x - bb.min.x) / cell).ceil() as usize + 1;
+        let ny = ((bb.max.y - bb.min.y) / cell).ceil() as usize + 1;
+        let n = nx * ny;
+        HeightMap { x0: bb.min.x, y0: bb.min.y, cell, nx, ny, top, bottom, h: vec![top as f32; n], sd: vec![f32::INFINITY; n], zn: vec![f32::INFINITY; n], sdn: vec![f32::INFINITY; n], sda: vec![f32::INFINITY; n], done_until: 0.0, dirty: true }
+    }
+    fn stamp(&mut self, tool: Option<&Tool>, p: P3) {
+        if p.z >= self.top {
+            return;
+        }
+        let d = tool.map(|t| t.diameter).unwrap_or(3.0);
+        let r = d / 2.0;
+        // Höhe der Schneide über der Spitze im Abstand dd von der Achse (Spitze, Kegel, Kugel, Eckenradius)
+        let shape = tool.cloned();
+        let lift = |dd: f64| -> f64 {
+            let Some(t) = &shape else { return 0.0 };
+            if t.kind.is_vbit() || t.kind == ToolKind::Bohrer {
+                let a = if t.angle > 1.0 && t.angle < 179.0 { t.angle } else { 118.0 };
+                return (dd - t.tip_d.max(0.0) / 2.0).max(0.0) / (a / 2.0).to_radians().tan();
+            }
+            let cr = t.corner_r_eff();
+            if cr > 0.0 {
+                let flat = (t.diameter / 2.0 - cr).max(0.0);
+                if dd > flat {
+                    let x = (dd - flat).min(cr);
+                    return cr - (cr * cr - x * x).max(0.0).sqrt();
+                }
+            }
+            0.0
+        };
+        // Rand der Schnittfläche an der Oberfläche (bei Kegeln kleiner als der Werkzeugradius)
+        let r_edge = match &shape {
+            Some(t) if t.kind.is_vbit() || t.kind == ToolKind::Bohrer => {
+                let a = if t.angle > 1.0 && t.angle < 179.0 { t.angle } else { 118.0 };
+                (t.tip_d.max(0.0) / 2.0 + (self.top - p.z).max(0.0) * (a / 2.0).to_radians().tan()).min(r)
+            }
+            _ => r,
+        };
+        let m = 1.5 * self.cell;
+        let rr = r + m;
+        let i0 = (((p.x - rr - self.x0) / self.cell).floor().max(0.0)) as usize;
+        let i1 = ((((p.x + rr - self.x0) / self.cell).ceil()) as isize).clamp(-1, self.nx as isize - 1);
+        let j0 = (((p.y - rr - self.y0) / self.cell).floor().max(0.0)) as usize;
+        let j1 = ((((p.y + rr - self.y0) / self.cell).ceil()) as isize).clamp(-1, self.ny as isize - 1);
+        if i1 < 0 || j1 < 0 {
+            return;
+        }
+        let zf = p.z as f32;
+        for j in j0..=(j1 as usize) {
+            let y = self.y0 + (j as f64 + 0.5) * self.cell;
+            for i in i0..=(i1 as usize) {
+                let x = self.x0 + (i as f64 + 0.5) * self.cell;
+                let dd = ((x - p.x).powi(2) + (y - p.y).powi(2)).sqrt();
+                let k = j * self.nx + i;
+                let sdv = (dd - r_edge) as f32;
+                if dd <= rr && sdv < self.sda[k] {
+                    self.sda[k] = sdv;
+                }
+                if dd > r {
+                    // knapp daneben: tiefere Nachbarstufe merken (für die Lage der Wand)
+                    if dd <= rr {
+                        if zf < self.zn[k] - LVL_TOL {
+                            self.zn[k] = zf;
+                            self.sdn[k] = sdv.max(0.0);
+                        } else if (zf - self.zn[k]).abs() <= LVL_TOL {
+                            self.zn[k] = self.zn[k].min(zf);
+                            self.sdn[k] = self.sdn[k].min(sdv.max(0.0));
+                        }
+                    }
+                    continue;
+                }
+                let z = (p.z + lift(dd)) as f32;
+                if z < self.h[k] - LVL_TOL {
+                    self.h[k] = z;
+                    self.sd[k] = sdv;
+                    self.dirty = true;
+                } else if (z - self.h[k]).abs() <= LVL_TOL {
+                    if z < self.h[k] {
+                        self.h[k] = z;
+                        self.dirty = true;
+                    }
+                    self.sd[k] = self.sd[k].min(sdv);
+                }
+            }
+        }
+    }
+    pub fn advance(&mut self, segs: &[TimedSeg], t: f64) {
+        let from = self.done_until;
+        if t <= from {
+            return;
+        }
+        for s in segs {
+            if s.t0 + s.dur < from || s.t0 > t || s.rapid {
+                continue;
+            }
+            let f0 = if s.dur > 0.0 { ((from - s.t0) / s.dur).clamp(0.0, 1.0) } else { 0.0 };
+            let f1 = if s.dur > 0.0 { ((t - s.t0) / s.dur).clamp(0.0, 1.0) } else { 1.0 };
+            let lerp = |f: f64| P3::new(s.a.x + (s.b.x - s.a.x) * f, s.a.y + (s.b.y - s.a.y) * f, s.a.z + (s.b.z - s.a.z) * f);
+            let a = lerp(f0);
+            let b = lerp(f1);
+            let n = ((a.dist(b) / (self.cell * 0.6)).ceil() as usize).max(1);
+            for k in 0..=n {
+                let q = P3::new(a.x + (b.x - a.x) * k as f64 / n as f64, a.y + (b.y - a.y) * k as f64 / n as f64, a.z + (b.z - a.z) * k as f64 / n as f64);
+                self.stamp(s.tool.as_ref(), q);
+            }
+        }
+        self.done_until = t;
+    }
+}

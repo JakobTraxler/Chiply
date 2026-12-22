@@ -1,0 +1,1734 @@
+{
+  "base": {
+    "segs": [
+      {
+        "a": {
+          "x": -29.0,
+          "y": 25.0
+        },
+        "b": {
+          "x": -30.0,
+          "y": 26.0
+        },
+        "kind": {
+          "Arc": {
+            "c": {
+              "x": -29.0,
+              "y": 26.0
+            },
+            "ccw": false
+          }
+        },
+        "axis": false
+      },
+      {
+        "a": {
+          "x": 0.0,
+          "y": 17.0
+        },
+        "b": {
+          "x": 0.0,
+          "y": 24.0
+        },
+        "kind": "Line",
+        "axis": false
+      },
+      {
+        "a": {
+          "x": -1.0,
+          "y": 25.0
+        },
+        "b": {
+          "x": -29.0,
+          "y": 25.0
+        },
+        "kind": "Line",
+        "axis": false
+      },
+      {
+        "a": {
+          "x": -30.0,
+          "y": 26.0
+        },
+        "b": {
+          "x": -30.0,
+          "y": 39.0
+        },
+        "kind": "Line",
+        "axis": false
+      },
+      {
+        "a": {
+          "x": -31.0,
+          "y": 40.0
+        },
+        "b": {
+          "x": -41.0,
+          "y": 40.0
+        },
+        "kind": "Line",
+        "axis": false
+      },
+      {
+        "a": {
+          "x": -42.0,
+          "y": 39.0
+        },
+        "b": {
+          "x": -42.0,
+          "y": 22.5
+        },
+        "kind": "Line",
+        "axis": false
+      },
+      {
+        "a": {
+          "x": -42.0,
+          "y": 22.5
+        },
+        "b": {
+          "x": -49.5,
+          "y": 22.5
+        },
+        "kind": "Line",
+        "axis": false
+      },
+      {
+        "a": {
+          "x": -50.0,
+          "y": 22.0
+        },
+        "b": {
+          "x": -50.0,
+          "y": 15.2
+        },
+        "kind": "Line",
+        "axis": false
+      },
+      {
+        "a": {
+          "x": -49.0,
+          "y": 14.2
+        },
+        "b": {
+          "x": -38.0,
+          "y": 14.2
+        },
+        "kind": "Line",
+        "axis": false
+      },
+      {
+        "a": {
+          "x": -38.0,
+          "y": 14.2
+        },
+        "b": {
+          "x": -38.0,
+          "y": 13.0
+        },
+        "kind": "Line",
+        "axis": false
+      },
+      {
+        "a": {
+          "x": -38.0,
+          "y": 13.0
+        },
+        "b": {
+          "x": -20.0,
+          "y": 13.0
+        },
+        "kind": "Line",
+        "axis": false
+      },
+      {
+        "a": {
+          "x": -20.0,
+          "y": 13.0
+        },
+        "b": {
+          "x": -20.0,
+          "y": 16.0
+        },
+        "kind": "Line",
+        "axis": false
+      },
+      {
+        "a": {
+          "x": -20.0,
+          "y": 16.0
+        },
+        "b": {
+          "x": -1.0,
+          "y": 16.0
+        },
+        "kind": "Line",
+        "axis": false
+      },
+      {
+        "a": {
+          "x": 0.0,
+          "y": 17.0
+        },
+        "b": {
+          "x": -1.0,
+          "y": 16.0
+        },
+        "kind": "Line",
+        "axis": false
+      },
+      {
+        "a": {
+          "x": 0.0,
+          "y": 24.0
+        },
+        "b": {
+          "x": -1.0,
+          "y": 25.0
+        },
+        "kind": "Line",
+        "axis": false
+      },
+      {
+        "a": {
+          "x": -30.0,
+          "y": 39.0
+        },
+        "b": {
+          "x": -31.0,
+          "y": 40.0
+        },
+        "kind": "Line",
+        "axis": false
+      },
+      {
+        "a": {
+          "x": -41.0,
+          "y": 40.0
+        },
+        "b": {
+          "x": -42.0,
+          "y": 39.0
+        },
+        "kind": "Line",
+        "axis": false
+      },
+      {
+        "a": {
+          "x": -49.5,
+          "y": 22.5
+        },
+        "b": {
+          "x": -50.0,
+          "y": 22.0
+        },
+        "kind": "Line",
+        "axis": false
+      },
+      {
+        "a": {
+          "x": -50.0,
+          "y": 15.2
+        },
+        "b": {
+          "x": -49.0,
+          "y": 14.2
+        },
+        "kind": "Line",
+        "axis": false
+      }
+    ]
+  },
+  "ops": [
+    {
+      "name": "Plandrehen",
+      "kind": "Plandrehen",
+      "enabled": true,
+      "setup": 1,
+      "tool_id": 1,
+      "allowance": 0.0,
+      "doc": 0.0,
+      "depth": 20.0,
+      "peck": 0.0,
+      "thread": null,
+      "relief": null,
+      "rpm": 0.0,
+      "feed": 0.0,
+      "ccw": false,
+      "coolant": false,
+      "z_stop": 0.0,
+      "contour_pass": true,
+      "pause_after": false,
+      "finish_faces": true,
+      "groove": null,
+      "part_pos": null,
+      "msg": "",
+      "face_finish": true,
+      "face_fin_allow": 0.2,
+      "face_fin_feed": 0.0,
+      "css": true,
+      "vc": 0.0,
+      "rpm_follow": true,
+      "drill_over": false,
+      "past_split": false,
+      "fin_max": 1.0,
+      "exclude": []
+    },
+    {
+      "name": "Schruppen außen",
+      "kind": "SchruppenAussen",
+      "enabled": true,
+      "setup": 1,
+      "tool_id": 1,
+      "allowance": 0.2,
+      "doc": 0.0,
+      "depth": 20.0,
+      "peck": 0.0,
+      "thread": null,
+      "relief": null,
+      "rpm": 0.0,
+      "feed": 0.0,
+      "ccw": false,
+      "coolant": false,
+      "z_stop": 0.0,
+      "contour_pass": true,
+      "pause_after": false,
+      "finish_faces": true,
+      "groove": null,
+      "part_pos": null,
+      "msg": "",
+      "face_finish": false,
+      "face_fin_allow": 0.2,
+      "face_fin_feed": 0.0,
+      "css": false,
+      "vc": 0.0,
+      "rpm_follow": true,
+      "drill_over": false,
+      "past_split": false,
+      "fin_max": 1.0,
+      "exclude": []
+    },
+    {
+      "name": "Schlichten außen",
+      "kind": "SchlichtenAussen",
+      "enabled": true,
+      "setup": 1,
+      "tool_id": 2,
+      "allowance": 0.0,
+      "doc": 0.0,
+      "depth": 20.0,
+      "peck": 0.0,
+      "thread": null,
+      "relief": null,
+      "rpm": 0.0,
+      "feed": 0.0,
+      "ccw": false,
+      "coolant": false,
+      "z_stop": 0.0,
+      "contour_pass": true,
+      "pause_after": false,
+      "finish_faces": true,
+      "groove": null,
+      "part_pos": null,
+      "msg": "",
+      "face_finish": false,
+      "face_fin_allow": 0.2,
+      "face_fin_feed": 0.0,
+      "css": false,
+      "vc": 0.0,
+      "rpm_follow": true,
+      "drill_over": false,
+      "past_split": false,
+      "fin_max": 1.0,
+      "exclude": []
+    },
+    {
+      "name": "O-Ring-Nut 3,2 × Ø44",
+      "kind": "Einstechen",
+      "enabled": true,
+      "setup": 1,
+      "tool_id": 3,
+      "allowance": 0.0,
+      "doc": 0.0,
+      "depth": 20.0,
+      "peck": 0.0,
+      "thread": null,
+      "relief": null,
+      "rpm": 0.0,
+      "feed": 0.0,
+      "ccw": false,
+      "coolant": false,
+      "z_stop": 0.0,
+      "contour_pass": true,
+      "pause_after": false,
+      "finish_faces": true,
+      "groove": {
+        "surf_r": 25.0,
+        "surf_z1": -30.0,
+        "surf_z2": 0.0,
+        "pos": {
+          "z_ref": 0.0,
+          "dist": 12.0,
+          "dir": -1.0
+        },
+        "width": 3.2,
+        "d": 44.0
+      },
+      "part_pos": null,
+      "msg": "",
+      "face_finish": false,
+      "face_fin_allow": 0.2,
+      "face_fin_feed": 0.0,
+      "css": false,
+      "vc": 0.0,
+      "rpm_follow": true,
+      "drill_over": false,
+      "past_split": false,
+      "fin_max": 1.0,
+      "exclude": []
+    },
+    {
+      "name": "Schruppen innen",
+      "kind": "SchruppenInnen",
+      "enabled": true,
+      "setup": 1,
+      "tool_id": 6,
+      "allowance": 0.2,
+      "doc": 0.0,
+      "depth": 20.0,
+      "peck": 0.0,
+      "thread": null,
+      "relief": null,
+      "rpm": 0.0,
+      "feed": 0.0,
+      "ccw": false,
+      "coolant": false,
+      "z_stop": 0.0,
+      "contour_pass": true,
+      "pause_after": false,
+      "finish_faces": true,
+      "groove": null,
+      "part_pos": null,
+      "msg": "",
+      "face_finish": false,
+      "face_fin_allow": 0.2,
+      "face_fin_feed": 0.0,
+      "css": false,
+      "vc": 0.0,
+      "rpm_follow": true,
+      "drill_over": false,
+      "past_split": false,
+      "fin_max": 1.0,
+      "exclude": []
+    },
+    {
+      "name": "Schlichten innen",
+      "kind": "SchlichtenInnen",
+      "enabled": true,
+      "setup": 1,
+      "tool_id": 6,
+      "allowance": 0.0,
+      "doc": 0.0,
+      "depth": 20.0,
+      "peck": 0.0,
+      "thread": null,
+      "relief": null,
+      "rpm": 0.0,
+      "feed": 0.0,
+      "ccw": false,
+      "coolant": false,
+      "z_stop": 0.0,
+      "contour_pass": true,
+      "pause_after": false,
+      "finish_faces": true,
+      "groove": null,
+      "part_pos": null,
+      "msg": "",
+      "face_finish": false,
+      "face_fin_allow": 0.2,
+      "face_fin_feed": 0.0,
+      "css": false,
+      "vc": 0.0,
+      "rpm_follow": true,
+      "drill_over": false,
+      "past_split": false,
+      "fin_max": 1.0,
+      "exclude": []
+    },
+    {
+      "name": "Umspannen",
+      "kind": "Pause",
+      "enabled": true,
+      "setup": 1,
+      "tool_id": 1,
+      "allowance": 0.0,
+      "doc": 0.0,
+      "depth": 20.0,
+      "peck": 0.0,
+      "thread": null,
+      "relief": null,
+      "rpm": 0.0,
+      "feed": 0.0,
+      "ccw": false,
+      "coolant": false,
+      "z_stop": 0.0,
+      "contour_pass": true,
+      "pause_after": false,
+      "finish_faces": true,
+      "groove": null,
+      "part_pos": null,
+      "msg": "Teil umdrehen, am Ø50 spannen (weiche Backen)",
+      "face_finish": false,
+      "face_fin_allow": 0.2,
+      "face_fin_feed": 0.0,
+      "css": false,
+      "vc": 0.0,
+      "rpm_follow": true,
+      "drill_over": false,
+      "past_split": false,
+      "fin_max": 1.0,
+      "exclude": []
+    },
+    {
+      "name": "Plandrehen",
+      "kind": "Plandrehen",
+      "enabled": true,
+      "setup": 2,
+      "tool_id": 1,
+      "allowance": 0.0,
+      "doc": 0.0,
+      "depth": 20.0,
+      "peck": 0.0,
+      "thread": null,
+      "relief": null,
+      "rpm": 0.0,
+      "feed": 0.0,
+      "ccw": false,
+      "coolant": false,
+      "z_stop": 0.0,
+      "contour_pass": true,
+      "pause_after": false,
+      "finish_faces": true,
+      "groove": null,
+      "part_pos": null,
+      "msg": "",
+      "face_finish": true,
+      "face_fin_allow": 0.2,
+      "face_fin_feed": 0.0,
+      "css": true,
+      "vc": 0.0,
+      "rpm_follow": true,
+      "drill_over": false,
+      "past_split": false,
+      "fin_max": 1.0,
+      "exclude": []
+    },
+    {
+      "name": "Schruppen außen",
+      "kind": "SchruppenAussen",
+      "enabled": true,
+      "setup": 2,
+      "tool_id": 1,
+      "allowance": 0.2,
+      "doc": 0.0,
+      "depth": 20.0,
+      "peck": 0.0,
+      "thread": null,
+      "relief": null,
+      "rpm": 0.0,
+      "feed": 0.0,
+      "ccw": false,
+      "coolant": false,
+      "z_stop": 0.0,
+      "contour_pass": true,
+      "pause_after": false,
+      "finish_faces": true,
+      "groove": null,
+      "part_pos": null,
+      "msg": "",
+      "face_finish": false,
+      "face_fin_allow": 0.2,
+      "face_fin_feed": 0.0,
+      "css": false,
+      "vc": 0.0,
+      "rpm_follow": true,
+      "drill_over": false,
+      "past_split": false,
+      "fin_max": 1.0,
+      "exclude": []
+    },
+    {
+      "name": "Schlichten außen",
+      "kind": "SchlichtenAussen",
+      "enabled": true,
+      "setup": 2,
+      "tool_id": 2,
+      "allowance": 0.0,
+      "doc": 0.0,
+      "depth": 20.0,
+      "peck": 0.0,
+      "thread": null,
+      "relief": null,
+      "rpm": 0.0,
+      "feed": 0.0,
+      "ccw": false,
+      "coolant": false,
+      "z_stop": 0.0,
+      "contour_pass": true,
+      "pause_after": false,
+      "finish_faces": true,
+      "groove": null,
+      "part_pos": null,
+      "msg": "",
+      "face_finish": false,
+      "face_fin_allow": 0.2,
+      "face_fin_feed": 0.0,
+      "css": false,
+      "vc": 0.0,
+      "rpm_follow": true,
+      "drill_over": false,
+      "past_split": false,
+      "fin_max": 1.0,
+      "exclude": []
+    },
+    {
+      "name": "Schruppen innen",
+      "kind": "SchruppenInnen",
+      "enabled": true,
+      "setup": 2,
+      "tool_id": 6,
+      "allowance": 0.2,
+      "doc": 0.0,
+      "depth": 20.0,
+      "peck": 0.0,
+      "thread": null,
+      "relief": null,
+      "rpm": 0.0,
+      "feed": 0.0,
+      "ccw": false,
+      "coolant": false,
+      "z_stop": 0.0,
+      "contour_pass": true,
+      "pause_after": false,
+      "finish_faces": true,
+      "groove": null,
+      "part_pos": null,
+      "msg": "",
+      "face_finish": false,
+      "face_fin_allow": 0.2,
+      "face_fin_feed": 0.0,
+      "css": false,
+      "vc": 0.0,
+      "rpm_follow": true,
+      "drill_over": false,
+      "past_split": false,
+      "fin_max": 1.0,
+      "exclude": []
+    },
+    {
+      "name": "Freistich",
+      "kind": "Freistich",
+      "enabled": true,
+      "setup": 2,
+      "tool_id": 6,
+      "allowance": 0.1,
+      "doc": 0.0,
+      "depth": 20.0,
+      "peck": 0.0,
+      "thread": null,
+      "relief": {
+        "internal": true,
+        "surf_r": 14.2,
+        "surf_z1": -50.0,
+        "surf_z2": -38.0,
+        "z_shoulder": -38.0,
+        "dir": -1.0,
+        "kind": "C",
+        "pitch": 1.5,
+        "d": 30.8,
+        "w": 8.1,
+        "r": 0.8,
+        "angle": 30.0
+      },
+      "rpm": 0.0,
+      "feed": 0.0,
+      "ccw": false,
+      "coolant": false,
+      "z_stop": 0.0,
+      "contour_pass": true,
+      "pause_after": false,
+      "finish_faces": true,
+      "groove": null,
+      "part_pos": null,
+      "msg": "",
+      "face_finish": false,
+      "face_fin_allow": 0.2,
+      "face_fin_feed": 0.0,
+      "css": false,
+      "vc": 0.0,
+      "rpm_follow": true,
+      "drill_over": false,
+      "past_split": false,
+      "fin_max": 1.0,
+      "exclude": []
+    },
+    {
+      "name": "Schlichten innen",
+      "kind": "SchlichtenInnen",
+      "enabled": true,
+      "setup": 2,
+      "tool_id": 6,
+      "allowance": 0.0,
+      "doc": 0.0,
+      "depth": 20.0,
+      "peck": 0.0,
+      "thread": null,
+      "relief": null,
+      "rpm": 0.0,
+      "feed": 0.0,
+      "ccw": false,
+      "coolant": false,
+      "z_stop": 0.0,
+      "contour_pass": true,
+      "pause_after": false,
+      "finish_faces": true,
+      "groove": null,
+      "part_pos": null,
+      "msg": "",
+      "face_finish": false,
+      "face_fin_allow": 0.2,
+      "face_fin_feed": 0.0,
+      "css": false,
+      "vc": 0.0,
+      "rpm_follow": true,
+      "drill_over": false,
+      "past_split": false,
+      "fin_max": 1.0,
+      "exclude": []
+    },
+    {
+      "name": "Gewinde innen",
+      "kind": "GewindeInnen",
+      "enabled": true,
+      "setup": 2,
+      "tool_id": 7,
+      "allowance": 0.0,
+      "doc": 0.0,
+      "depth": 20.0,
+      "peck": 0.0,
+      "thread": {
+        "name": "M30×1,5",
+        "major": 30.0,
+        "pitch": 1.5,
+        "angle": 60.0,
+        "right_hand": true,
+        "z_a": -50.0,
+        "z_b": -46.1,
+        "surf_r": 14.2,
+        "surf_z1": -50.0,
+        "surf_z2": -46.1,
+        "passes": 8,
+        "spring": 1,
+        "flank": true,
+        "relief": false,
+        "relief_d": 0.0,
+        "relief_w": 0.0,
+        "relief_r": 0.0,
+        "run_in": 4.0,
+        "relief_kind": "A",
+        "relief_angle": 30.0,
+        "tpi": 0.0,
+        "starts": 1,
+        "depth": 0.0,
+        "taper": 0.0,
+        "run_out": -1.0
+      },
+      "relief": null,
+      "rpm": 0.0,
+      "feed": 0.0,
+      "ccw": false,
+      "coolant": false,
+      "z_stop": 0.0,
+      "contour_pass": true,
+      "pause_after": false,
+      "finish_faces": true,
+      "groove": null,
+      "part_pos": null,
+      "msg": "",
+      "face_finish": false,
+      "face_fin_allow": 0.2,
+      "face_fin_feed": 0.0,
+      "css": false,
+      "vc": 0.0,
+      "rpm_follow": true,
+      "drill_over": false,
+      "past_split": false,
+      "fin_max": 1.0,
+      "exclude": []
+    }
+  ],
+  "tools": [
+    {
+      "id": 1,
+      "name": "Schruppen CNMG 120408",
+      "kind": "Aussen",
+      "insert": "C80",
+      "hand": "R",
+      "nose_r": 0.8,
+      "kappa": 95.0,
+      "edge_len": 12.0,
+      "width": 2.0,
+      "max_depth": 15.0,
+      "diameter": 6.0,
+      "tip_angle": 118.0,
+      "flutes": 2,
+      "fz": 0.0,
+      "flank_angle": 60.0,
+      "pitch_min": 0.5,
+      "pitch_max": 3.0,
+      "min_bore": 10.0,
+      "reach": 40.0,
+      "vc": 180.0,
+      "rpm": 1200.0,
+      "feed_rev": 0.2,
+      "doc": 1.0,
+      "custom": [],
+      "note": "",
+      "cut": [
+        {
+          "material": "Automatenstahl",
+          "vc": 225.0,
+          "f": 0.22,
+          "ap": 1.0
+        },
+        {
+          "material": "Vergütungsstahl",
+          "vc": 144.0,
+          "f": 0.18,
+          "ap": 1.0
+        },
+        {
+          "material": "Edelstahl",
+          "vc": 108.0,
+          "f": 0.16,
+          "ap": 0.7
+        },
+        {
+          "material": "Werkzeugstahl",
+          "vc": 108.0,
+          "f": 0.16,
+          "ap": 0.7
+        },
+        {
+          "material": "Grauguss",
+          "vc": 162.0,
+          "f": 0.2,
+          "ap": 1.0
+        },
+        {
+          "material": "Aluminium",
+          "vc": 450.0,
+          "f": 0.26,
+          "ap": 1.2
+        },
+        {
+          "material": "Messing",
+          "vc": 324.0,
+          "f": 0.22,
+          "ap": 1.2
+        },
+        {
+          "material": "Bronze",
+          "vc": 216.0,
+          "f": 0.2,
+          "ap": 1.0
+        },
+        {
+          "material": "Kupfer",
+          "vc": 216.0,
+          "f": 0.18,
+          "ap": 1.0
+        },
+        {
+          "material": "Kunststoff",
+          "vc": 360.0,
+          "f": 0.24,
+          "ap": 1.2
+        }
+      ],
+      "shank": 0.0,
+      "total_w": 0.0,
+      "insert_code": "",
+      "holder_code": "",
+      "thick": 0.0,
+      "clearance": 0.0,
+      "ins_hole": true,
+      "shank_h": 0.0,
+      "holder_len": 0.0,
+      "bar_d": 0.0
+    },
+    {
+      "id": 2,
+      "name": "Schlichten VCMT 160404",
+      "kind": "Aussen",
+      "insert": "V35",
+      "hand": "R",
+      "nose_r": 0.4,
+      "kappa": 93.0,
+      "edge_len": 16.0,
+      "width": 2.0,
+      "max_depth": 15.0,
+      "diameter": 6.0,
+      "tip_angle": 118.0,
+      "flutes": 2,
+      "fz": 0.0,
+      "flank_angle": 60.0,
+      "pitch_min": 0.5,
+      "pitch_max": 3.0,
+      "min_bore": 10.0,
+      "reach": 40.0,
+      "vc": 220.0,
+      "rpm": 1600.0,
+      "feed_rev": 0.08,
+      "doc": 0.3,
+      "custom": [],
+      "note": "",
+      "cut": [
+        {
+          "material": "Automatenstahl",
+          "vc": 275.0,
+          "f": 0.088,
+          "ap": 0.3
+        },
+        {
+          "material": "Vergütungsstahl",
+          "vc": 176.0,
+          "f": 0.072,
+          "ap": 0.3
+        },
+        {
+          "material": "Edelstahl",
+          "vc": 132.0,
+          "f": 0.064,
+          "ap": 0.21
+        },
+        {
+          "material": "Werkzeugstahl",
+          "vc": 132.0,
+          "f": 0.064,
+          "ap": 0.21
+        },
+        {
+          "material": "Grauguss",
+          "vc": 198.0,
+          "f": 0.08,
+          "ap": 0.3
+        },
+        {
+          "material": "Aluminium",
+          "vc": 550.0,
+          "f": 0.104,
+          "ap": 0.36
+        },
+        {
+          "material": "Messing",
+          "vc": 396.0,
+          "f": 0.088,
+          "ap": 0.36
+        },
+        {
+          "material": "Bronze",
+          "vc": 264.0,
+          "f": 0.08,
+          "ap": 0.3
+        },
+        {
+          "material": "Kupfer",
+          "vc": 264.0,
+          "f": 0.072,
+          "ap": 0.3
+        },
+        {
+          "material": "Kunststoff",
+          "vc": 440.0,
+          "f": 0.096,
+          "ap": 0.36
+        }
+      ],
+      "shank": 0.0,
+      "total_w": 0.0,
+      "insert_code": "",
+      "holder_code": "",
+      "thick": 0.0,
+      "clearance": 0.0,
+      "ins_hole": true,
+      "shank_h": 0.0,
+      "holder_len": 0.0,
+      "bar_d": 0.0
+    },
+    {
+      "id": 3,
+      "name": "Abstechmeißel 2 mm",
+      "kind": "Stech",
+      "insert": "C80",
+      "hand": "R",
+      "nose_r": 0.0,
+      "kappa": 95.0,
+      "edge_len": 12.0,
+      "width": 2.0,
+      "max_depth": 20.0,
+      "diameter": 6.0,
+      "tip_angle": 118.0,
+      "flutes": 2,
+      "fz": 0.0,
+      "flank_angle": 60.0,
+      "pitch_min": 0.5,
+      "pitch_max": 3.0,
+      "min_bore": 10.0,
+      "reach": 40.0,
+      "vc": 80.0,
+      "rpm": 600.0,
+      "feed_rev": 0.04,
+      "doc": 2.0,
+      "custom": [],
+      "note": "",
+      "cut": [
+        {
+          "material": "Automatenstahl",
+          "vc": 100.0,
+          "f": 0.044,
+          "ap": 2.0
+        },
+        {
+          "material": "Vergütungsstahl",
+          "vc": 64.0,
+          "f": 0.036,
+          "ap": 2.0
+        },
+        {
+          "material": "Edelstahl",
+          "vc": 48.0,
+          "f": 0.032,
+          "ap": 1.4
+        },
+        {
+          "material": "Werkzeugstahl",
+          "vc": 48.0,
+          "f": 0.032,
+          "ap": 1.4
+        },
+        {
+          "material": "Grauguss",
+          "vc": 72.0,
+          "f": 0.04,
+          "ap": 2.0
+        },
+        {
+          "material": "Aluminium",
+          "vc": 200.0,
+          "f": 0.052,
+          "ap": 2.4
+        },
+        {
+          "material": "Messing",
+          "vc": 144.0,
+          "f": 0.044,
+          "ap": 2.4
+        },
+        {
+          "material": "Bronze",
+          "vc": 96.0,
+          "f": 0.04,
+          "ap": 2.0
+        },
+        {
+          "material": "Kupfer",
+          "vc": 96.0,
+          "f": 0.036,
+          "ap": 2.0
+        },
+        {
+          "material": "Kunststoff",
+          "vc": 160.0,
+          "f": 0.048,
+          "ap": 2.4
+        }
+      ],
+      "shank": 0.0,
+      "total_w": 0.0,
+      "insert_code": "",
+      "holder_code": "",
+      "thick": 0.0,
+      "clearance": 0.0,
+      "ins_hole": true,
+      "shank_h": 0.0,
+      "holder_len": 0.0,
+      "bar_d": 0.0
+    },
+    {
+      "id": 4,
+      "name": "Gewinde außen 16ER AG60",
+      "kind": "GewindeAussen",
+      "insert": "C80",
+      "hand": "R",
+      "nose_r": 0.0,
+      "kappa": 95.0,
+      "edge_len": 12.0,
+      "width": 2.0,
+      "max_depth": 15.0,
+      "diameter": 6.0,
+      "tip_angle": 118.0,
+      "flutes": 2,
+      "fz": 0.0,
+      "flank_angle": 60.0,
+      "pitch_min": 0.5,
+      "pitch_max": 3.0,
+      "min_bore": 10.0,
+      "reach": 40.0,
+      "vc": 60.0,
+      "rpm": 300.0,
+      "feed_rev": 0.1,
+      "doc": 1.0,
+      "custom": [],
+      "note": "",
+      "cut": [
+        {
+          "material": "Automatenstahl",
+          "vc": 75.0,
+          "f": 0.11,
+          "ap": 1.0
+        },
+        {
+          "material": "Vergütungsstahl",
+          "vc": 48.0,
+          "f": 0.09,
+          "ap": 1.0
+        },
+        {
+          "material": "Edelstahl",
+          "vc": 36.0,
+          "f": 0.08,
+          "ap": 0.7
+        },
+        {
+          "material": "Werkzeugstahl",
+          "vc": 36.0,
+          "f": 0.08,
+          "ap": 0.7
+        },
+        {
+          "material": "Grauguss",
+          "vc": 54.0,
+          "f": 0.1,
+          "ap": 1.0
+        },
+        {
+          "material": "Aluminium",
+          "vc": 150.0,
+          "f": 0.13,
+          "ap": 1.2
+        },
+        {
+          "material": "Messing",
+          "vc": 108.0,
+          "f": 0.11,
+          "ap": 1.2
+        },
+        {
+          "material": "Bronze",
+          "vc": 72.0,
+          "f": 0.1,
+          "ap": 1.0
+        },
+        {
+          "material": "Kupfer",
+          "vc": 72.0,
+          "f": 0.09,
+          "ap": 1.0
+        },
+        {
+          "material": "Kunststoff",
+          "vc": 120.0,
+          "f": 0.12,
+          "ap": 1.2
+        }
+      ],
+      "shank": 0.0,
+      "total_w": 0.0,
+      "insert_code": "",
+      "holder_code": "",
+      "thick": 0.0,
+      "clearance": 0.0,
+      "ins_hole": true,
+      "shank_h": 0.0,
+      "holder_len": 0.0,
+      "bar_d": 0.0
+    },
+    {
+      "id": 5,
+      "name": "HSS-Bohrer Ø10",
+      "kind": "Bohrer",
+      "insert": "C80",
+      "hand": "R",
+      "nose_r": 0.0,
+      "kappa": 95.0,
+      "edge_len": 12.0,
+      "width": 2.0,
+      "max_depth": 60.0,
+      "diameter": 10.0,
+      "tip_angle": 118.0,
+      "flutes": 2,
+      "fz": 0.05,
+      "flank_angle": 60.0,
+      "pitch_min": 0.5,
+      "pitch_max": 3.0,
+      "min_bore": 10.0,
+      "reach": 40.0,
+      "vc": 25.0,
+      "rpm": 700.0,
+      "feed_rev": 0.1,
+      "doc": 10.0,
+      "custom": [],
+      "note": "",
+      "cut": [
+        {
+          "material": "Automatenstahl",
+          "vc": 31.0,
+          "f": 0.11,
+          "ap": 10.0
+        },
+        {
+          "material": "Vergütungsstahl",
+          "vc": 20.0,
+          "f": 0.09,
+          "ap": 10.0
+        },
+        {
+          "material": "Edelstahl",
+          "vc": 15.0,
+          "f": 0.08,
+          "ap": 7.0
+        },
+        {
+          "material": "Werkzeugstahl",
+          "vc": 15.0,
+          "f": 0.08,
+          "ap": 7.0
+        },
+        {
+          "material": "Grauguss",
+          "vc": 23.0,
+          "f": 0.1,
+          "ap": 10.0
+        },
+        {
+          "material": "Aluminium",
+          "vc": 63.0,
+          "f": 0.13,
+          "ap": 12.0
+        },
+        {
+          "material": "Messing",
+          "vc": 45.0,
+          "f": 0.11,
+          "ap": 12.0
+        },
+        {
+          "material": "Bronze",
+          "vc": 30.0,
+          "f": 0.1,
+          "ap": 10.0
+        },
+        {
+          "material": "Kupfer",
+          "vc": 30.0,
+          "f": 0.09,
+          "ap": 10.0
+        },
+        {
+          "material": "Kunststoff",
+          "vc": 50.0,
+          "f": 0.12,
+          "ap": 12.0
+        }
+      ],
+      "shank": 0.0,
+      "total_w": 0.0,
+      "insert_code": "",
+      "holder_code": "",
+      "thick": 0.0,
+      "clearance": 0.0,
+      "ins_hole": true,
+      "shank_h": 0.0,
+      "holder_len": 0.0,
+      "bar_d": 0.0
+    },
+    {
+      "id": 6,
+      "name": "Bohrstange S10 R0.4",
+      "kind": "Innen",
+      "insert": "C80",
+      "hand": "R",
+      "nose_r": 0.4,
+      "kappa": 95.0,
+      "edge_len": 6.0,
+      "width": 2.0,
+      "max_depth": 15.0,
+      "diameter": 6.0,
+      "tip_angle": 118.0,
+      "flutes": 2,
+      "fz": 0.0,
+      "flank_angle": 60.0,
+      "pitch_min": 0.5,
+      "pitch_max": 3.0,
+      "min_bore": 12.0,
+      "reach": 40.0,
+      "vc": 120.0,
+      "rpm": 1000.0,
+      "feed_rev": 0.08,
+      "doc": 0.5,
+      "custom": [],
+      "note": "",
+      "cut": [
+        {
+          "material": "Automatenstahl",
+          "vc": 150.0,
+          "f": 0.088,
+          "ap": 0.5
+        },
+        {
+          "material": "Vergütungsstahl",
+          "vc": 96.0,
+          "f": 0.072,
+          "ap": 0.5
+        },
+        {
+          "material": "Edelstahl",
+          "vc": 72.0,
+          "f": 0.064,
+          "ap": 0.35
+        },
+        {
+          "material": "Werkzeugstahl",
+          "vc": 72.0,
+          "f": 0.064,
+          "ap": 0.35
+        },
+        {
+          "material": "Grauguss",
+          "vc": 108.0,
+          "f": 0.08,
+          "ap": 0.5
+        },
+        {
+          "material": "Aluminium",
+          "vc": 300.0,
+          "f": 0.104,
+          "ap": 0.6
+        },
+        {
+          "material": "Messing",
+          "vc": 216.0,
+          "f": 0.088,
+          "ap": 0.6
+        },
+        {
+          "material": "Bronze",
+          "vc": 144.0,
+          "f": 0.08,
+          "ap": 0.5
+        },
+        {
+          "material": "Kupfer",
+          "vc": 144.0,
+          "f": 0.072,
+          "ap": 0.5
+        },
+        {
+          "material": "Kunststoff",
+          "vc": 240.0,
+          "f": 0.096,
+          "ap": 0.6
+        }
+      ],
+      "shank": 0.0,
+      "total_w": 0.0,
+      "insert_code": "",
+      "holder_code": "",
+      "thick": 0.0,
+      "clearance": 0.0,
+      "ins_hole": true,
+      "shank_h": 0.0,
+      "holder_len": 0.0,
+      "bar_d": 0.0
+    },
+    {
+      "id": 7,
+      "name": "Gewinde innen 11IR",
+      "kind": "GewindeInnen",
+      "insert": "C80",
+      "hand": "R",
+      "nose_r": 0.0,
+      "kappa": 95.0,
+      "edge_len": 12.0,
+      "width": 2.0,
+      "max_depth": 15.0,
+      "diameter": 6.0,
+      "tip_angle": 118.0,
+      "flutes": 2,
+      "fz": 0.0,
+      "flank_angle": 60.0,
+      "pitch_min": 0.5,
+      "pitch_max": 3.0,
+      "min_bore": 12.0,
+      "reach": 40.0,
+      "vc": 50.0,
+      "rpm": 250.0,
+      "feed_rev": 0.1,
+      "doc": 1.0,
+      "custom": [],
+      "note": "",
+      "cut": [
+        {
+          "material": "Automatenstahl",
+          "vc": 63.0,
+          "f": 0.11,
+          "ap": 1.0
+        },
+        {
+          "material": "Vergütungsstahl",
+          "vc": 40.0,
+          "f": 0.09,
+          "ap": 1.0
+        },
+        {
+          "material": "Edelstahl",
+          "vc": 30.0,
+          "f": 0.08,
+          "ap": 0.7
+        },
+        {
+          "material": "Werkzeugstahl",
+          "vc": 30.0,
+          "f": 0.08,
+          "ap": 0.7
+        },
+        {
+          "material": "Grauguss",
+          "vc": 45.0,
+          "f": 0.1,
+          "ap": 1.0
+        },
+        {
+          "material": "Aluminium",
+          "vc": 125.0,
+          "f": 0.13,
+          "ap": 1.2
+        },
+        {
+          "material": "Messing",
+          "vc": 90.0,
+          "f": 0.11,
+          "ap": 1.2
+        },
+        {
+          "material": "Bronze",
+          "vc": 60.0,
+          "f": 0.1,
+          "ap": 1.0
+        },
+        {
+          "material": "Kupfer",
+          "vc": 60.0,
+          "f": 0.09,
+          "ap": 1.0
+        },
+        {
+          "material": "Kunststoff",
+          "vc": 100.0,
+          "f": 0.12,
+          "ap": 1.2
+        }
+      ],
+      "shank": 0.0,
+      "total_w": 0.0,
+      "insert_code": "",
+      "holder_code": "",
+      "thick": 0.0,
+      "clearance": 0.0,
+      "ins_hole": true,
+      "shank_h": 0.0,
+      "holder_len": 0.0,
+      "bar_d": 0.0
+    },
+    {
+      "id": 8,
+      "name": "Zentrierbohrer A3,15",
+      "kind": "Bohrer",
+      "insert": "C80",
+      "hand": "R",
+      "nose_r": 0.0,
+      "kappa": 95.0,
+      "edge_len": 12.0,
+      "width": 2.0,
+      "max_depth": 8.0,
+      "diameter": 3.15,
+      "tip_angle": 60.0,
+      "flutes": 2,
+      "fz": 0.0,
+      "flank_angle": 60.0,
+      "pitch_min": 0.5,
+      "pitch_max": 3.0,
+      "min_bore": 10.0,
+      "reach": 40.0,
+      "vc": 25.0,
+      "rpm": 1500.0,
+      "feed_rev": 0.05,
+      "doc": 5.0,
+      "custom": [],
+      "note": "",
+      "cut": [
+        {
+          "material": "Automatenstahl",
+          "vc": 31.0,
+          "f": 0.055,
+          "ap": 5.0
+        },
+        {
+          "material": "Vergütungsstahl",
+          "vc": 20.0,
+          "f": 0.045,
+          "ap": 5.0
+        },
+        {
+          "material": "Edelstahl",
+          "vc": 15.0,
+          "f": 0.04,
+          "ap": 3.5
+        },
+        {
+          "material": "Werkzeugstahl",
+          "vc": 15.0,
+          "f": 0.04,
+          "ap": 3.5
+        },
+        {
+          "material": "Grauguss",
+          "vc": 23.0,
+          "f": 0.05,
+          "ap": 5.0
+        },
+        {
+          "material": "Aluminium",
+          "vc": 63.0,
+          "f": 0.065,
+          "ap": 6.0
+        },
+        {
+          "material": "Messing",
+          "vc": 45.0,
+          "f": 0.055,
+          "ap": 6.0
+        },
+        {
+          "material": "Bronze",
+          "vc": 30.0,
+          "f": 0.05,
+          "ap": 5.0
+        },
+        {
+          "material": "Kupfer",
+          "vc": 30.0,
+          "f": 0.045,
+          "ap": 5.0
+        },
+        {
+          "material": "Kunststoff",
+          "vc": 50.0,
+          "f": 0.06,
+          "ap": 6.0
+        }
+      ],
+      "shank": 0.0,
+      "total_w": 0.0,
+      "insert_code": "",
+      "holder_code": "",
+      "thick": 0.0,
+      "clearance": 0.0,
+      "ins_hole": true,
+      "shank_h": 0.0,
+      "holder_len": 0.0,
+      "bar_d": 0.0
+    }
+  ],
+  "stock": {
+    "diameter": 85.0,
+    "face1": 1.0,
+    "face2": 1.0,
+    "bore": 20.0,
+    "length": 0.0
+  },
+  "flipped": false,
+  "split": 36.0,
+  "settings": {
+    "safe_x": 3.0,
+    "safe_z": 3.0,
+    "rapid": 2000.0
+  },
+  "name": "drehteil_flanschbuchse",
+  "sketch": {
+    "pts": [
+      {
+        "z": 0.0,
+        "r": 16.0,
+        "corner": {
+          "Fase": 1.0
+        }
+      },
+      {
+        "z": 0.0,
+        "r": 25.0,
+        "corner": {
+          "Fase": 1.0
+        }
+      },
+      {
+        "z": -30.0,
+        "r": 25.0,
+        "corner": {
+          "Radius": 1.0
+        }
+      },
+      {
+        "z": -30.0,
+        "r": 40.0,
+        "corner": {
+          "Fase": 1.0
+        }
+      },
+      {
+        "z": -42.0,
+        "r": 40.0,
+        "corner": {
+          "Fase": 1.0
+        }
+      },
+      {
+        "z": -42.0,
+        "r": 22.5,
+        "corner": "None"
+      },
+      {
+        "z": -50.0,
+        "r": 22.5,
+        "corner": {
+          "Fase": 0.5
+        }
+      },
+      {
+        "z": -50.0,
+        "r": 14.2,
+        "corner": {
+          "Fase": 1.0
+        }
+      },
+      {
+        "z": -38.0,
+        "r": 14.2,
+        "corner": "None"
+      },
+      {
+        "z": -38.0,
+        "r": 13.0,
+        "corner": "None"
+      },
+      {
+        "z": -20.0,
+        "r": 13.0,
+        "corner": "None"
+      },
+      {
+        "z": -20.0,
+        "r": 16.0,
+        "corner": "None"
+      }
+    ],
+    "edges": [
+      {
+        "a": 0,
+        "b": 1,
+        "radius": 0.0
+      },
+      {
+        "a": 1,
+        "b": 2,
+        "radius": 0.0
+      },
+      {
+        "a": 2,
+        "b": 3,
+        "radius": 0.0
+      },
+      {
+        "a": 3,
+        "b": 4,
+        "radius": 0.0
+      },
+      {
+        "a": 4,
+        "b": 5,
+        "radius": 0.0
+      },
+      {
+        "a": 5,
+        "b": 6,
+        "radius": 0.0
+      },
+      {
+        "a": 6,
+        "b": 7,
+        "radius": 0.0
+      },
+      {
+        "a": 7,
+        "b": 8,
+        "radius": 0.0
+      },
+      {
+        "a": 8,
+        "b": 9,
+        "radius": 0.0
+      },
+      {
+        "a": 9,
+        "b": 10,
+        "radius": 0.0
+      },
+      {
+        "a": 10,
+        "b": 11,
+        "radius": 0.0
+      },
+      {
+        "a": 11,
+        "b": 0,
+        "radius": 0.0
+      }
+    ],
+    "cons": []
+  },
+  "chuck": {
+    "diameter": 125.0,
+    "jaw_h": 20.0,
+    "jaw_w": 18.0,
+    "body_len": 60.0,
+    "clearance": 3.0
+  },
+  "stickout": [
+    0.0,
+    0.0
+  ],
+  "material": "Edelstahl",
+  "edge_break": 0.3,
+  "ignored": []
+}

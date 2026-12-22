@@ -1,0 +1,995 @@
+//! Datenmodell: Konturen, Werkzeuge, Bearbeitungen, Projekt.
+
+use crate::fraes::dxf::RawPath;
+use crate::fraes::geom::*;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Contour {
+    pub pts: Vec<P>,
+    pub closed: bool,
+    pub circle: Option<(P, f64)>,
+    /// Verschachtelungstiefe (0 = außen, 1 = Loch, 2 = Insel im Loch …)
+    #[serde(default)]
+    pub depth: usize,
+    /// Index der direkt umschließenden Kontur
+    #[serde(default)]
+    pub parent: Option<usize>,
+    /// stammt aus der Fräs-Skizze (wird beim erneuten Übernehmen ersetzt)
+    #[serde(default)]
+    pub from_sketch: bool,
+}
+
+impl Contour {
+    pub fn bbox(&self) -> BBox {
+        BBox::of(&self.pts)
+    }
+    pub fn center(&self) -> P {
+        match self.circle {
+            Some((c, _)) => c,
+            None => self.bbox().center(),
+        }
+    }
+    pub fn describe(&self) -> String {
+        if let Some((_, r)) = self.circle {
+            format!("Kreis Ø{:.2}", 2.0 * r)
+        } else if self.closed {
+            let b = self.bbox();
+            format!("geschlossen {:.1}×{:.1}", b.max.x - b.min.x, b.max.y - b.min.y)
+        } else {
+            format!("offen, Länge {:.1}", perimeter(&self.pts, false))
+        }
+    }
+}
+
+/// Offene Pfade zu Konturen verketten, Kreise erkennen, Verschachtelung bestimmen.
+pub fn build_contours(raw: Vec<RawPath>, join_tol: f64) -> Vec<Contour> {
+    let mut out: Vec<Contour> = Vec::new();
+    let mut open: Vec<Vec<P>> = Vec::new();
+    for r in raw {
+        if r.pts.len() < 2 {
+            continue;
+        }
+        if r.closed {
+            out.push(Contour { pts: r.pts, closed: true, circle: r.circle, depth: 0, parent: None, from_sketch: false });
+        } else if r.pts.len() > 2 && r.pts[0].dist(*r.pts.last().unwrap()) <= join_tol {
+            let mut p = r.pts;
+            p.pop();
+            out.push(Contour { pts: p, closed: true, circle: None, depth: 0, parent: None, from_sketch: false });
+        } else {
+            open.push(r.pts);
+        }
+    }
+    // Endpunkte in Raster einsortieren
+    let cell = join_tol.max(1e-6) * 2.0;
+    let key = |p: P| ((p.x / cell).floor() as i64, (p.y / cell).floor() as i64);
+    let mut grid: HashMap<(i64, i64), Vec<(usize, bool)>> = HashMap::new();
+    for (i, p) in open.iter().enumerate() {
+        grid.entry(key(p[0])).or_default().push((i, false));
+        grid.entry(key(*p.last().unwrap())).or_default().push((i, true));
+    }
+    let mut used = vec![false; open.len()];
+    let find = |p: P, used: &Vec<bool>| -> Option<(usize, bool)> {
+        let (kx, ky) = key(p);
+        let mut best: Option<((usize, bool), f64)> = None;
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                if let Some(v) = grid.get(&(kx + dx, ky + dy)) {
+                    for &(i, at_end) in v {
+                        if used[i] {
+                            continue;
+                        }
+                        let q = if at_end { *open[i].last().unwrap() } else { open[i][0] };
+                        let d = q.dist(p);
+                        if d <= join_tol && best.map_or(true, |b| d < b.1) {
+                            best = Some(((i, at_end), d));
+                        }
+                    }
+                }
+            }
+        }
+        best.map(|b| b.0)
+    };
+    for i in 0..open.len() {
+        if used[i] {
+            continue;
+        }
+        used[i] = true;
+        let mut chain: Vec<P> = open[i].clone();
+        // nach vorne verlängern
+        loop {
+            let end = *chain.last().unwrap();
+            if chain.len() > 2 && end.dist(chain[0]) <= join_tol {
+                break;
+            }
+            match find(end, &used) {
+                Some((j, at_end)) => {
+                    used[j] = true;
+                    let mut seg = open[j].clone();
+                    if at_end {
+                        seg.reverse();
+                    }
+                    chain.extend_from_slice(&seg[1..]);
+                }
+                None => break,
+            }
+        }
+        // nach hinten verlängern
+        loop {
+            let st = chain[0];
+            if chain.len() > 2 && st.dist(*chain.last().unwrap()) <= join_tol {
+                break;
+            }
+            match find(st, &used) {
+                Some((j, at_end)) => {
+                    used[j] = true;
+                    let mut seg = open[j].clone();
+                    if !at_end {
+                        seg.reverse();
+                    }
+                    seg.pop();
+                    seg.extend_from_slice(&chain);
+                    chain = seg;
+                }
+                None => break,
+            }
+        }
+        let closed = chain.len() > 2 && chain[0].dist(*chain.last().unwrap()) <= join_tol;
+        if closed {
+            chain.pop();
+        }
+        let chain = simplify(&chain, closed, 1e-5);
+        if chain.len() >= 2 {
+            out.push(Contour { pts: chain, closed, circle: None, depth: 0, parent: None, from_sketch: false });
+        }
+    }
+    // Kreise erkennen
+    for c in out.iter_mut() {
+        if c.closed && c.circle.is_none() {
+            c.circle = fit_circle(&c.pts, 0.01);
+        }
+    }
+    // doppelte Konturen entfernen (häufig in DXF-Exporten)
+    let mut keep: Vec<Contour> = Vec::new();
+    'outer: for c in out {
+        for k in &keep {
+            if k.closed == c.closed && k.pts.len() == c.pts.len() {
+                let bk = k.bbox();
+                let bc = c.bbox();
+                if bk.min.dist(bc.min) < 1e-4 && bk.max.dist(bc.max) < 1e-4 && (area(&k.pts) - area(&c.pts)).abs() < 1e-3 {
+                    continue 'outer;
+                }
+            }
+        }
+        keep.push(c);
+    }
+    analyze_nesting(&mut keep);
+    keep
+}
+
+/// Verschachtelung neu berechnen
+/// Konturen aus der Fräs-Skizze (noch ohne Verschachtelung – danach `analyze_nesting`)
+pub fn contours_from_sketch(sk: &crate::sketch::Sketch) -> Vec<Contour> {
+    sk.mill_loops(0.01)
+        .into_iter()
+        .map(|(pts, closed, circle)| {
+            let pts: Vec<P> = pts.iter().map(|q| P::new(q.x, q.y)).collect();
+            let circle = circle.map(|(c, r)| (P::new(c.x, c.y), r)).or_else(|| if closed { crate::fraes::geom::fit_circle(&pts, 0.01) } else { None });
+            Contour { pts, closed, circle, depth: 0, parent: None, from_sketch: true }
+        })
+        .collect()
+}
+
+pub fn analyze_nesting(cs: &mut [Contour]) {
+    let n = cs.len();
+    let areas: Vec<f64> = cs.iter().map(|c| if c.closed { area(&c.pts).abs() } else { 0.0 }).collect();
+    let boxes: Vec<BBox> = cs.iter().map(|c| c.bbox()).collect();
+    for i in 0..n {
+        let probe = cs[i].pts[0];
+        let mut depth = 0;
+        let mut parent: Option<usize> = None;
+        for j in 0..n {
+            if i == j || !cs[j].closed || areas[j] <= areas[i] {
+                continue;
+            }
+            let b = boxes[j];
+            if probe.x < b.min.x || probe.x > b.max.x || probe.y < b.min.y || probe.y > b.max.y {
+                continue;
+            }
+            if point_in_poly(probe, &cs[j].pts) {
+                depth += 1;
+                if parent.map_or(true, |p| areas[j] < areas[p]) {
+                    parent = Some(j);
+                }
+            }
+        }
+        cs[i].depth = depth;
+        cs[i].parent = parent;
+    }
+}
+
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ToolKind {
+    Schaftfraeser,
+    Bohrer,
+    Gravierstichel,
+    Gewindefraeser,
+    /// Kugelfräser (Eckenradius = halber Ø)
+    Kugelfraeser,
+    /// Torusfräser (Schaftfräser mit Eckenradius)
+    Torusfraeser,
+    /// Fasenfräser / Senker (Winkel, kleiner Spitzen-Ø)
+    Fasenfraeser,
+    /// Planfräser / Flächenfräser (großer Ø, kurze Schneide)
+    Planfraeser,
+}
+
+impl ToolKind {
+    pub fn label(&self) -> &'static str {
+        match self {
+            ToolKind::Schaftfraeser => "Schaftfräser",
+            ToolKind::Bohrer => "Bohrer",
+            ToolKind::Gravierstichel => "Gravierstichel (V)",
+            ToolKind::Gewindefraeser => "Gewindefräser",
+            ToolKind::Kugelfraeser => "Kugelfräser",
+            ToolKind::Torusfraeser => "Torusfräser (Eckenradius)",
+            ToolKind::Fasenfraeser => "Fasenfräser / Senker",
+            ToolKind::Planfraeser => "Planfräser",
+        }
+    }
+    pub const ALL: [ToolKind; 8] = [
+        ToolKind::Schaftfraeser,
+        ToolKind::Kugelfraeser,
+        ToolKind::Torusfraeser,
+        ToolKind::Planfraeser,
+        ToolKind::Bohrer,
+        ToolKind::Gravierstichel,
+        ToolKind::Fasenfraeser,
+        ToolKind::Gewindefraeser,
+    ];
+    /// fräst mit der Stirn wie ein Schaftfräser (Taschen, Konturen)
+    pub fn is_endmill(&self) -> bool {
+        matches!(self, ToolKind::Schaftfraeser | ToolKind::Kugelfraeser | ToolKind::Torusfraeser | ToolKind::Planfraeser)
+    }
+    /// spitz (V-Form)
+    pub fn is_vbit(&self) -> bool {
+        matches!(self, ToolKind::Gravierstichel | ToolKind::Fasenfraeser)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Tool {
+    pub id: u32,
+    pub name: String,
+    pub kind: ToolKind,
+    /// Schneidendurchmesser (beim Gewindefräser: Durchmesser an der Zahnspitze)
+    pub diameter: f64,
+    pub flutes: u32,
+    pub rpm: f64,
+    /// Vorschub mm/min
+    pub feed: f64,
+    /// Eintauchvorschub mm/min
+    pub plunge: f64,
+    /// Zustellung je Durchgang mm
+    pub stepdown: f64,
+    /// Spitzenwinkel (V-Stichel / Bohrer) in Grad
+    #[serde(default)]
+    pub angle: f64,
+    /// Gewindefräser: Anzahl Zahnreihen (1 = Einzahn/Single-Point)
+    #[serde(default = "one")]
+    pub teeth: u32,
+    /// Schneidenlänge (0 = automatisch 3 × Ø)
+    #[serde(default)]
+    pub flute_len: f64,
+    /// Schaft-Ø (0 = wie Schneiden-Ø)
+    #[serde(default)]
+    pub shank_d: f64,
+    /// Ausspannlänge ab Spannzange (0 = automatisch)
+    #[serde(default)]
+    pub stickout: f64,
+    /// Eckenradius (Torus-/Kugelfräser)
+    #[serde(default)]
+    pub corner_r: f64,
+    /// Spitzen-Ø (V-Stichel, Fasenfräser)
+    #[serde(default)]
+    pub tip_d: f64,
+    /// Schnittgeschwindigkeit m/min (0 = Drehzahl fest)
+    #[serde(default)]
+    pub vc: f64,
+    /// Vorschub je Zahn mm (0 = Vorschub fest)
+    #[serde(default)]
+    pub fz: f64,
+    /// Schneidstoff (z. B. VHM, HSS)
+    #[serde(default)]
+    pub tool_mat: String,
+    /// Notiz (Hersteller, Bestellnummer …)
+    #[serde(default)]
+    pub note: String,
+    /// größter Eintauchwinkel in Grad (90 = senkrecht erlaubt, z. B. Planfräser 10°; 0 = keine Angabe)
+    #[serde(default)]
+    pub max_ramp: f64,
+    /// größte Zustellung in mm (Schutz vor Tippfehlern; 0 = keine Grenze)
+    #[serde(default)]
+    pub max_stepdown: f64,
+    /// größter Vorschub in mm/min (0 = keine Grenze)
+    #[serde(default)]
+    pub max_feed: f64,
+    /// größte Drehzahl in U/min (0 = keine Grenze)
+    #[serde(default)]
+    pub max_rpm: f64,
+}
+
+impl Default for Tool {
+    fn default() -> Self {
+        Tool {
+            id: 1,
+            name: "Fräser".into(),
+            kind: ToolKind::Schaftfraeser,
+            diameter: 6.0,
+            flutes: 2,
+            rpm: 15000.0,
+            feed: 1000.0,
+            plunge: 300.0,
+            stepdown: 1.0,
+            angle: 0.0,
+            teeth: 1,
+            flute_len: 0.0,
+            shank_d: 0.0,
+            stickout: 0.0,
+            corner_r: 0.0,
+            tip_d: 0.0,
+            vc: 0.0,
+            fz: 0.0,
+            tool_mat: "VHM".into(),
+            note: String::new(),
+            max_ramp: 0.0,
+            max_stepdown: 0.0,
+            max_feed: 0.0,
+            max_rpm: 0.0,
+        }
+    }
+}
+
+fn one() -> u32 {
+    1
+}
+
+impl Tool {
+    pub fn label(&self) -> String {
+        format!("T{} {} Ø{}", self.id, self.name, fmt_num(self.diameter))
+    }
+    pub fn flute_len_eff(&self) -> f64 {
+        if self.flute_len > 0.0 {
+            self.flute_len
+        } else {
+            match self.kind {
+                ToolKind::Planfraeser => (self.diameter * 0.2).max(3.0),
+                ToolKind::Gravierstichel | ToolKind::Fasenfraeser => self.cone_len().max(1.0),
+                ToolKind::Gewindefraeser => self.diameter.max(4.0),
+                _ => self.diameter * 3.0,
+            }
+        }
+    }
+    pub fn shank_d_eff(&self) -> f64 {
+        if self.shank_d > 0.0 {
+            self.shank_d
+        } else if self.kind == ToolKind::Gravierstichel {
+            self.diameter
+        } else {
+            self.diameter.min(20.0).max(3.0)
+        }
+    }
+    pub fn stickout_eff(&self) -> f64 {
+        if self.stickout > 0.0 {
+            self.stickout
+        } else {
+            self.flute_len_eff() + self.shank_d_eff() * 2.0 + 10.0
+        }
+    }
+    /// Eckenradius (Kugelfräser: halber Ø)
+    pub fn corner_r_eff(&self) -> f64 {
+        match self.kind {
+            ToolKind::Kugelfraeser => self.diameter / 2.0,
+            ToolKind::Torusfraeser => self.corner_r.min(self.diameter / 2.0).max(0.0),
+            _ => 0.0,
+        }
+    }
+    /// Länge des Kegels (V-Stichel/Bohrer/Senker) von der Spitze bis zum vollen Ø
+    pub fn cone_len(&self) -> f64 {
+        let a = if self.angle > 1.0 && self.angle < 179.0 { self.angle } else { 118.0 };
+        ((self.diameter - self.tip_d.max(0.0)) / 2.0).max(0.0) / (a / 2.0).to_radians().tan()
+    }
+    /// Umriss halb (Höhe über Spitze, Radius) – für Zeichnung und 3D
+    pub fn profile(&self) -> Vec<(f64, f64)> {
+        let r = (self.diameter / 2.0).max(0.05);
+        let fl = self.flute_len_eff();
+        let sr = self.shank_d_eff() / 2.0;
+        let total = self.stickout_eff().max(fl + 2.0);
+        let mut v = vec![(0.0, 0.0)];
+        match self.kind {
+            ToolKind::Bohrer | ToolKind::Gravierstichel | ToolKind::Fasenfraeser => {
+                let tip = (self.tip_d / 2.0).max(0.0).min(r);
+                if tip > 0.0 {
+                    v.push((0.0, tip));
+                }
+                v.push((self.cone_len(), r));
+            }
+            ToolKind::Kugelfraeser | ToolKind::Torusfraeser => {
+                let cr = self.corner_r_eff().max(0.01);
+                if r - cr > 1e-6 {
+                    v.push((0.0, r - cr));
+                }
+                for k in 1..=12 {
+                    let a = std::f64::consts::FRAC_PI_2 * k as f64 / 12.0;
+                    v.push((cr - cr * a.cos(), r - cr + cr * a.sin()));
+                }
+            }
+            _ => v.push((0.0, r)),
+        }
+        let last = *v.last().unwrap();
+        if fl > last.0 {
+            v.push((fl, r));
+        }
+        // Übergang zum Schaft
+        let h = v.last().unwrap().0;
+        if (sr - r).abs() > 1e-6 {
+            v.push((h + (sr - r).abs() * 0.6 + 0.5, sr));
+        }
+        v.push((total, sr));
+        v.push((total, 0.0));
+        v
+    }
+}
+
+pub fn fmt_num(v: f64) -> String {
+    let s = format!("{:.3}", v);
+    let s = s.trim_end_matches('0').trim_end_matches('.').to_string();
+    if s == "-0" {
+        "0".into()
+    } else {
+        s
+    }
+}
+
+pub fn default_tools() -> Vec<Tool> {
+    vec![
+        Tool { id: 1, name: "VHM 1-Schneider".into(), kind: ToolKind::Schaftfraeser, diameter: 3.0, flutes: 1, rpm: 18000.0, feed: 900.0, plunge: 300.0, stepdown: 1.0, angle: 0.0, teeth: 1, ..Tool::default() },
+        Tool { id: 2, name: "VHM 3-Schneider".into(), kind: ToolKind::Schaftfraeser, diameter: 6.0, flutes: 3, rpm: 15000.0, feed: 1200.0, plunge: 300.0, stepdown: 1.5, angle: 0.0, teeth: 1, ..Tool::default() },
+        Tool { id: 3, name: "Bohrer".into(), kind: ToolKind::Bohrer, diameter: 5.0, flutes: 2, rpm: 3000.0, feed: 300.0, plunge: 150.0, stepdown: 2.0, angle: 118.0, teeth: 1, ..Tool::default() },
+        Tool { id: 4, name: "Gravierstichel 60°".into(), kind: ToolKind::Gravierstichel, diameter: 3.175, flutes: 1, rpm: 18000.0, feed: 600.0, plunge: 200.0, stepdown: 0.3, angle: 60.0, teeth: 1, ..Tool::default() },
+        Tool { id: 5, name: "Gewindefräser Einzahn".into(), kind: ToolKind::Gewindefraeser, diameter: 6.0, flutes: 3, rpm: 10000.0, feed: 400.0, plunge: 200.0, stepdown: 1.0, angle: 60.0, teeth: 1, ..Tool::default() },
+        Tool { id: 10, name: "Fasenfräser 90°".into(), kind: ToolKind::Fasenfraeser, diameter: 10.0, flutes: 2, rpm: 12000.0, feed: 800.0, plunge: 250.0, stepdown: 1.0, angle: 90.0, teeth: 1, tip_d: 0.5, ..Tool::default() },
+    ]
+}
+
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OpKind {
+    KonturAussen,
+    KonturInnen,
+    AufLinie,
+    Tasche,
+    Bohren,
+    GewindeInnen,
+    GewindeAussen,
+    /// Kreistasche (wie Estlcam): Loch größer als der Fräser per Helix
+    Kreistasche,
+    /// Fase an einer Kante mit Fasenfräser oder Gravierstichel
+    Fase,
+}
+
+impl OpKind {
+    pub fn label(&self) -> &'static str {
+        match self {
+            OpKind::KonturAussen => "Kontur außen",
+            OpKind::KonturInnen => "Kontur innen",
+            OpKind::AufLinie => "Auf Linie / Gravur",
+            OpKind::Tasche => "Tasche",
+            OpKind::Bohren => "Bohren",
+            OpKind::GewindeInnen => "Gewinde innen",
+            OpKind::GewindeAussen => "Gewinde außen",
+            OpKind::Kreistasche => "Kreistasche",
+            OpKind::Fase => "Fase",
+        }
+    }
+    pub fn help(&self) -> &'static str {
+        match self {
+            OpKind::KonturAussen => "Das Werkzeug fährt außen um die Kontur (Werkzeugradius wird automatisch berücksichtigt). Zum Ausschneiden von Teilen – mit Haltestegen, damit das Teil nicht wegfliegt.",
+            OpKind::KonturInnen => "Das Werkzeug fährt innen an der Kontur entlang. Für Durchbrüche und Bohrungen, die größer als das Werkzeug sind (bei Kreisen entsteht mit Rampe eine Helix-Bohrung).",
+            OpKind::AufLinie => "Werkzeugmitte fährt genau auf der Linie. Für Gravuren, Nuten und offene Linien.",
+            OpKind::Tasche => "Räumt die Fläche innerhalb der Kontur komplett aus. Innenliegende Konturen bleiben als Inseln stehen.",
+            OpKind::Bohren => "Bohrt in der Kreismitte (bei anderen Konturen in der Mitte des Umrisses). Optional mit Spanbrechen/Entspanen.",
+            OpKind::GewindeInnen => "Fräst ein Innengewinde per Helix-Interpolation in eine vorgebohrte Bohrung (Kernloch). Gewählter Kreis = Lage der Bohrung.",
+            OpKind::GewindeAussen => "Fräst ein Außengewinde an einem Zapfen. Gewählter Kreis = Lage des Zapfens.",
+            OpKind::Kreistasche => "Wie in Estlcam: Bohrungen, die größer als der Fräser sind. Helix nach unten und Kreisbahnen nach außen – schneller und schonender als Kontur innen + Tasche. Kleine Löcher in einer durchgehenden Helix bis zum Grund.",
+            OpKind::Fase => "Fase an der Oberkante mit dem Fasenfräser (oder Gravierstichel). Außenkonturen werden außen, Löcher und Taschen innen angefast. Fasenbreite eintragen – Lage und Tiefe rechnet das Programm aus Spitzenwinkel und Spitzen-Ø.",
+        }
+    }
+    pub const ALL: [OpKind; 9] = [
+        OpKind::KonturAussen,
+        OpKind::KonturInnen,
+        OpKind::AufLinie,
+        OpKind::Tasche,
+        OpKind::Bohren,
+        OpKind::GewindeInnen,
+        OpKind::GewindeAussen,
+        OpKind::Kreistasche,
+        OpKind::Fase,
+    ];
+    pub fn is_thread(&self) -> bool {
+        matches!(self, OpKind::GewindeInnen | OpKind::GewindeAussen)
+    }
+    pub fn color(&self) -> [u8; 3] {
+        match self {
+            OpKind::KonturAussen => [80, 170, 255],
+            OpKind::KonturInnen => [90, 220, 140],
+            OpKind::AufLinie => [230, 120, 230],
+            OpKind::Tasche => [255, 200, 70],
+            OpKind::Bohren => [255, 110, 90],
+            OpKind::GewindeInnen => [0, 220, 220],
+            OpKind::GewindeAussen => [180, 160, 255],
+            OpKind::Kreistasche => [255, 160, 60],
+            OpKind::Fase => [240, 230, 120],
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ThreadParams {
+    /// Name aus der Gewindetabelle oder "Benutzerdefiniert"
+    pub standard: String,
+    pub major: f64,
+    pub pitch: f64,
+    /// Flankenwinkel (60 metrisch/UNC, 55 Whitworth)
+    pub angle: f64,
+    pub right_hand: bool,
+    pub passes: u32,
+    pub spring_passes: u32,
+    /// Radiale Korrektur in mm (+ = tiefer schneiden)
+    pub correction: f64,
+    /// Vorschub auf die Schneide beziehen (Mittelpunktsvorschub umrechnen)
+    pub feed_comp: bool,
+}
+
+impl Default for ThreadParams {
+    fn default() -> Self {
+        ThreadParams {
+            standard: "M10".into(),
+            major: 10.0,
+            pitch: 1.5,
+            angle: 60.0,
+            right_hand: true,
+            passes: 2,
+            spring_passes: 1,
+            correction: 0.0,
+            feed_comp: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Operation {
+    pub name: String,
+    pub kind: OpKind,
+    pub enabled: bool,
+    pub tool_id: u32,
+    pub contours: Vec<usize>,
+    /// Werkstückoberfläche (Z)
+    pub z_top: f64,
+    /// Tiefe (positiv, ab Oberfläche)
+    pub depth: f64,
+    /// 0 = vom Werkzeug übernehmen
+    pub stepdown: f64,
+    /// Gleichlauf (true) oder Gegenlauf
+    pub climb: bool,
+    /// Aufmaß (bleibt stehen)
+    pub allowance: f64,
+    /// Rampenwinkel in Grad (0 = senkrecht eintauchen)
+    pub ramp_angle: f64,
+    pub tabs: bool,
+    pub tab_count: u32,
+    pub tab_width: f64,
+    pub tab_height: f64,
+    /// Bahnüberlappung Tasche in % vom Durchmesser
+    pub stepover_pct: f64,
+    /// Bohren: Zustellung je Hub (0 = durchbohren)
+    pub peck: f64,
+    pub dwell: f64,
+    pub thread: ThreadParams,
+    // ---- Estlcam-ähnliche Optionen ----
+    /// Tasche: Räumstrategie
+    #[serde(default)]
+    pub strategy: PocketStrategy,
+    /// Tasche „Zeilen“: Winkel der Bahnen in Grad (0 = parallel zu X)
+    #[serde(default)]
+    pub line_angle: f64,
+    /// Eintauchen: senkrecht, Rampe oder Helix (Helix nur Tasche)
+    #[serde(default)]
+    pub entry: Entry,
+    /// Helix-Durchmesser in % vom Werkzeug-Ø
+    #[serde(default = "helix_default")]
+    pub helix_pct: f64,
+    /// Schlichtbahn: erst mit Schlichtzugabe schruppen, dann in voller Tiefe schlichten
+    #[serde(default)]
+    pub finish_pass: bool,
+    #[serde(default = "finish_allow_default")]
+    pub finish_allow: f64,
+    /// Ecken räumen (Dogbone / T-Bone) für Steckverbindungen
+    #[serde(default)]
+    pub corners: bool,
+    #[serde(default)]
+    pub corner_style: CornerStyle,
+    /// Wirbelfräsen (trochoidal) für Konturen / Nuten
+    #[serde(default)]
+    pub troch: bool,
+    /// Nutbreite beim Wirbelfräsen (0 = 1,6 × Werkzeug-Ø)
+    #[serde(default)]
+    pub troch_width: f64,
+    /// Vorschub je Wirbel in % vom Werkzeug-Ø
+    #[serde(default = "troch_step_default")]
+    pub troch_step: f64,
+    /// Startpunkt (Klick auf die Kontur); None = automatisch
+    #[serde(default)]
+    pub start_pt: Option<P>,
+    /// Dreieckige Haltestege (3D-Haltestege)
+    #[serde(default)]
+    pub tab_tri: bool,
+    /// Tasche: nur Restmaterial, das ein größeres Werkzeug (Nummer) stehen ließ; 0 = aus
+    #[serde(default)]
+    pub rest_tool: u32,
+    /// Fase: Breite an der Oberfläche
+    #[serde(default = "chamfer_default")]
+    pub chamfer: f64,
+    /// Fase: Spitze so weit unter die Fasenkante (saubere Kante)
+    #[serde(default = "chamfer_extra_default")]
+    pub chamfer_extra: f64,
+}
+
+fn chamfer_default() -> f64 {
+    1.0
+}
+fn chamfer_extra_default() -> f64 {
+    0.2
+}
+
+fn helix_default() -> f64 {
+    60.0
+}
+fn finish_allow_default() -> f64 {
+    0.2
+}
+fn troch_step_default() -> f64 {
+    10.0
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum PocketStrategy {
+    /// Bahnen parallel zur Kontur (von innen nach außen)
+    #[default]
+    Konturparallel,
+    /// Zick-Zack-Zeilen unter einem Winkel, am Ende eine Konturbahn
+    Zeilen,
+    /// Zeilen immer in derselben Richtung (nur Gleich- bzw. Gegenlauf), dazwischen kurz abheben
+    ZeilenEinseitig,
+    /// Wirbelfräsen: konturparallele Bahnen mit kleinen Kreisen – wenig Umschlingung, große Zustellung
+    Wirbel,
+}
+
+impl PocketStrategy {
+    pub fn label(&self) -> &'static str {
+        match self {
+            PocketStrategy::Konturparallel => "Konturparallel",
+            PocketStrategy::Zeilen => "Zeilen (Zick-Zack)",
+            PocketStrategy::ZeilenEinseitig => "Zeilen einseitig",
+            PocketStrategy::Wirbel => "Wirbelfräsen (trochoidal)",
+        }
+    }
+}
+
+/// Wie Innenecken geräumt werden
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum CornerStyle {
+    /// schräg in die Ecke (Dogbone)
+    #[default]
+    Diagonal,
+    /// seitlich in X-Richtung (T-Bone)
+    X,
+    /// seitlich in Y-Richtung (T-Bone)
+    Y,
+    /// entlang der längeren Kante, Ausbuchtung in die kürzere
+    LangeKante,
+}
+
+impl CornerStyle {
+    pub fn label(&self) -> &'static str {
+        match self {
+            CornerStyle::Diagonal => "diagonal (Dogbone)",
+            CornerStyle::X => "seitlich in X (T-Bone)",
+            CornerStyle::Y => "seitlich in Y (T-Bone)",
+            CornerStyle::LangeKante => "entlang der längeren Kante",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum Entry {
+    Senkrecht,
+    #[default]
+    Rampe,
+    Helix,
+}
+
+impl Entry {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Entry::Senkrecht => "senkrecht",
+            Entry::Rampe => "Rampe",
+            Entry::Helix => "Helix",
+        }
+    }
+}
+
+impl Operation {
+    pub fn new(kind: OpKind, tool_id: u32, contours: Vec<usize>) -> Self {
+        Operation {
+            name: kind.label().to_string(),
+            kind,
+            enabled: true,
+            tool_id,
+            contours,
+            z_top: 0.0,
+            depth: match kind {
+                OpKind::AufLinie => 0.5,
+                OpKind::GewindeInnen | OpKind::GewindeAussen => 10.0,
+                OpKind::Fase => 0.0,
+                _ => 3.0,
+            },
+            stepdown: 0.0,
+            climb: true,
+            allowance: 0.0,
+            ramp_angle: 3.0,
+            tabs: false,
+            tab_count: 4,
+            tab_width: 4.0,
+            tab_height: 1.0,
+            stepover_pct: 45.0,
+            peck: 0.0,
+            dwell: 0.0,
+            thread: ThreadParams::default(),
+            strategy: PocketStrategy::Konturparallel,
+            line_angle: 0.0,
+            entry: if matches!(kind, OpKind::Tasche | OpKind::Kreistasche) { Entry::Helix } else { Entry::Rampe },
+            helix_pct: helix_default(),
+            finish_pass: false,
+            finish_allow: finish_allow_default(),
+            corners: false,
+            corner_style: CornerStyle::Diagonal,
+            troch: false,
+            troch_width: 0.0,
+            troch_step: troch_step_default(),
+            start_pt: None,
+            tab_tri: false,
+            rest_tool: 0,
+            chamfer: chamfer_default(),
+            chamfer_extra: chamfer_extra_default(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ToolChangeMode {
+    /// T.. M6 (grblHAL, LinuxCNC, ioSender, eingebauter Sender)
+    M6,
+    /// M5 + M0 Pause mit Hinweis (Grbl 1.1)
+    M0,
+    /// pro Werkzeug eine eigene Datei
+    Dateien,
+}
+
+/// Für welches Steuerprogramm der G-Code geschrieben wird
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum Target {
+    /// grblHAL (eingebauter Sender, ioSender, gSender …)
+    #[default]
+    GrblHal,
+    /// Estlcam-Steuerprogramm (z. B. Rocketronics Klemmenadapter / Controller XL)
+    Estlcam,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Settings {
+    /// Steuerprogramm, das den G-Code abfährt
+    #[serde(default)]
+    pub target: Target,
+    pub safe_z: f64,
+    pub clearance: f64,
+    pub tool_change: ToolChangeMode,
+    pub spindle_delay: f64,
+    pub arc_fit: bool,
+    pub arc_tol: f64,
+    pub rapid_feed: f64,
+    pub join_tol: f64,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            target: Target::GrblHal,
+            safe_z: 5.0,
+            clearance: 1.0,
+            tool_change: ToolChangeMode::M6,
+            spindle_delay: 3.0,
+            arc_fit: true,
+            arc_tol: 0.005,
+            rapid_feed: 3000.0,
+            join_tol: 0.02,
+        }
+    }
+}
+
+/// Arbeitsbereich der Fräse (gilt für alle Projekte, wird in maschine.json gespeichert)
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct WorkArea {
+    /// prüfen und anzeigen
+    pub enabled: bool,
+    /// Verfahrwege
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    /// Lage des Werkstück-Nullpunkts, gemessen von der linken vorderen Ecke des Arbeitsbereichs (None = nur die Größe prüfen)
+    #[serde(default)]
+    pub zero: Option<P>,
+    /// Name der Fräse (nur Anzeige)
+    #[serde(default)]
+    pub name: String,
+    /// Spindel: höchste / kleinste Drehzahl (0 = keine Prüfung)
+    #[serde(default)]
+    pub max_rpm: f64,
+    #[serde(default)]
+    pub min_rpm: f64,
+    /// Spindelleistung in kW (nur Hinweis)
+    #[serde(default)]
+    pub spindle_kw: f64,
+    /// höchster Arbeitsvorschub mm/min (0 = keine Prüfung)
+    #[serde(default)]
+    pub max_feed: f64,
+}
+
+impl Default for WorkArea {
+    fn default() -> Self {
+        WorkArea { enabled: false, x: 600.0, y: 400.0, z: 100.0, zero: None, name: "Meine Fräse".into(), max_rpm: 0.0, min_rpm: 0.0, spindle_kw: 0.0, max_feed: 0.0 }
+    }
+}
+
+/// Lage des Werkstück-Nullpunkts X0 Y0 beim Fräsen
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ZeroPos {
+    #[default]
+    LinksVorne,
+    Vorne,
+    RechtsVorne,
+    Links,
+    Mitte,
+    Rechts,
+    LinksHinten,
+    Hinten,
+    RechtsHinten,
+    /// Ursprung der Zeichnung (DXF/Skizze)
+    Zeichnung,
+    /// angeklickter Punkt
+    Punkt,
+}
+
+impl ZeroPos {
+    pub const GRID: [[ZeroPos; 3]; 3] = [
+        [ZeroPos::LinksHinten, ZeroPos::Hinten, ZeroPos::RechtsHinten],
+        [ZeroPos::Links, ZeroPos::Mitte, ZeroPos::Rechts],
+        [ZeroPos::LinksVorne, ZeroPos::Vorne, ZeroPos::RechtsVorne],
+    ];
+    pub fn label(&self) -> &'static str {
+        match self {
+            ZeroPos::LinksVorne => "links vorne",
+            ZeroPos::Vorne => "vorne Mitte",
+            ZeroPos::RechtsVorne => "rechts vorne",
+            ZeroPos::Links => "links Mitte",
+            ZeroPos::Mitte => "Mitte",
+            ZeroPos::Rechts => "rechts Mitte",
+            ZeroPos::LinksHinten => "links hinten",
+            ZeroPos::Hinten => "hinten Mitte",
+            ZeroPos::RechtsHinten => "rechts hinten",
+            ZeroPos::Zeichnung => "wie Zeichnung",
+            ZeroPos::Punkt => "angeklickter Punkt",
+        }
+    }
+    /// Anteil (x, y) am Teil-Rahmen, None für Zeichnung/Punkt
+    pub fn frac(&self) -> Option<(f64, f64)> {
+        Some(match self {
+            ZeroPos::LinksVorne => (0.0, 0.0),
+            ZeroPos::Vorne => (0.5, 0.0),
+            ZeroPos::RechtsVorne => (1.0, 0.0),
+            ZeroPos::Links => (0.0, 0.5),
+            ZeroPos::Mitte => (0.5, 0.5),
+            ZeroPos::Rechts => (1.0, 0.5),
+            ZeroPos::LinksHinten => (0.0, 1.0),
+            ZeroPos::Hinten => (0.5, 1.0),
+            ZeroPos::RechtsHinten => (1.0, 1.0),
+            _ => return None,
+        })
+    }
+}
+
+/// Werkstück-Nullpunkt: X0 Y0 am Teil, Z0 an der Ober- oder Unterkante
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+pub struct Zero {
+    pub pos: ZeroPos,
+    /// Punkt in Zeichnungskoordinaten (bei „angeklickter Punkt“)
+    #[serde(default)]
+    pub pt: P,
+    /// Z0 an der Unterkante (Tisch / Opferplatte) statt an der Oberkante
+    #[serde(default)]
+    pub bottom: bool,
+    /// Materialstärke für Z0 unten (0 = tiefste Bearbeitung)
+    #[serde(default)]
+    pub thickness: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct Project {
+    pub contours: Vec<Contour>,
+    pub ops: Vec<Operation>,
+    pub tools: Vec<Tool>,
+    pub settings: Settings,
+    #[serde(default)]
+    pub source_name: String,
+    /// Fräs-Skizze (zum erneuten Bearbeiten)
+    #[serde(default)]
+    pub sketch: Option<crate::sketch::Sketch>,
+    /// Werkstück-Nullpunkt (Standard: links vorne, Z0 oben)
+    #[serde(default)]
+    pub zero: Zero,
+}
+
+impl Project {
+    /// Rahmen um alle Konturen (das Teil)
+    pub fn part_bbox(&self) -> BBox {
+        let mut bb = BBox::empty();
+        for c in &self.contours {
+            for q in &c.pts {
+                bb.add(*q);
+            }
+        }
+        bb
+    }
+    /// Materialstärke für „Z0 unten“: eingetragen oder die tiefste Bearbeitung
+    pub fn thickness(&self) -> f64 {
+        if self.zero.thickness > 0.0 {
+            self.zero.thickness
+        } else {
+            self.ops.iter().filter(|o| o.enabled).map(|o| o.depth - o.z_top).fold(0.0, f64::max)
+        }
+    }
+    /// Nullpunkt in Zeichnungskoordinaten und Z-Verschiebung: Ausgabe = (x − o.x, y − o.y, z + dz)
+    pub fn zero_xyz(&self) -> (P, f64) {
+        let o = match self.zero.pos {
+            ZeroPos::Zeichnung => P::new(0.0, 0.0),
+            ZeroPos::Punkt => self.zero.pt,
+            pos => {
+                let bb = self.part_bbox();
+                match pos.frac() {
+                    Some((fx, fy)) if bb.is_valid() => P::new(bb.min.x + fx * (bb.max.x - bb.min.x), bb.min.y + fy * (bb.max.y - bb.min.y)),
+                    _ => P::new(0.0, 0.0),
+                }
+            }
+        };
+        let dz = if self.zero.bottom { self.thickness() } else { 0.0 };
+        (o, dz)
+    }
+
+    pub fn tool(&self, id: u32) -> Option<&Tool> {
+        self.tools.iter().find(|t| t.id == id)
+    }
+}

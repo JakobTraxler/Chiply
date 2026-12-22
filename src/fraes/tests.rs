@@ -1,0 +1,1466 @@
+//! Gesamttests: Werkzeugwege erzeugen und auf Kollisionen/Fehler prüfen.
+
+use crate::fraes::cam::*;
+use crate::fraes::dxf;
+use crate::fraes::gcode;
+use crate::fraes::geom::*;
+use crate::fraes::model::*;
+
+fn rect(x: f64, y: f64, w: f64, h: f64) -> Contour {
+    Contour {
+        pts: vec![P::new(x, y), P::new(x + w, y), P::new(x + w, y + h), P::new(x, y + h)],
+        closed: true,
+        circle: None,
+        depth: 0,
+        parent: None,
+        from_sketch: false,
+    }
+}
+fn circ(x: f64, y: f64, d: f64) -> Contour {
+    Contour { pts: circle_points(P::new(x, y), d / 2.0, 0.002), closed: true, circle: Some((P::new(x, y), d / 2.0)), depth: 0, parent: None, from_sketch: false }
+}
+
+fn star(cx: f64, cy: f64, r1: f64, r2: f64, n: usize) -> Contour {
+    let pts = (0..2 * n)
+        .map(|i| {
+            let r = if i % 2 == 0 { r1 } else { r2 };
+            let a = std::f64::consts::PI * i as f64 / n as f64;
+            P::new(cx + r * a.cos(), cy + r * a.sin())
+        })
+        .collect();
+    Contour { pts, closed: true, circle: None, depth: 0, parent: None, from_sketch: false }
+}
+
+fn project() -> Project {
+    let mut contours = vec![
+        rect(0.0, 0.0, 100.0, 60.0),   // 0 Außenkontur
+        circ(20.0, 30.0, 8.5),        // 1 Kernloch M10
+        rect(50.0, 10.0, 40.0, 40.0), // 2 Tasche
+        circ(70.0, 30.0, 10.0),       // 3 Insel in Tasche
+        circ(140.0, 30.0, 16.0),      // 4 Zapfen für Außengewinde M16
+        star(20.0, 100.0, 15.0, 7.0, 6), // 5 Stern
+    ];
+    analyze_nesting(&mut contours);
+    let mut ops = vec![
+        Operation::new(OpKind::Tasche, 1, vec![2]),
+        Operation::new(OpKind::KonturInnen, 1, vec![1]),
+        Operation::new(OpKind::GewindeInnen, 5, vec![1]),
+        Operation::new(OpKind::GewindeAussen, 5, vec![4]),
+        Operation::new(OpKind::Tasche, 1, vec![5]),
+        Operation::new(OpKind::Bohren, 3, vec![3]),
+        Operation::new(OpKind::KonturAussen, 2, vec![0]),
+        Operation::new(OpKind::AufLinie, 4, vec![5]),
+    ];
+    ops[2].thread = ThreadParams::default(); // M10
+    ops[2].depth = 12.0;
+    ops[3].thread.standard = "M16".into();
+    ops[3].thread.major = 16.0;
+    ops[3].thread.pitch = 2.0;
+    ops[3].depth = 15.0;
+    ops[6].tabs = true;
+    ops[6].depth = 6.0;
+    Project { contours, ops, tools: default_tools(), settings: Settings::default(), source_name: "test".into(), sketch: None, ..Default::default() }
+}
+
+#[test]
+fn full_program_valid() {
+    let p = project();
+    let prog = generate(&p);
+    assert!(prog.errors.is_empty(), "{:?}", prog.errors);
+    println!("Warnungen: {:?}", prog.warnings);
+    let out = gcode::write(&prog.moves, &p.settings, "Test");
+    assert_eq!(out.files.len(), 1);
+    let code = &out.files[0].1;
+    let parsed = gcode::parse(code);
+    assert!(parsed.errors.is_empty(), "{:?}", &parsed.errors[..parsed.errors.len().min(5)]);
+    std::fs::write(std::env::temp_dir().join("test.nc"), code).unwrap();
+    println!("Zeilen: {}", code.lines().count());
+    // Arc-Fit muss die Datei deutlich verkleinern
+    let mut p2 = p.clone();
+    p2.settings.arc_fit = false;
+    let code2 = gcode::write(&generate(&p2).moves, &p2.settings, "Test").files[0].1.clone();
+    println!("ohne Bogenerkennung: {} Zeilen", code2.lines().count());
+    assert!(code.lines().count() < code2.lines().count());
+}
+
+/// Kein Schnitt darf näher als der Werkzeugradius an die Kontur kommen
+#[test]
+fn no_gouging() {
+    let p = project();
+    let prog = generate(&p);
+    let (segs, _, _) = preview(&prog.moves, P3::new(0.0, 0.0, 5.0));
+    for (oi, op) in p.ops.iter().enumerate() {
+        let tool = p.tool(op.tool_id).unwrap();
+        let r = tool.diameter / 2.0;
+        let z_bottom = op.z_top - op.depth;
+        let mut region: Vec<Vec<P>> = Vec::new();
+        for &ci in &op.contours {
+            region.push(p.contours[ci].pts.clone());
+            if op.kind == OpKind::Tasche {
+                for o in p.contours.iter().filter(|o| o.parent == Some(ci)) {
+                    region.push(o.pts.clone());
+                }
+            }
+        }
+        let idx = EdgeIndex::new(&region, 1.0);
+        let mut n = 0;
+        for s in segs.iter().filter(|s| s.op == Some(oi) && !s.rapid) {
+            for k in 0..=4 {
+                let q = P3::new(s.a.x + (s.b.x - s.a.x) * k as f64 / 4.0, s.a.y + (s.b.y - s.a.y) * k as f64 / 4.0, s.a.z + (s.b.z - s.a.z) * k as f64 / 4.0);
+                assert!(q.z >= z_bottom - 1e-6, "{}: unter Tiefe {}", op.name, q.z);
+                if q.z >= op.z_top {
+                    continue;
+                }
+                n += 1;
+                let d = idx.min_dist(q.xy());
+                match op.kind {
+                    OpKind::KonturInnen | OpKind::Tasche => {
+                        assert!(idx.inside(q.xy()), "{} außerhalb {:?}", op.name, q);
+                        assert!(d >= r - 0.003, "{}: Kollision d={} r={} bei {:?}", op.name, d, r, q);
+                    }
+                    OpKind::KonturAussen => {
+                        assert!(!idx.inside(q.xy()));
+                        assert!(d >= r - 0.003, "{}: Kollision d={}", op.name, d);
+                    }
+                    OpKind::GewindeInnen => {
+                        // Werkzeugmitte bleibt innerhalb des Nenndurchmessers
+                        let c = p.contours[op.contours[0]].center();
+                        assert!(q.xy().dist(c) <= op.thread.major / 2.0 - r + 1e-6);
+                    }
+                    OpKind::GewindeAussen => {
+                        let c = p.contours[op.contours[0]].center();
+                        let calc = crate::fraes::thread::calc(op, tool, false);
+                        assert!(q.xy().dist(c) >= calc.minor / 2.0 + r - 0.021, "Außengewinde zu tief");
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(n > 0, "{}: keine Schnitte", op.name);
+    }
+}
+
+#[test]
+fn thread_geometry() {
+    let p = project();
+    let op = &p.ops[2];
+    let tool = p.tool(op.tool_id).unwrap();
+    let c = crate::fraes::thread::calc(op, tool, true);
+    assert!((c.r_final - 2.0).abs() < 1e-9); // M10, Fräser 6 -> 5-3
+    assert!((c.core_drill - 8.5).abs() < 1e-9);
+    let mut em = Em::new(5.0, 1.0);
+    crate::fraes::thread::thread_moves(&mut em, op, tool, P::new(0.0, 0.0), true, &c);
+    // Helix: G3 (Gleichlauf innen, Rechtsgewinde), Z steigt je Umdrehung um 1.5
+    let mut zmin = f64::INFINITY;
+    let mut last_full: Option<(P3, P3)> = None;
+    let mut pos = em.mv.iter().fold(P3::default(), |_, _| P3::default());
+    pos.z = 5.0;
+    for m in &em.mv {
+        match m {
+            Mv::Arc { to, c: cc, ccw, .. } => {
+                assert!(*ccw);
+                if cc.len() < 1e-9 {
+                    last_full = Some((pos, *to));
+                    assert!(to.z > pos.z);
+                    assert!(((to.z - pos.z) - 0.75).abs() < 1e-9);
+                }
+                zmin = zmin.min(to.z);
+                pos = *to;
+            }
+            Mv::Feed { to, .. } | Mv::Rapid(to) => {
+                zmin = zmin.min(to.z);
+                pos = *to;
+            }
+            _ => {}
+        }
+    }
+    assert!(last_full.is_some());
+    assert!((zmin + 12.0).abs() < 1e-9, "tiefster Punkt {}", zmin);
+    // Linksgewinde -> Z fällt bei G3
+    let mut op2 = op.clone();
+    op2.thread.right_hand = false;
+    let mut em2 = Em::new(5.0, 1.0);
+    crate::fraes::thread::thread_moves(&mut em2, &op2, tool, P::new(0.0, 0.0), true, &c);
+    let mut prevz = 0.0;
+    let mut checked = false;
+    for m in &em2.mv {
+        if let Mv::Arc { to, c: cc, ccw, .. } = m {
+            if cc.len() < 1e-9 {
+                assert!(*ccw && to.z < prevz);
+                checked = true;
+            }
+            prevz = to.z;
+        } else if let Mv::Feed { to, .. } = m {
+            prevz = to.z;
+        }
+    }
+    assert!(checked);
+}
+
+#[test]
+fn dxf_roundtrip() {
+    let dxf = "0\nSECTION\n2\nENTITIES\n0\nLINE\n8\n0\n10\n0\n20\n0\n11\n10\n21\n0\n0\nLINE\n8\n0\n10\n10\n20\n0\n11\n10\n21\n10\n0\nARC\n8\n0\n10\n5\n20\n10\n40\n5\n50\n0\n51\n180\n0\nLINE\n10\n0\n20\n10\n11\n0\n21\n0\n0\nCIRCLE\n10\n5\n20\n5\n40\n2\n0\nLWPOLYLINE\n90\n2\n70\n1\n10\n20\n20\n0\n42\n1\n10\n30\n20\n0\n42\n1\n0\nENDSEC\n0\nEOF\n";
+    let raw = dxf::parse_dxf(dxf, 0.005).unwrap();
+    let cs = build_contours(raw, 0.02);
+    assert_eq!(cs.len(), 3, "{:?}", cs.iter().map(|c| c.describe()).collect::<Vec<_>>());
+    let closed = cs.iter().filter(|c| c.closed).count();
+    assert_eq!(closed, 3);
+    let circles: Vec<_> = cs.iter().filter_map(|c| c.circle).collect();
+    assert_eq!(circles.len(), 2, "Kreis + Bulge-Kreis");
+    let hole = cs.iter().find(|c| c.circle.map_or(false, |(_, r)| (r - 2.0).abs() < 1e-6)).unwrap();
+    assert_eq!(hole.depth, 1);
+    let bulge = cs.iter().find(|c| c.circle.map_or(false, |(_, r)| (r - 5.0).abs() < 0.01)).unwrap();
+    assert!((bulge.circle.unwrap().0.x - 25.0).abs() < 0.01);
+}
+
+#[test]
+fn separate_files_per_tool() {
+    let mut p = project();
+    p.settings.tool_change = ToolChangeMode::Dateien;
+    let out = gcode::write(&generate(&p).moves, &p.settings, "Test");
+    assert!(out.files.len() >= 4);
+    for (_, f) in &out.files {
+        assert!(f.contains("M3") && f.trim_end().ends_with("M30"));
+        assert!(!f.contains("M6"));
+    }
+}
+
+#[test]
+fn speed_big_pocket() {
+    // Viele Punkte: Kreis mit 2000 Segmenten, Tasche mit kleinem Fräser
+    let mut p = project();
+    p.contours = vec![circ(0.0, 0.0, 200.0), star(0.0, 0.0, 40.0, 20.0, 12)];
+    analyze_nesting(&mut p.contours);
+    p.ops = vec![Operation::new(OpKind::Tasche, 1, vec![0])];
+    let t = std::time::Instant::now();
+    let prog = generate(&p);
+    println!("große Tasche: {:?}, {} Bewegungen", t.elapsed(), prog.moves.len());
+    assert!(prog.errors.is_empty());
+}
+
+#[test]
+fn demo_project_from_dxf() {
+    let Ok(text) = std::fs::read_to_string("/home/claude/demo/halteplatte.dxf") else { return };
+    let raw = dxf::parse_dxf(&text, 0.002).unwrap();
+    let cs = build_contours(raw, 0.02);
+    for (i, c) in cs.iter().enumerate() {
+        println!("{} {} depth {} parent {:?}", i, c.describe(), c.depth, c.parent);
+    }
+    assert_eq!(cs.len(), 9);
+    let find = |pred: &dyn Fn(&Contour) -> bool| -> Vec<usize> { cs.iter().enumerate().filter(|(_, c)| pred(c)).map(|(i, _)| i).collect() };
+    let outer = find(&|c| c.closed && c.depth == 0);
+    let holes = find(&|c| c.circle.map_or(false, |(_, r)| (r - 4.25).abs() < 1e-6));
+    let pocket = find(&|c| c.closed && c.circle.is_none() && c.depth == 1);
+    let bore = find(&|c| c.circle.map_or(false, |(_, r)| (r - 11.0).abs() < 1e-6));
+    let engrave = find(&|c| !c.closed);
+    assert_eq!((outer.len(), holes.len(), pocket.len(), bore.len(), engrave.len()), (1, 4, 1, 1, 1));
+    let mut tools = default_tools();
+    tools[2].diameter = 8.5;
+    tools[2].name = "HSS-Bohrer".into();
+    let mut ops = vec![
+        Operation::new(OpKind::Bohren, 3, holes.clone()),
+        Operation::new(OpKind::GewindeInnen, 5, holes),
+        Operation::new(OpKind::Tasche, 2, pocket),
+        Operation::new(OpKind::KonturInnen, 2, bore),
+        Operation::new(OpKind::AufLinie, 4, engrave),
+        Operation::new(OpKind::KonturAussen, 2, outer),
+    ];
+    ops[0].depth = 12.0;
+    ops[0].peck = 3.0;
+    ops[1].depth = 10.0;
+    ops[1].name = "Gewinde innen M10".into();
+    ops[2].depth = 4.0;
+    ops[3].depth = 10.0;
+    ops[4].depth = 0.3;
+    ops[5].depth = 10.0;
+    ops[5].tabs = true;
+    let p = Project { contours: cs, ops, tools, settings: Settings::default(), source_name: "halteplatte".into(), sketch: None, ..Default::default() };
+    let prog = generate(&p);
+    assert!(prog.errors.is_empty(), "{:?}", prog.errors);
+    println!("Warnungen {:?}", prog.warnings);
+    std::fs::write("/home/claude/demo/halteplatte.fcam", serde_json::to_string(&p).unwrap()).unwrap();
+    let out = gcode::write(&prog.moves, &p.settings, "halteplatte");
+    let parsed = gcode::parse(&out.files[0].1);
+    assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+    std::fs::write("/home/claude/demo/halteplatte.nc", &out.files[0].1).unwrap();
+}
+
+/// Streaming gegen einen simulierten grbl-Controller (Python, pty)
+#[test]
+fn sender_streams_against_fake_grbl() {
+    use crate::fraes::sender::{clean_line, is_tool_change, Cmd, Sender};
+    use std::io::BufRead;
+    if !std::path::Path::new("/home/claude/tools/fakegrbl.py").exists() {
+        return;
+    }
+    let p = project();
+    let code = gcode::write(&generate(&p).moves, &p.settings, "Sendertest").files[0].1.clone();
+    let log = "/tmp/fakegrbl.log";
+    let mut child = std::process::Command::new("python3")
+        .args(["/home/claude/tools/fakegrbl.py", log])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut port = String::new();
+    out.read_line(&mut port).unwrap();
+    let port = port.trim().to_string();
+    let s = Sender::new();
+    s.send(Cmd::SetRxBuffer(1000));
+    s.send(Cmd::Connect { port: port.clone(), baud: 115200 });
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert!(s.snapshot().connected, "nicht verbunden: {:?}", s.snapshot().console);
+    let lines: Vec<(usize, String)> = code.lines().enumerate().map(|(i, l)| (i, clean_line(l))).filter(|(_, l)| !l.is_empty()).collect();
+    let expected: Vec<String> = lines.iter().map(|x| x.1.clone()).filter(|l| !is_tool_change(l)).collect();
+    s.send(Cmd::Start(lines.clone()));
+    let t0 = std::time::Instant::now();
+    let mut tc = 0;
+    loop {
+        let sh = s.snapshot();
+        if sh.stream.tool_change.is_some() {
+            tc += 1;
+            s.send(Cmd::ToolChangeDone);
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        if sh.stream.done || sh.stream.error.is_some() {
+            assert!(sh.stream.error.is_none(), "{:?}", sh.stream.error);
+            break;
+        }
+        assert!(t0.elapsed().as_secs() < 60, "Timeout, acked {}/{}", sh.stream.acked, sh.stream.total);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let sh = s.snapshot();
+    println!("Werkzeugwechsel: {}, Zeit {:?}, wpos {:?}", tc, t0.elapsed(), sh.wpos());
+    child.kill().ok();
+    let got: Vec<String> = std::fs::read_to_string(log).unwrap().lines().filter(|l| !l.starts_with("RT") && *l != "$I" && !l.is_empty()).map(|s| s.to_string()).collect();
+    assert_eq!(got.len(), expected.len());
+    assert_eq!(got, expected);
+    let mut maxout: usize = 0;
+    for _ in 0..50 {
+        // die Simulation schreibt die Datei laufend neu – kurz leer möglich
+        if let Ok(v) = std::fs::read_to_string(format!("{}.max", log)).unwrap_or_default().trim().parse() {
+            maxout = v;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    println!("max. Pufferbelegung {} Byte", maxout);
+    assert!(maxout <= 1000);
+    assert!(tc >= 3);
+}
+
+
+/// G-Code für das Estlcam-Steuerprogramm: nur G00–G03, M-Wörter einzeln, Vollkreise geteilt
+#[test]
+fn estlcam_output() {
+    let src = "(Test)\nG90 G94 G17 G21\nT2 M6\nS12000 M3\nG4 P3\nG0 Z5\nG0 X10 Y0\nG1 Z-1 F300\nG2 X10 Y0 I-10 J0 F800\nG1 X20\nM5\nM30\n";
+    let out = crate::fraes::gcode::to_estlcam(src);
+    println!("{}", out);
+    for l in out.lines() {
+        if l.starts_with('(') {
+            continue;
+        }
+        let gs = l.split_whitespace().filter(|w| w.starts_with('G')).count();
+        let ms = l.split_whitespace().filter(|w| w.starts_with('M')).count();
+        assert!(gs <= 1 && ms <= 1, "{}", l);
+        for w in l.split_whitespace().filter(|w| w.starts_with('G') || w.starts_with('M')) {
+            assert!(["G00", "G01", "G02", "G03", "M00", "M03", "M05", "M06"].contains(&w), "{} in {}", w, l);
+        }
+    }
+    // Vollkreis -> zwei Halbkreise über X-10
+    assert!(out.contains("G02 X-10 Y0 Z-1 I-10 J0 F800"));
+    assert!(out.contains("G02 X10 Y0 Z-1 I10 J0"));
+    assert!(out.contains("M06") && out.contains("M03 S12000"));
+}
+
+/// Beispiel „Frästeil komplett“: Platte 120×80×10 mit allen Fräs-Bearbeitungen.
+/// Schreibt eine DXF und das Projekt; mit DREHCAM_WRITE_EXAMPLES=1 in den Ordner Testdateien/.
+#[test]
+fn example_complex_mill_part() {
+    use std::fmt::Write as _;
+    // --- Geometrie
+    let rounded = |x0: f64, y0: f64, x1: f64, y1: f64, r: f64| -> Vec<P> {
+        let mut v = Vec::new();
+        let corners = [(x1 - r, y0 + r, -90.0), (x1 - r, y1 - r, 0.0), (x0 + r, y1 - r, 90.0), (x0 + r, y0 + r, 180.0)];
+        for (cx, cy, a0) in corners {
+            for k in 0..=8 {
+                let a = (a0 + 90.0 * k as f64 / 8.0f64).to_radians();
+                v.push(P::new(cx + r * a.cos(), cy + r * a.sin()));
+            }
+        }
+        v
+    };
+    let slot = |x0: f64, x1: f64, y: f64, w: f64| -> Vec<P> {
+        let r = w / 2.0;
+        let mut v = Vec::new();
+        for k in 0..=12 {
+            let a = (-90.0 + 180.0 * k as f64 / 12.0f64).to_radians();
+            v.push(P::new(x1 + r * a.cos(), y + r * a.sin()));
+        }
+        for k in 0..=12 {
+            let a = (90.0 + 180.0 * k as f64 / 12.0f64).to_radians();
+            v.push(P::new(x0 + r * a.cos(), y + r * a.sin()));
+        }
+        v
+    };
+    let star = |cx: f64, cy: f64, r1: f64, r2: f64, n: usize| -> Vec<P> {
+        (0..2 * n)
+            .map(|i| {
+                let r = if i % 2 == 0 { r1 } else { r2 };
+                let a = std::f64::consts::PI * (0.5 + i as f64 / n as f64);
+                P::new(cx + r * a.cos(), cy + r * a.sin())
+            })
+            .collect()
+    };
+    let wave: Vec<P> = (0..=40).map(|k| P::new(30.0 + k as f64, 76.0 + (k as f64 * 0.5).sin())).collect();
+    let polys: Vec<(Vec<P>, bool)> = vec![
+        (rounded(0.0, 0.0, 120.0, 80.0, 8.0), true), // Außenkontur
+        (rounded(30.0, 6.0, 70.0, 30.0, 5.0), true), // Tasche
+        (slot(90.0, 102.0, 62.0, 8.0), true),        // Langloch
+        (star(22.0, 58.0, 8.0, 4.0, 5), true),       // Stern (Gravur)
+        (wave, false),                               // Schwung (Gravur)
+    ];
+    let circles: Vec<(f64, f64, f64)> = vec![
+        (8.0, 8.0, 6.6), (112.0, 8.0, 6.6), (8.0, 72.0, 6.6), (112.0, 72.0, 6.6), // Durchgangsbohrungen M6
+        (20.0, 38.0, 6.8), (82.0, 40.0, 6.8),                                     // Kernlöcher M8
+        (50.0, 18.0, 10.0),                                                       // Insel in der Tasche
+        (50.0, 56.0, 30.0), (50.0, 56.0, 16.0),                                   // Ringnut mit Zapfen M16
+        (97.0, 22.0, 20.0),                                                       // Bohrung Ø20 (Helix)
+    ];
+    // --- DXF schreiben
+    let mut dxf = String::from("0\nSECTION\n2\nENTITIES\n");
+    for (pts, closed) in &polys {
+        let _ = write!(dxf, "0\nLWPOLYLINE\n8\n0\n90\n{}\n70\n{}\n", pts.len(), if *closed { 1 } else { 0 });
+        for q in pts {
+            let _ = write!(dxf, "10\n{:.4}\n20\n{:.4}\n", q.x, q.y);
+        }
+    }
+    for (x, y, d) in &circles {
+        let _ = write!(dxf, "0\nCIRCLE\n8\n0\n10\n{:.4}\n20\n{:.4}\n30\n0\n40\n{:.4}\n", x, y, d / 2.0);
+    }
+    dxf += "0\nENDSEC\n0\nEOF\n";
+    // --- wie beim Öffnen einlesen
+    let raw = dxf::parse_dxf(&dxf, 0.002).unwrap();
+    let cs = build_contours(raw, 0.02);
+    let find = |pred: &dyn Fn(&Contour) -> bool| -> Vec<usize> { cs.iter().enumerate().filter(|(_, c)| pred(c)).map(|(i, _)| i).collect() };
+    let circ_d = |d: f64| move |c: &Contour| c.circle.map_or(false, |(_, r)| (2.0 * r - d).abs() < 1e-3);
+    let outer = find(&|c| c.closed && c.depth == 0);
+    let holes = find(&circ_d(6.6));
+    let cores = find(&circ_d(6.8));
+    let bore = find(&circ_d(20.0));
+    let ring = find(&circ_d(30.0));
+    let boss = find(&circ_d(16.0));
+    let island = find(&circ_d(10.0));
+    let pocket = find(&|c| c.closed && c.circle.is_none() && c.depth == 1 && c.pts.iter().any(|q| (q.y - 6.0).abs() < 0.01));
+    let slot_c = find(&|c| c.closed && c.circle.is_none() && c.pts.iter().any(|q| (q.x - 106.0).abs() < 0.01));
+    let engr = find(&|c| !c.closed || (c.circle.is_none() && c.pts.len() == 10));
+    println!("Konturen {}: außen {:?} Bohr {:?} Kern {:?} Tasche {:?} Langloch {:?} Gravur {:?}", cs.len(), outer, holes, cores, pocket, slot_c, engr);
+    assert_eq!((outer.len(), holes.len(), cores.len(), bore.len(), ring.len(), boss.len(), island.len(), pocket.len(), slot_c.len(), engr.len()), (1, 4, 2, 1, 1, 1, 1, 1, 1, 2));
+    // --- Werkzeuge
+    let mut tools = default_tools();
+    tools[2].diameter = 6.6;
+    tools[2].name = "HSS-Bohrer Ø6,6".into();
+    let mut b68 = tools[2].clone();
+    b68.id = 6;
+    b68.diameter = 6.8;
+    b68.name = "HSS-Bohrer Ø6,8 (M8)".into();
+    tools.push(b68);
+    let mut thr = tools.iter().find(|t| t.kind == ToolKind::Gewindefraeser).unwrap().clone();
+    thr.id = 7;
+    thr.diameter = 5.0;
+    thr.name = "Gewindefräser Ø5 Einzahn".into();
+    tools.push(thr);
+    // --- Bearbeitungen
+    let thread_for = |op: &mut Operation, d: f64, inner: bool| {
+        if let Some(t) = crate::fraes::thread::guess(d, inner) {
+            op.thread.standard = t.name.to_string();
+            op.thread.major = t.major;
+            op.thread.pitch = t.pitch;
+            op.thread.angle = t.angle;
+            op.name = format!("{} {}", op.kind.label(), t.name);
+        }
+    };
+    let mut ops = Vec::new();
+    let mut o = Operation::new(OpKind::Bohren, 3, holes);
+    o.name = "Durchgangsbohrungen Ø6,6".into();
+    o.depth = 11.0;
+    o.peck = 3.0;
+    ops.push(o);
+    let mut o = Operation::new(OpKind::Bohren, 6, cores.clone());
+    o.name = "Kernlöcher M8".into();
+    o.depth = 11.0;
+    o.peck = 3.0;
+    ops.push(o);
+    let mut o = Operation::new(OpKind::GewindeInnen, 7, cores);
+    o.depth = 10.0;
+    thread_for(&mut o, 6.8, true);
+    ops.push(o);
+    let mut pk = pocket.clone();
+    pk.extend(island);
+    let mut o = Operation::new(OpKind::Tasche, 2, pk);
+    o.name = "Tasche mit Insel".into();
+    o.depth = 5.0;
+    ops.push(o);
+    let mut rg = ring.clone();
+    rg.extend(boss.clone());
+    let mut o = Operation::new(OpKind::Tasche, 2, rg);
+    o.name = "Ringnut um den Zapfen".into();
+    o.depth = 8.0;
+    ops.push(o);
+    let mut o = Operation::new(OpKind::GewindeAussen, 7, boss);
+    o.depth = 7.0;
+    thread_for(&mut o, 16.0, false);
+    ops.push(o);
+    let mut o = Operation::new(OpKind::KonturInnen, 2, slot_c);
+    o.name = "Langloch".into();
+    o.depth = 10.5;
+    ops.push(o);
+    let mut o = Operation::new(OpKind::KonturInnen, 2, bore);
+    o.name = "Bohrung Ø20 (Helix)".into();
+    o.depth = 10.5;
+    ops.push(o);
+    let mut o = Operation::new(OpKind::AufLinie, 4, engr);
+    o.name = "Gravur Stern + Schwung".into();
+    o.depth = 0.3;
+    ops.push(o);
+    let mut o = Operation::new(OpKind::KonturAussen, 2, outer);
+    o.name = "Außenkontur mit Haltestegen".into();
+    o.depth = 10.5;
+    o.tabs = true;
+    ops.push(o);
+    let p = Project { contours: cs, ops, tools, settings: Settings::default(), source_name: "fraesteil_komplett".into(), sketch: None, ..Default::default() };
+    let prog = generate(&p);
+    println!("Fehler {:?}\nHinweise {:?}", prog.errors, prog.warnings);
+    assert!(prog.errors.is_empty(), "{:?}", prog.errors);
+    for (i, op) in p.ops.iter().enumerate() {
+        let n = prog.moves.iter().skip_while(|m| !matches!(m, Mv::OpStart(k) if *k == i)).skip(1).take_while(|m| !matches!(m, Mv::OpStart(_))).filter(|m| matches!(m, Mv::Feed { .. } | Mv::Arc { .. })).count();
+        assert!(n > 0, "Bearbeitung „{}“ erzeugt nichts", op.name);
+    }
+    let out = gcode::write(&prog.moves, &p.settings, "fraesteil_komplett");
+    assert!(gcode::parse(&out.files[0].1).errors.is_empty());
+    let json = serde_json::to_string_pretty(&p).unwrap();
+    let tmp = std::env::temp_dir();
+    std::fs::write(tmp.join("fraesteil_komplett.fcam"), &json).unwrap();
+    std::fs::write(tmp.join("fraesteil_komplett.dxf"), &dxf).unwrap();
+    if std::env::var_os("DREHCAM_WRITE_EXAMPLES").is_some() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Testdateien");
+        std::fs::write(dir.join("fraesteil_komplett.fcam"), &json).unwrap();
+        std::fs::write(dir.join("fraesteil_komplett.dxf"), &dxf).unwrap();
+    }
+}
+
+// ------------------------------------------------------------------ weitere Beispielteile
+
+/// Erzeugt das Programm, prüft jede Bearbeitung und schreibt Projekt (+ DXF) –
+/// mit DREHCAM_WRITE_EXAMPLES=1 in den Ordner Testdateien/
+fn check_and_write_mill(p: &Project, name: &str, dxf: Option<&str>) {
+    let prog = generate(p);
+    println!("{}: {} Konturen, {} Sätze\n  Fehler {:?}\n  Hinweise {:?}", name, p.contours.len(), prog.moves.len(), prog.errors, prog.warnings);
+    assert!(prog.errors.is_empty(), "{}: {:?}", name, prog.errors);
+    for (i, op) in p.ops.iter().enumerate() {
+        assert!(!op.contours.is_empty(), "{}: „{}“ ohne Konturen", name, op.name);
+        let n = prog.moves.iter().skip_while(|m| !matches!(m, Mv::OpStart(k) if *k == i)).skip(1).take_while(|m| !matches!(m, Mv::OpStart(_))).filter(|m| matches!(m, Mv::Feed { .. } | Mv::Arc { .. })).count();
+        assert!(n > 0, "{}: Bearbeitung „{}“ erzeugt nichts", name, op.name);
+    }
+    let out = gcode::write(&prog.moves, &p.settings, name);
+    assert!(gcode::parse(&out.files[0].1).errors.is_empty());
+    let json = serde_json::to_string_pretty(p).unwrap();
+    let tmp = std::env::temp_dir();
+    std::fs::write(tmp.join(format!("{}.fcam", name)), &json).unwrap();
+    if std::env::var_os("DREHCAM_WRITE_EXAMPLES").is_some() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Testdateien");
+        std::fs::write(dir.join(format!("{}.fcam", name)), &json).unwrap();
+        if let Some(d) = dxf {
+            std::fs::write(dir.join(format!("{}.dxf", name)), d).unwrap();
+        }
+    }
+}
+
+fn dxf_poly(dxf: &mut String, pts: &[P], closed: bool) {
+    use std::fmt::Write as _;
+    let _ = write!(dxf, "0\nLWPOLYLINE\n8\n0\n90\n{}\n70\n{}\n", pts.len(), if closed { 1 } else { 0 });
+    for q in pts {
+        let _ = write!(dxf, "10\n{:.4}\n20\n{:.4}\n", q.x, q.y);
+    }
+}
+
+fn dxf_circle(dxf: &mut String, x: f64, y: f64, d: f64) {
+    use std::fmt::Write as _;
+    let _ = write!(dxf, "0\nCIRCLE\n8\n0\n10\n{:.4}\n20\n{:.4}\n30\n0\n40\n{:.4}\n", x, y, d / 2.0);
+}
+
+/// Abgerundetes Rechteck als einzelne LINE- und ARC-Elemente (wie aus einem CAD-Programm)
+fn dxf_rounded_rect_lines(dxf: &mut String, x0: f64, y0: f64, x1: f64, y1: f64, r: f64) {
+    use std::fmt::Write as _;
+    let mut line = |a: (f64, f64), b: (f64, f64)| {
+        let _ = write!(dxf, "0\nLINE\n8\n0\n10\n{:.4}\n20\n{:.4}\n30\n0\n11\n{:.4}\n21\n{:.4}\n31\n0\n", a.0, a.1, b.0, b.1);
+    };
+    line((x0 + r, y0), (x1 - r, y0));
+    line((x1, y0 + r), (x1, y1 - r));
+    line((x1 - r, y1), (x0 + r, y1));
+    line((x0, y1 - r), (x0, y0 + r));
+    for (cx, cy, a0) in [(x1 - r, y0 + r, 270.0), (x1 - r, y1 - r, 0.0), (x0 + r, y1 - r, 90.0), (x0 + r, y0 + r, 180.0)] {
+        let _ = write!(dxf, "0\nARC\n8\n0\n10\n{:.4}\n20\n{:.4}\n30\n0\n40\n{:.4}\n50\n{:.4}\n51\n{:.4}\n", cx, cy, r, a0, (a0 + 90.0) % 360.0);
+    }
+}
+
+/// Einfache Strichschrift (Großbuchstaben S P A N C M), Höhe h, Start links unten
+fn stroke_text(text: &str, x: f64, y: f64, h: f64) -> Vec<Vec<P>> {
+    let s = h / 6.0;
+    let mut out = Vec::new();
+    for (i, ch) in text.chars().enumerate() {
+        let ox = x + i as f64 * 5.6 * s;
+        let strokes: Vec<Vec<(f64, f64)>> = match ch {
+            'S' => vec![vec![(4.0, 6.0), (0.0, 6.0), (0.0, 3.0), (4.0, 3.0), (4.0, 0.0), (0.0, 0.0)]],
+            'P' => vec![vec![(0.0, 0.0), (0.0, 6.0), (4.0, 6.0), (4.0, 3.0), (0.0, 3.0)]],
+            'A' => vec![vec![(0.0, 0.0), (2.0, 6.0), (4.0, 0.0)], vec![(0.8, 2.2), (3.2, 2.2)]],
+            'N' => vec![vec![(0.0, 0.0), (0.0, 6.0), (4.0, 0.0), (4.0, 6.0)]],
+            'C' => vec![vec![(4.0, 6.0), (0.0, 6.0), (0.0, 0.0), (4.0, 0.0)]],
+            'M' => vec![vec![(0.0, 0.0), (0.0, 6.0), (2.0, 3.0), (4.0, 6.0), (4.0, 0.0)]],
+            _ => vec![],
+        };
+        for st in strokes {
+            out.push(st.into_iter().map(|(a, b)| P::new(ox + a * s, y + b * s)).collect());
+        }
+    }
+    out
+}
+
+fn ids(cs: &[Contour], pred: impl Fn(&Contour) -> bool) -> Vec<usize> {
+    cs.iter().enumerate().filter(|(_, c)| pred(c)).map(|(i, _)| i).collect()
+}
+
+fn circ_d(c: &Contour, d: f64) -> bool {
+    c.circle.map_or(false, |(_, r)| (2.0 * r - d).abs() < 1e-3)
+}
+
+fn tools_with(extra: &[(u32, &str, ToolKind, f64)]) -> Vec<Tool> {
+    let mut tools = default_tools();
+    for (id, name, kind, d) in extra {
+        let mut t = tools.iter().find(|t| t.kind == *kind).unwrap().clone();
+        t.id = *id;
+        t.name = name.to_string();
+        t.diameter = *d;
+        tools.push(t);
+    }
+    tools
+}
+
+fn set_thread(op: &mut Operation, d: f64, inner: bool) {
+    if let Some(t) = crate::fraes::thread::guess(d, inner) {
+        op.thread.standard = t.name.to_string();
+        op.thread.major = t.major;
+        op.thread.pitch = t.pitch;
+        op.thread.angle = t.angle;
+        op.name = format!("{} {}", op.kind.label(), t.name);
+    }
+}
+
+fn op(kind: OpKind, tool: u32, cs: Vec<usize>, name: &str, depth: f64) -> Operation {
+    let mut o = Operation::new(kind, tool, cs);
+    o.name = name.into();
+    o.depth = depth;
+    o
+}
+
+/// Winkelhalter, komplett in der Fräs-Skizze gezeichnet (mit Maßen, Rundungen, Fase, Langloch aus Bögen)
+#[test]
+fn example_halter_skizze() {
+    use crate::profile::Corner;
+    use crate::sketch::{Con, SkEdge, SkPt, Sketch};
+    let pt = |x: f64, y: f64, c: Corner| SkPt { z: x, r: y, corner: c };
+    let n = Corner::None;
+    let mut sk = Sketch::default();
+    // Außenkontur (L-Form), Punkte 0..5
+    sk.pts.extend([
+        pt(0.0, 0.0, Corner::Radius(6.0)),
+        pt(100.0, 0.0, Corner::Radius(6.0)),
+        pt(100.0, 30.0, Corner::Radius(4.0)),
+        pt(55.0, 30.0, Corner::Radius(5.0)),
+        pt(55.0, 60.0, Corner::Radius(4.0)),
+        pt(0.0, 60.0, Corner::Radius(6.0)),
+    ]);
+    for i in 0..6 {
+        sk.edges.push(SkEdge { a: i, b: (i + 1) % 6, radius: 0.0 });
+    }
+    sk.cons.extend([Con::H(0), Con::V(1), Con::H(2), Con::V(3), Con::H(4), Con::V(5)]);
+    sk.cons.extend([Con::Len(0, 100.0), Con::Len(1, 30.0), Con::Len(5, 60.0), Con::Len(4, 55.0), Con::ZPos(0, 0.0), Con::Dia(0, 0.0)]);
+    // Langloch 20 lang, 10 breit aus Linien und Viertelbögen, Punkte 6..11
+    sk.pts.extend([pt(20.0, 10.0, n), pt(40.0, 10.0, n), pt(45.0, 15.0, n), pt(40.0, 20.0, n), pt(20.0, 20.0, n), pt(15.0, 15.0, n)]);
+    for (k, rad) in [(0, 0.0), (1, 5.0), (2, 5.0), (3, 0.0), (4, 5.0), (5, 5.0)] {
+        sk.edges.push(SkEdge { a: 6 + k, b: 6 + (k + 1) % 6, radius: rad });
+    }
+    // Tasche 22 × 16 mit Rundungen R3 und einer Fase, Punkte 12..15
+    sk.pts.extend([pt(62.0, 6.0, Corner::Radius(3.0)), pt(84.0, 6.0, Corner::Radius(3.0)), pt(84.0, 22.0, Corner::Fase(3.0)), pt(62.0, 22.0, Corner::Radius(3.0))]);
+    for k in 0..4 {
+        sk.edges.push(SkEdge { a: 12 + k, b: 12 + (k + 1) % 4, radius: 0.0 });
+    }
+    // Gravur: offener Linienzug „Zickzack“, Punkte 16..19
+    sk.pts.extend([pt(4.0, 34.0, n), pt(7.0, 44.0, n), pt(10.0, 34.0, n), pt(13.0, 44.0, n)]);
+    for k in 0..3 {
+        sk.edges.push(SkEdge { a: 16 + k, b: 17 + k, radius: 0.0 });
+    }
+    // Kreise: Bohrungen Ø6,6 und Bohrung Ø22 (Mittelpunkte bemaßt)
+    for (x, y, d) in [(8.0, 8.0, 6.6), (92.0, 8.0, 6.6), (92.0, 22.0, 6.6), (8.0, 52.0, 6.6), (47.0, 52.0, 6.6), (30.0, 42.0, 22.0)] {
+        let k = sk.pts.len();
+        sk.pts.push(pt(x, y, n));
+        sk.cons.extend([Con::Circle(k, d), Con::ZPos(k, x), Con::Dia(k, 2.0 * y)]);
+    }
+    let before: Vec<(f64, f64)> = sk.pts.iter().map(|p| (p.z, p.r)).collect();
+    let err = sk.solve(None);
+    assert!(err < 1e-6, "Skizze nicht lösbar: {}", err);
+    for (a, b) in before.iter().zip(sk.pts.iter()) {
+        assert!((a.0 - b.z).abs() < 1e-6 && (a.1 - b.r).abs() < 1e-6, "Löser hat Punkte verschoben");
+    }
+    let mut cs = contours_from_sketch(&sk);
+    analyze_nesting(&mut cs);
+    let outer = ids(&cs, |c| c.closed && c.depth == 0);
+    let holes = ids(&cs, |c| circ_d(c, 6.6));
+    let bore = ids(&cs, |c| circ_d(c, 22.0));
+    let slot = ids(&cs, |c| c.closed && c.circle.is_none() && c.pts.iter().any(|q| (q.x - 45.0).abs() < 1e-6));
+    let pocket = ids(&cs, |c| c.closed && c.circle.is_none() && c.depth > 0 && c.pts.iter().any(|q| (q.y - 6.0).abs() < 1e-6 && q.x > 60.0));
+    let engr = ids(&cs, |c| !c.closed);
+    assert_eq!((outer.len(), holes.len(), bore.len(), slot.len(), pocket.len(), engr.len()), (1, 5, 1, 1, 1, 1), "{:?}", cs.iter().map(|c| (c.closed, c.depth, c.pts.len())).collect::<Vec<_>>());
+    // Rundungen und Fase sind in den Konturen enthalten
+    assert!(!cs[outer[0]].pts.iter().any(|q| q.dist(P::new(0.0, 0.0)) < 1.0));
+    assert!(!cs[pocket[0]].pts.iter().any(|q| q.dist(P::new(84.0, 22.0)) < 1.0));
+    let tools = tools_with(&[(6, "HSS-Bohrer Ø6,6", ToolKind::Bohrer, 6.6)]);
+    let mut o_out = op(OpKind::KonturAussen, 2, outer, "Außenkontur mit Haltestegen", 8.5);
+    o_out.tabs = true;
+    let mut o_drill = op(OpKind::Bohren, 6, holes, "Bohrungen Ø6,6", 8.5);
+    o_drill.peck = 3.0;
+    let ops = vec![
+        o_drill,
+        op(OpKind::Tasche, 1, pocket, "Tasche mit Rundungen und Fase", 4.0),
+        op(OpKind::KonturInnen, 1, slot, "Langloch", 8.5),
+        op(OpKind::KonturInnen, 2, bore, "Bohrung Ø22 (Helix)", 8.5),
+        op(OpKind::AufLinie, 4, engr, "Gravur Zickzack", 0.3),
+        o_out,
+    ];
+    let p = Project { contours: cs, ops, tools, settings: Settings::default(), source_name: "fraesteil_halter_skizze".into(), sketch: Some(sk), ..Default::default() };
+    check_and_write_mill(&p, "fraesteil_halter_skizze", None);
+}
+
+/// Gehäusedeckel: DXF aus LINE/ARC-Elementen, Tasche mit zwei Inseln, Fenster in der Insel,
+/// 6 × M8 (bohren + Gewinde fräsen), Schriftzug als Gravur
+#[test]
+fn example_gehaeusedeckel() {
+    let mut dxf = String::from("0\nSECTION\n2\nENTITIES\n");
+    dxf_rounded_rect_lines(&mut dxf, 0.0, 0.0, 160.0, 100.0, 10.0);
+    dxf_rounded_rect_lines(&mut dxf, 20.0, 20.0, 140.0, 80.0, 6.0);
+    dxf_rounded_rect_lines(&mut dxf, 85.0, 32.0, 125.0, 68.0, 4.0);
+    dxf_rounded_rect_lines(&mut dxf, 97.0, 42.0, 113.0, 58.0, 2.0);
+    dxf_circle(&mut dxf, 45.0, 50.0, 20.0);
+    for (x, y) in [(10.0, 10.0), (80.0, 10.0), (150.0, 10.0), (10.0, 90.0), (80.0, 90.0), (150.0, 90.0)] {
+        dxf_circle(&mut dxf, x, y, 6.8);
+    }
+    for st in stroke_text("SPANCAM", 22.0, 84.0, 8.0) {
+        dxf_poly(&mut dxf, &st, false);
+    }
+    dxf += "0\nENDSEC\n0\nEOF\n";
+    let raw = dxf::parse_dxf(&dxf, 0.002).unwrap();
+    let cs = build_contours(raw, 0.02);
+    let bb = |c: &Contour| c.bbox();
+    let near = |a: f64, b: f64| (a - b).abs() < 0.05;
+    let outer = ids(&cs, |c| c.closed && c.depth == 0);
+    let pocket = ids(&cs, |c| c.closed && near(bb(c).min.x, 20.0) && near(bb(c).max.x, 140.0));
+    let island_c = ids(&cs, |c| circ_d(c, 20.0));
+    let island_r = ids(&cs, |c| c.closed && near(bb(c).min.x, 85.0) && near(bb(c).max.x, 125.0));
+    let window = ids(&cs, |c| c.closed && near(bb(c).min.x, 97.0) && near(bb(c).max.x, 113.0));
+    let cores = ids(&cs, |c| circ_d(c, 6.8));
+    let text = ids(&cs, |c| !c.closed);
+    assert_eq!((outer.len(), pocket.len(), island_c.len(), island_r.len(), window.len(), cores.len(), text.len()), (1, 1, 1, 1, 1, 6, 9));
+    let tools = tools_with(&[(6, "HSS-Bohrer Ø6,8 (M8)", ToolKind::Bohrer, 6.8), (7, "Gewindefräser Ø5 Einzahn", ToolKind::Gewindefraeser, 5.0)]);
+    let mut pk = pocket.clone();
+    pk.extend(island_c);
+    pk.extend(island_r);
+    let mut o_drill = op(OpKind::Bohren, 6, cores.clone(), "Kernlöcher M8", 12.5);
+    o_drill.peck = 3.0;
+    let mut o_thr = op(OpKind::GewindeInnen, 7, cores, "", 11.0);
+    set_thread(&mut o_thr, 6.8, true);
+    let mut o_out = op(OpKind::KonturAussen, 2, outer, "Außenkontur mit Haltestegen", 12.5);
+    o_out.tabs = true;
+    o_out.tab_count = 6;
+    let ops = vec![
+        o_drill,
+        o_thr,
+        op(OpKind::Tasche, 2, pk, "Tasche mit zwei Inseln", 3.0),
+        op(OpKind::KonturInnen, 1, window, "Fenster in der Insel (durch)", 12.5),
+        op(OpKind::AufLinie, 4, text, "Schriftzug SPANCAM", 0.2),
+        o_out,
+    ];
+    let p = Project { contours: cs, ops, tools, settings: Settings::default(), source_name: "fraesteil_gehaeusedeckel".into(), sketch: None, ..Default::default() };
+    // Inseln werden umfahren, nicht ausgeräumt
+    let prog = generate(&p);
+    let mut cur = None;
+    for m in &prog.moves {
+        match m {
+            Mv::OpStart(k) => cur = Some(*k),
+            Mv::Feed { to, .. } | Mv::Arc { to, .. } if cur == Some(2) && to.z < -0.01 => {
+                let q = P::new(to.x, to.y);
+                assert!(q.dist(P::new(45.0, 50.0)) > 10.0 + 2.9, "Tasche fräst in die runde Insel: {:?}", q);
+                assert!(!(q.x > 86.0 && q.x < 124.0 && q.y > 33.0 && q.y < 67.0), "Tasche fräst in die eckige Insel: {:?}", q);
+            }
+            _ => {}
+        }
+    }
+    check_and_write_mill(&p, "fraesteil_gehaeusedeckel", Some(&dxf));
+}
+
+/// Zahnscheibe: Zahnkontur außen, Mittelbohrung mit Passfedernut, Ringnut, Lochkreise Ø10 (Helix) und Ø5 (Bohren)
+#[test]
+fn example_zahnscheibe() {
+    use std::f64::consts::PI;
+    let (cx, cy) = (65.0, 65.0);
+    let at = |r: f64, a: f64| P::new(cx + r * a.cos(), cy + r * a.sin());
+    let mut gear = Vec::new();
+    let z = 24;
+    let pitch = 2.0 * PI / z as f64;
+    for k in 0..z {
+        let a0 = k as f64 * pitch;
+        gear.push(at(52.0, a0));
+        gear.push(at(60.0, a0 + 0.15 * pitch));
+        gear.push(at(60.0, a0 + 0.45 * pitch));
+        gear.push(at(52.0, a0 + 0.6 * pitch));
+    }
+    // Mittelbohrung Ø25 mit Passfedernut 8 breit, Nutgrund 15,8 über Mitte
+    let rb = 12.5f64;
+    let ak = (4.0f64).atan2((rb * rb - 16.0).sqrt()); // halber Winkel der Nutöffnung (von oben gemessen)
+    let mut key = vec![P::new(cx + 4.0, cy + (rb * rb - 16.0).sqrt())];
+    let n = 72;
+    for k in 1..n {
+        let a = PI / 2.0 - ak - (2.0 * PI - 2.0 * ak) * k as f64 / n as f64;
+        key.push(at(rb, a));
+    }
+    key.push(P::new(cx - 4.0, cy + (rb * rb - 16.0).sqrt()));
+    key.push(P::new(cx - 4.0, cy + 15.8));
+    key.push(P::new(cx + 4.0, cy + 15.8));
+    let mut dxf = String::from("0\nSECTION\n2\nENTITIES\n");
+    dxf_poly(&mut dxf, &gear, true);
+    dxf_poly(&mut dxf, &key, true);
+    dxf_circle(&mut dxf, cx, cy, 50.0);
+    dxf_circle(&mut dxf, cx, cy, 38.0);
+    for k in 0..6 {
+        let a = k as f64 * PI / 3.0;
+        let q = at(33.0, a);
+        dxf_circle(&mut dxf, q.x, q.y, 10.0);
+        let q = at(45.0, a + PI / 6.0);
+        dxf_circle(&mut dxf, q.x, q.y, 5.0);
+    }
+    dxf += "0\nENDSEC\n0\nEOF\n";
+    let raw = dxf::parse_dxf(&dxf, 0.002).unwrap();
+    let cs = build_contours(raw, 0.02);
+    let outer = ids(&cs, |c| c.closed && c.depth == 0);
+    let keyway = ids(&cs, |c| c.closed && c.circle.is_none() && c.depth > 0);
+    let ring_o = ids(&cs, |c| circ_d(c, 50.0));
+    let ring_i = ids(&cs, |c| circ_d(c, 38.0));
+    let h10 = ids(&cs, |c| circ_d(c, 10.0));
+    let h5 = ids(&cs, |c| circ_d(c, 5.0));
+    assert_eq!((outer.len(), keyway.len(), ring_o.len(), ring_i.len(), h10.len(), h5.len()), (1, 1, 1, 1, 6, 6));
+    let mut ring = ring_o.clone();
+    ring.extend(ring_i);
+    let mut o_out = op(OpKind::KonturAussen, 1, outer, "Zahnkontur mit Haltestegen", 10.5);
+    o_out.tabs = true;
+    o_out.tab_count = 6;
+    o_out.tab_width = 3.0;
+    let mut o_drill = op(OpKind::Bohren, 3, h5, "Lochkreis Ø5 bohren", 10.5);
+    o_drill.peck = 2.5;
+    let ops = vec![
+        o_drill,
+        op(OpKind::KonturInnen, 1, h10, "Lochkreis Ø10 (Helix)", 10.5),
+        op(OpKind::Tasche, 1, ring, "Ringnut 6 breit", 2.0),
+        op(OpKind::KonturInnen, 1, keyway, "Mittelbohrung mit Passfedernut", 10.5),
+        o_out,
+    ];
+    let p = Project { contours: cs, ops, tools: default_tools(), settings: Settings::default(), source_name: "fraesteil_zahnscheibe".into(), sketch: None, ..Default::default() };
+    check_and_write_mill(&p, "fraesteil_zahnscheibe", Some(&dxf));
+}
+
+// ---------------------------------------------------------------------------
+// Estlcam-Optionen: Räumstrategie, Eintauchen, Schlichtbahn, Ecken, Wirbelfräsen, Startpunkt, Stege
+// ---------------------------------------------------------------------------
+
+fn simulate_all(p: &Project, prog: &Program, bb: BBox, bottom: f64) -> HeightMap {
+    let (segs, total) = timed(&prog.moves, P3::new(0.0, 0.0, p.settings.safe_z), p.settings.rapid_feed);
+    let mut hm = HeightMap::with_res(bb, 0.0, bottom, 500.0);
+    hm.advance(&segs, total + 1.0);
+    hm
+}
+
+fn hm_cells(hm: &HeightMap) -> impl Iterator<Item = (P, f64)> + '_ {
+    (0..hm.ny).flat_map(move |j| (0..hm.nx).map(move |i| (P::new(hm.x0 + (i as f64 + 0.5) * hm.cell, hm.y0 + (j as f64 + 0.5) * hm.cell), hm.h[j * hm.nx + i] as f64)))
+}
+
+fn op_segs(prog: &Program, oi: usize) -> Vec<PreviewSeg> {
+    let (segs, _, _) = preview(&prog.moves, P3::new(0.0, 0.0, 5.0));
+    segs.into_iter().filter(|s| s.op == Some(oi) && !s.rapid).collect()
+}
+
+fn pocket_project(strategy: PocketStrategy, entry: Entry, corners: bool, finish: bool) -> Project {
+    let mut contours = vec![rect(0.0, 0.0, 40.0, 30.0), circ(26.0, 15.0, 8.0)];
+    analyze_nesting(&mut contours);
+    let mut o = Operation::new(OpKind::Tasche, 2, vec![0, 1]);
+    o.depth = 4.0;
+    o.stepdown = 2.0;
+    o.strategy = strategy;
+    o.line_angle = 30.0;
+    o.entry = entry;
+    o.corners = corners;
+    o.finish_pass = finish;
+    o.finish_allow = 0.3;
+    Project { contours, ops: vec![o], tools: default_tools(), settings: Settings::default(), source_name: "t".into(), sketch: None, ..Default::default() }
+}
+
+#[test]
+fn pocket_strategies_clear_everything() {
+    for strategy in [PocketStrategy::Konturparallel, PocketStrategy::Zeilen] {
+        for entry in [Entry::Helix, Entry::Rampe, Entry::Senkrecht] {
+            for (corners, finish) in [(false, false), (true, true)] {
+                let p = pocket_project(strategy, entry, corners, finish);
+                let prog = generate(&p);
+                let tag = format!("{:?}/{:?}/Ecken {}/Schlichten {}", strategy, entry, corners, finish);
+                assert!(prog.errors.is_empty(), "{}: {:?}", tag, prog.errors);
+                let r = p.tools.iter().find(|t| t.id == 2).unwrap().diameter / 2.0;
+                let region = vec![p.contours[0].pts.clone(), p.contours[1].pts.clone()];
+                let idx = EdgeIndex::new(&region, 1.0);
+                let corner_pts = &p.contours[0].pts;
+                // keine Verletzung der Wände (außer gewollt an den freigestellten Ecken)
+                for s in op_segs(&prog, 0) {
+                    for k in 0..=4 {
+                        let q = s.a.xy().lerp(s.b.xy(), k as f64 / 4.0);
+                        let z = s.a.z + (s.b.z - s.a.z) * k as f64 / 4.0;
+                        assert!(z >= -4.0 - 1e-6, "{}: zu tief", tag);
+                        if z >= 0.0 {
+                            continue;
+                        }
+                        let near_corner = corners && corner_pts.iter().any(|c| c.dist(q) < r * 1.5);
+                        assert!(idx.inside(q), "{}: außerhalb {:?}", tag, q);
+                        assert!(near_corner || idx.min_dist(q) >= r - 0.003, "{}: Kollision {:?} d={}", tag, q, idx.min_dist(q));
+                    }
+                }
+                // Helix wirklich verwendet
+                if entry == Entry::Helix {
+                    assert!(prog.moves.iter().any(|m| matches!(m, Mv::Arc { .. })), "{}: keine Helix", tag);
+                }
+                // alles ausgeräumt, Insel steht noch
+                let bb = BBox { min: P::new(-2.0, -2.0), max: P::new(42.0, 32.0) };
+                let hm = simulate_all(&p, &prog, bb, -5.0);
+                let island_c = P::new(26.0, 15.0);
+                let mut bad = 0;
+                let mut n = 0;
+                for (q, h) in hm_cells(&hm) {
+                    let in_island = q.dist(island_c) < 4.0;
+                    if in_island {
+                        if q.dist(island_c) < 3.8 {
+                            assert!(h > -0.01, "{}: Insel angefräst bei {:?} h={}", tag, q, h);
+                        }
+                        continue;
+                    }
+                    if !idx.inside(q) || idx.min_dist(q) < 0.15 {
+                        continue;
+                    }
+                    // Ecken ohne Freistellung bleiben rund (Radius r)
+                    let in_corner = corner_pts.iter().any(|c| c.dist(q) < r * 1.5);
+                    if in_corner && !corners {
+                        continue;
+                    }
+                    n += 1;
+                    if h > -4.0 + 0.02 {
+                        bad += 1;
+                    }
+                }
+                assert!(n > 1000);
+                assert!(bad == 0, "{}: {} von {} Zellen nicht ausgeräumt", tag, bad, n);
+            }
+        }
+    }
+}
+
+#[test]
+fn zigzag_is_one_chain_in_rectangle() {
+    let p = pocket_project(PocketStrategy::Zeilen, Entry::Rampe, false, false);
+    let mut p = p;
+    p.contours.truncate(1);
+    p.contours[0].parent = None;
+    p.ops[0].contours = vec![0];
+    p.ops[0].line_angle = 0.0;
+    p.ops[0].stepdown = 4.0;
+    let prog = generate(&p);
+    // eine Ebene: genau ein Eintauchen (Rampe) und kein Abheben zwischen den Zeilen
+    let rapids_in = prog.moves.iter().skip_while(|m| !matches!(m, Mv::OpStart(_))).filter(|m| matches!(m, Mv::Rapid(q) if q.z < 1.0)).count();
+    assert!(rapids_in <= 1, "Zick-Zack sollte zusammenhängend sein ({} Eilgänge unten)", rapids_in);
+}
+
+#[test]
+fn contour_trochoidal_finish_tabs_start() {
+    let contours = vec![rect(0.0, 0.0, 50.0, 30.0)];
+    let mut o = Operation::new(OpKind::KonturAussen, 2, vec![0]);
+    o.depth = 6.0;
+    o.troch = true;
+    o.troch_width = 10.0;
+    o.troch_step = 12.0;
+    o.finish_pass = true;
+    o.finish_allow = 0.2;
+    o.tabs = true;
+    o.tab_tri = true;
+    o.tab_count = 4;
+    o.tab_width = 6.0;
+    o.tab_height = 2.0;
+    o.corners = true;
+    o.start_pt = Some(P::new(52.0, 15.0));
+    let p = Project { contours, ops: vec![o], tools: default_tools(), settings: Settings::default(), source_name: "t".into(), sketch: None, ..Default::default() };
+    let prog = generate(&p);
+    assert!(prog.errors.is_empty(), "{:?}", prog.errors);
+    let r = 3.0;
+    let region = vec![p.contours[0].pts.clone()];
+    let idx = EdgeIndex::new(&region, 1.0);
+    let segs = op_segs(&prog, 0);
+    // erster Schnitt in der Nähe des Startpunkts
+    let first = segs.iter().find(|s| s.b.z < 0.0).unwrap();
+    assert!(first.a.xy().dist(P::new(52.0, 15.0)) < 12.0, "Startpunkt nicht beachtet: {:?}", first.a);
+    for s in &segs {
+        let q = s.b.xy();
+        if s.b.z < 0.0 {
+            assert!(!idx.inside(q), "innen {:?}", q);
+            assert!(idx.min_dist(q) >= r - 0.003, "Kollision {:?}", q);
+        }
+    }
+    // Nut ausgeräumt (außerhalb der Stege), Stege stehen
+    let bb = BBox { min: P::new(-15.0, -15.0), max: P::new(65.0, 45.0) };
+    let hm = simulate_all(&p, &prog, bb, -7.0);
+    let mut cut = 0;
+    let mut tab = 0;
+    for (q, h) in hm_cells(&hm) {
+        if idx.inside(q) {
+            assert!(h > -0.01, "Teil angefräst {:?}", q);
+            continue;
+        }
+        let d = idx.min_dist(q);
+        if d > 0.15 && d < 3.5 {
+            if h < -6.0 + 0.02 {
+                cut += 1;
+            } else if h > -6.0 + 0.5 {
+                tab += 1;
+            }
+        }
+    }
+    println!("Nut {} Zellen, Steg {} Zellen", cut, tab);
+    assert!(cut > 5000);
+    assert!(tab > 100, "keine Haltestege");
+}
+
+#[test]
+fn trochoidal_slot_on_line() {
+    let line = Contour { pts: vec![P::new(0.0, 0.0), P::new(40.0, 0.0), P::new(40.0, 20.0)], closed: false, circle: None, depth: 0, parent: None, from_sketch: false };
+    let mut o = Operation::new(OpKind::AufLinie, 2, vec![0]);
+    o.depth = 5.0;
+    o.troch = true;
+    o.troch_width = 9.0;
+    let p = Project { contours: vec![line], ops: vec![o], tools: default_tools(), settings: Settings::default(), source_name: "t".into(), sketch: None, ..Default::default() };
+    let prog = generate(&p);
+    assert!(prog.errors.is_empty());
+    let bb = BBox { min: P::new(-8.0, -8.0), max: P::new(48.0, 28.0) };
+    let hm = simulate_all(&p, &prog, bb, -6.0);
+    for (q, h) in hm_cells(&hm) {
+        let d = dist_point_seg(q, P::new(0.0, 0.0), P::new(40.0, 0.0)).min(dist_point_seg(q, P::new(40.0, 0.0), P::new(40.0, 20.0)));
+        if d < 4.3 {
+            assert!(h < -5.0 + 0.02, "Nut nicht ausgeräumt bei {:?} (h={})", q, h);
+        }
+        if d > 4.7 {
+            assert!(h > -0.01, "Nut zu breit bei {:?}", q);
+        }
+    }
+}
+
+/// Alle Fräs-Beispiele im Ordner Testdateien/ laden und ohne Fehler berechnen
+#[test]
+fn all_mill_examples_load() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Testdateien");
+    let mut n = 0;
+    let mut paths: Vec<std::path::PathBuf> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).collect();
+    if let Ok(x) = std::env::var("EXTRA_FCAM") {
+        paths.push(x.into());
+        n -= 1;
+    }
+    for path in paths {
+        if path.extension().and_then(|x| x.to_str()) != Some("fcam") {
+            continue;
+        }
+        let txt = std::fs::read_to_string(&path).unwrap();
+        let p: Project = serde_json::from_str(&txt).unwrap_or_else(|err| panic!("{}: {}", path.display(), err));
+        let prog = generate(&p);
+        assert!(prog.errors.is_empty(), "{}: {:?}", path.display(), prog.errors);
+        let out = gcode::write(&prog.moves, &p.settings, "x");
+        assert!(gcode::parse(&out.files[0].1).errors.is_empty());
+        println!("{}: {} Sätze, Hinweise {:?}", path.display(), prog.moves.len(), prog.warnings);
+        n += 1;
+    }
+    assert!(n >= 5);
+}
+
+#[test]
+fn pocket_new_strategies_clear_everything() {
+    for strategy in [PocketStrategy::ZeilenEinseitig, PocketStrategy::Wirbel] {
+        for (corners, finish) in [(false, false), (true, true)] {
+            let mut p = pocket_project(strategy, Entry::Helix, corners, finish);
+            if strategy == PocketStrategy::Wirbel {
+                p.ops[0].troch_width = 9.0;
+            }
+            let prog = generate(&p);
+            let tag = format!("{:?}/Ecken {}/Schlichten {}", strategy, corners, finish);
+            assert!(prog.errors.is_empty(), "{}: {:?}", tag, prog.errors);
+            assert!(prog.warnings.is_empty(), "{}: {:?}", tag, prog.warnings);
+            let r = 3.0;
+            let region = vec![p.contours[0].pts.clone(), p.contours[1].pts.clone()];
+            let idx = EdgeIndex::new(&region, 1.0);
+            let corner_pts = &p.contours[0].pts;
+            for s in op_segs(&prog, 0) {
+                for k in 0..=4 {
+                    let q = s.a.xy().lerp(s.b.xy(), k as f64 / 4.0);
+                    let z = s.a.z + (s.b.z - s.a.z) * k as f64 / 4.0;
+                    if z >= 0.0 {
+                        continue;
+                    }
+                    let near_corner = corners && corner_pts.iter().any(|c| c.dist(q) < r * 1.5);
+                    assert!(idx.inside(q), "{}: außerhalb {:?}", tag, q);
+                    assert!(near_corner || idx.min_dist(q) >= r - 0.003, "{}: Kollision {:?}", tag, q);
+                }
+            }
+            let bb = BBox { min: P::new(-2.0, -2.0), max: P::new(42.0, 32.0) };
+            let hm = simulate_all(&p, &prog, bb, -5.0);
+            let mut bad = 0;
+            for (q, h) in hm_cells(&hm) {
+                if q.dist(P::new(26.0, 15.0)) < 4.0 {
+                    if q.dist(P::new(26.0, 15.0)) < 3.8 {
+                        assert!(h > -0.01, "{}: Insel angefräst", tag);
+                    }
+                    continue;
+                }
+                if !idx.inside(q) || idx.min_dist(q) < 0.15 || (!corners && corner_pts.iter().any(|c| c.dist(q) < r * 1.5)) {
+                    continue;
+                }
+                if h > -4.0 + 0.02 {
+                    bad += 1;
+                }
+            }
+            assert!(bad == 0, "{}: {} Zellen nicht ausgeräumt", tag, bad);
+        }
+    }
+}
+
+/// Restmaterial: große Tasche mit Ø6, danach Ø3 nur in den Ecken und engen Stellen
+#[test]
+fn pocket_rest_material() {
+    // Tasche mit schmalem Schlitz (4 mm – passt für Ø6 nicht) und Ecken
+    let mut contours = vec![Contour { pts: vec![P::new(0.0, 0.0), P::new(40.0, 0.0), P::new(40.0, 30.0), P::new(24.0, 30.0), P::new(24.0, 45.0), P::new(20.0, 45.0), P::new(20.0, 30.0), P::new(0.0, 30.0)], closed: true, circle: None, depth: 0, parent: None, from_sketch: false }];
+    analyze_nesting(&mut contours);
+    let mut big = Operation::new(OpKind::Tasche, 2, vec![0]);
+    big.depth = 4.0;
+    big.stepdown = 2.0;
+    let mut small = Operation::new(OpKind::Tasche, 1, vec![0]);
+    small.depth = 4.0;
+    small.stepdown = 1.0;
+    small.rest_tool = 2;
+    let p = Project { contours, ops: vec![big, small], tools: default_tools(), settings: Settings::default(), source_name: "t".into(), sketch: None, ..Default::default() };
+    let prog = generate(&p);
+    assert!(prog.errors.is_empty(), "{:?}", prog.errors);
+    assert!(prog.warnings.is_empty(), "{:?}", prog.warnings);
+    let region = vec![p.contours[0].pts.clone()];
+    let idx = EdgeIndex::new(&region, 1.0);
+    // kleiner Fräser fräst nur wenig (Ecken + Schlitz), nie in der Mitte der großen Fläche
+    let len_small: f64 = op_segs(&prog, 1).iter().filter(|s| s.b.z < 0.0).map(|s| s.a.xy().dist(s.b.xy())).sum();
+    let len_big: f64 = op_segs(&prog, 0).iter().filter(|s| s.b.z < 0.0).map(|s| s.a.xy().dist(s.b.xy())).sum();
+    println!("Weg groß {:.0} mm, Restmaterial {:.0} mm", len_big, len_small);
+    for s in op_segs(&prog, 1).iter().filter(|s| s.b.z < 0.0) {
+        let q = s.b.xy();
+        assert!(idx.min_dist(q) >= 1.5 - 0.003, "Rest-Fräser verletzt die Wand {:?}", q);
+        assert!(!(q.x > 8.0 && q.x < 32.0 && q.y > 6.0 && q.y < 24.0), "Rest-Fräser mitten in der Fläche {:?}", q);
+    }
+    let bb = BBox { min: P::new(-2.0, -2.0), max: P::new(42.0, 47.0) };
+    let hm = simulate_all(&p, &prog, bb, -5.0);
+    let corners = [P::new(0.0, 0.0), P::new(40.0, 0.0), P::new(40.0, 30.0), P::new(0.0, 30.0), P::new(24.0, 45.0), P::new(20.0, 45.0)];
+    let mut bad = 0;
+    for (q, h) in hm_cells(&hm) {
+        if !idx.inside(q) || idx.min_dist(q) < 0.15 || corners.iter().any(|c| c.dist(q) < 1.5 * 1.5) {
+            continue;
+        }
+        if h > -4.0 + 0.02 {
+            bad += 1;
+        }
+    }
+    assert!(bad == 0, "{} Zellen Restmaterial geblieben", bad);
+}
+
+#[test]
+fn circle_pocket_like_estlcam() {
+    let contours = vec![circ(0.0, 0.0, 20.0), circ(40.0, 0.0, 8.0)];
+    for finish in [false, true] {
+        let mut o = Operation::new(OpKind::Kreistasche, 2, vec![0, 1]);
+        o.depth = 6.0;
+        o.finish_pass = finish;
+        let p = Project { contours: contours.clone(), ops: vec![o], tools: default_tools(), settings: Settings::default(), source_name: "t".into(), sketch: None, ..Default::default() };
+        let prog = generate(&p);
+        assert!(prog.errors.is_empty() && prog.warnings.is_empty(), "{:?} {:?}", prog.errors, prog.warnings);
+        assert!(prog.moves.iter().filter(|m| matches!(m, Mv::Arc { .. })).count() > 10, "keine Kreisbahnen");
+        let bb = BBox { min: P::new(-12.0, -12.0), max: P::new(46.0, 12.0) };
+        let hm = simulate_all(&p, &prog, bb, -7.0);
+        for (q, h) in hm_cells(&hm) {
+            let (d1, d2) = (q.dist(P::new(0.0, 0.0)), q.dist(P::new(40.0, 0.0)));
+            if d1 < 9.85 || d2 < 3.85 {
+                assert!(h < -6.0 + 0.02, "Schlichten {}: nicht ausgeräumt bei {:?} h={}", finish, q, h);
+            }
+            if d1 > 10.1 && d2 > 4.1 {
+                assert!(h > -0.01, "zu groß bei {:?}", q);
+            }
+        }
+    }
+}
+
+#[test]
+fn chamfer_outside_and_inside() {
+    let mut contours = vec![rect(0.0, 0.0, 40.0, 30.0), circ(20.0, 15.0, 12.0)];
+    analyze_nesting(&mut contours);
+    let mut o = Operation::new(OpKind::Fase, 10, vec![0, 1]);
+    o.chamfer = 1.0;
+    let p = Project { contours, ops: vec![o], tools: default_tools(), settings: Settings::default(), source_name: "t".into(), sketch: None, ..Default::default() };
+    let prog = generate(&p);
+    assert!(prog.errors.is_empty() && prog.warnings.is_empty(), "{:?} {:?}", prog.errors, prog.warnings);
+    let bb = BBox { min: P::new(-8.0, -8.0), max: P::new(48.0, 38.0) };
+    let hm = simulate_all(&p, &prog, bb, -3.0);
+    let region = vec![p.contours[0].pts.clone()];
+    let idx = EdgeIndex::new(&region, 1.0);
+    let mut checked = 0;
+    for (q, h) in hm_cells(&hm) {
+        // Abstand in das Material hinein: außen am Rechteck bzw. am Loch
+        let u = if q.dist(P::new(20.0, 15.0)) < 12.0 { q.dist(P::new(20.0, 15.0)) - 6.0 } else if idx.inside(q) { idx.min_dist(q) } else { continue };
+        if u < 0.0 {
+            continue;
+        }
+        // 90°-Fase 1 mm: Höhe = −(1 − u) im Bereich der Fase, außerhalb unberührt
+        if u > 1.1 {
+            assert!(h > -0.01, "Material zu weit weg angefast bei {:?} (u={:.2}, h={:.2})", q, u, h);
+        } else if u > 0.1 && u < 0.9 && corner_free(q) {
+            assert!((h + (1.0 - u)).abs() < 0.12, "Fase falsch bei {:?}: u={:.2} h={:.2}", q, u, h);
+            checked += 1;
+        }
+    }
+    assert!(checked > 100);
+}
+
+fn corner_free(q: P) -> bool {
+    [P::new(0.0, 0.0), P::new(40.0, 0.0), P::new(40.0, 30.0), P::new(0.0, 30.0)].iter().all(|c| c.dist(q) > 2.0)
+}
+
+/// Ecken räumen seitlich (T-Bone): Ausbuchtung nur in einer Richtung
+#[test]
+fn corners_tbone_direction() {
+    for style in [CornerStyle::X, CornerStyle::Y, CornerStyle::Diagonal] {
+        let contours = vec![rect(0.0, 0.0, 30.0, 20.0)];
+        let mut o = Operation::new(OpKind::Tasche, 2, vec![0]);
+        o.depth = 3.0;
+        o.stepdown = 3.0;
+        o.corners = true;
+        o.corner_style = style;
+        let p = Project { contours, ops: vec![o], tools: default_tools(), settings: Settings::default(), source_name: "t".into(), sketch: None, ..Default::default() };
+        let prog = generate(&p);
+        assert!(prog.errors.is_empty() && prog.warnings.is_empty(), "{:?} {:?}", prog.errors, prog.warnings);
+        let bb = BBox { min: P::new(-5.0, -5.0), max: P::new(35.0, 25.0) };
+        let hm = simulate_all(&p, &prog, bb, -4.0);
+        let at = |x: f64, y: f64| -> f64 {
+            let i = ((x - hm.x0) / hm.cell) as usize;
+            let j = ((y - hm.y0) / hm.cell) as usize;
+            hm.h[j * hm.nx + i] as f64
+        };
+        // Ecke selbst ist bei allen Arten ausgeräumt
+        for (cx, cy, sx, sy) in [(0.0, 0.0, 1.0, 1.0), (30.0, 0.0, -1.0, 1.0), (30.0, 20.0, -1.0, -1.0), (0.0, 20.0, 1.0, -1.0)] {
+            assert!(at(cx + sx * 0.15, cy + sy * 0.15) < -2.98, "{:?}: Ecke ({},{}) nicht geräumt", style, cx, cy);
+            // Ausbuchtung außerhalb der Tasche: X-Art in X-Richtung (neben der Ecke in der Seitenwand), Y-Art in Y-Richtung
+            let in_x = at(cx - sx * 1.5, cy + sy * 3.0) < -2.98;
+            let in_y = at(cx + sx * 3.0, cy - sy * 1.5) < -2.98;
+            match style {
+                CornerStyle::X => assert!(in_x && !in_y, "X: Ausbuchtung falsch an ({},{}) x={} y={}", cx, cy, in_x, in_y),
+                CornerStyle::Y => assert!(in_y && !in_x, "Y: Ausbuchtung falsch an ({},{}) x={} y={}", cx, cy, in_x, in_y),
+                _ => assert!(!in_x && !in_y, "diagonal: zu weit ausgebuchtet an ({},{})", cx, cy),
+            }
+        }
+    }
+}
+
+/// Grenzwerte des Werkzeugs: Zustellung, Eintauchwinkel, Vorschub und Drehzahl werden begrenzt (mit Hinweis)
+#[test]
+fn tool_limits_are_enforced() {
+    let contours = vec![rect(0.0, 0.0, 30.0, 20.0)];
+    let mut tools = default_tools();
+    {
+        let t = tools.iter_mut().find(|t| t.id == 2).unwrap();
+        t.max_stepdown = 2.0;
+        t.max_ramp = 10.0;
+        t.max_feed = 800.0;
+        t.max_rpm = 12000.0;
+    }
+    let mut o = Operation::new(OpKind::Tasche, 2, vec![0]);
+    o.depth = 6.0;
+    o.stepdown = 30.0; // Tippfehler
+    o.entry = Entry::Senkrecht;
+    o.ramp_angle = 45.0;
+    let p = Project { contours, ops: vec![o], tools, settings: Settings::default(), source_name: "t".into(), sketch: None, ..Default::default() };
+    let prog = generate(&p);
+    assert!(prog.errors.is_empty(), "{:?}", prog.errors);
+    let w = prog.warnings.join(" | ");
+    assert!(w.contains("Zustellung 30 mm") && w.contains("senkrecht") && w.contains("Vorschub") && w.contains("Drehzahl"), "{}", w);
+    // Tiefenstufen höchstens 2 mm, Vorschub höchstens 800, Drehzahl höchstens 12000
+    let mut levels: Vec<f64> = Vec::new();
+    for m in &prog.moves {
+        match m {
+            Mv::Feed { to, f } | Mv::Arc { to, f, .. } => {
+                assert!(*f <= 800.0 + 1e-9, "Vorschub {}", f);
+                if to.z < -1e-6 && !levels.iter().any(|l| (l - to.z).abs() < 1e-6) && (to.z * 1e6).round() % 1.0 == 0.0 {
+                    levels.push(to.z);
+                }
+            }
+            Mv::Spindle { rpm, .. } => assert!(*rpm <= 12000.0 + 1e-9),
+            _ => {}
+        }
+    }
+    let segs = op_segs(&prog, 0);
+    let mut prev_floor = 0.0f64;
+    let mut floors: Vec<f64> = segs.iter().filter(|s| (s.a.z - s.b.z).abs() < 1e-9 && s.a.xy().dist(s.b.xy()) > 1.0).map(|s| s.a.z).collect();
+    floors.sort_by(|a, b| b.partial_cmp(a).unwrap());
+    floors.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
+    for f in floors {
+        assert!(prev_floor - f <= 2.0 + 1e-6, "Zustellung zu groß: {} → {}", prev_floor, f);
+        prev_floor = f;
+    }
+    assert!((prev_floor + 6.0).abs() < 1e-6);
+    // Eintauchen: nie steiler als 10°
+    for s in &segs {
+        let dz = s.a.z - s.b.z;
+        let dxy = s.a.xy().dist(s.b.xy());
+        // (Absenken um 0,5 mm über der schon geräumten Ebene ist Luft)
+        if dz > 0.5 + 1e-6 && s.b.z < -1e-6 && s.a.z < -1e-6 {
+            assert!(dz / dxy.max(1e-9) <= (10.0f64).to_radians().tan() + 1e-3, "zu steil eingetaucht: {} mm auf {} mm", dz, dxy);
+        }
+    }
+}
+
+/// Arbeitsbereich: Hinweis wenn zu groß bzw. außerhalb – nichts wird blockiert
+#[test]
+fn work_area_check() {
+    let contours = vec![rect(0.0, 0.0, 100.0, 60.0)];
+    let mut o = Operation::new(OpKind::KonturAussen, 2, vec![0]);
+    o.depth = 5.0;
+    let p = Project { contours, ops: vec![o], tools: default_tools(), settings: Settings::default(), source_name: "t".into(), sketch: None, ..Default::default() };
+    let prog = generate(&p);
+    let (segs, _, _) = preview(&prog.moves, P3::new(0.0, 0.0, p.settings.safe_z));
+    let ok = WorkArea { enabled: true, x: 300.0, y: 200.0, z: 80.0, zero: None, ..WorkArea::default() };
+    assert!(check_area(&segs, &p, &ok).is_empty());
+    let small = WorkArea { enabled: true, x: 90.0, y: 200.0, z: 80.0, zero: None, ..WorkArea::default() };
+    let w = check_area(&segs, &p, &small);
+    assert!(w.len() == 1 && w[0].contains("in X"), "{:?}", w);
+    // Nullpunkt 20 mm vom linken Rand, Teil reicht mit Werkzeug bis X 103+ → bei 120 mm Weg rechts 3+ mm drüber
+    let placed = WorkArea { enabled: true, x: 120.0, y: 200.0, z: 80.0, zero: Some(P::new(20.0, 50.0)), ..WorkArea::default() };
+    let w = check_area(&segs, &p, &placed);
+    assert!(w.iter().any(|x| x.contains("rechts (X+)")), "{:?}", w);
+    assert!(!w.iter().any(|x| x.contains("links (X−)")), "{:?}", w);
+    let off = WorkArea { enabled: false, ..small };
+    assert!(check_area(&segs, &p, &off).is_empty());
+}
+
+/// Werkstück-Nullpunkt: Standard links vorne am Teil, umstellbar, Z0 oben oder unten
+#[test]
+fn zero_point_in_gcode() {
+    let contours = vec![rect(10.0, 20.0, 40.0, 30.0)];
+    let mut o = Operation::new(OpKind::KonturAussen, 2, vec![0]);
+    o.depth = 5.0;
+    let mut p = Project { contours, ops: vec![o], tools: default_tools(), settings: Settings::default(), source_name: "t".into(), sketch: None, ..Default::default() };
+    let range = |p: &Project| {
+        let prog = generate(p);
+        let (zp, dz) = p.zero_xyz();
+        let out = gcode::write(&shift_moves(&prog.moves, zp, dz), &p.settings, "t");
+        let parsed = gcode::parse(&out.files[0].1);
+        let mut r = (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY);
+        for s in parsed.segs.iter().filter(|s| !s.rapid) {
+            for q in [s.a, s.b] {
+                r = (r.0.min(q.x), r.1.max(q.x), r.2.min(q.y), r.3.max(q.y), r.4.min(q.z));
+            }
+        }
+        r
+    };
+    // Standard: links vorne → Bahn außen herum von −3 bis 43 bzw. −3 bis 33
+    let r = range(&p);
+    assert!((r.0 + 3.0).abs() < 0.01 && (r.1 - 43.0).abs() < 0.01 && (r.2 + 3.0).abs() < 0.01 && (r.3 - 33.0).abs() < 0.01, "{:?}", r);
+    assert!((r.4 + 5.0).abs() < 1e-6);
+    // rechts hinten
+    p.zero.pos = ZeroPos::RechtsHinten;
+    let r = range(&p);
+    assert!((r.0 + 43.0).abs() < 0.01 && (r.1 - 3.0).abs() < 0.01 && (r.3 - 3.0).abs() < 0.01, "{:?}", r);
+    // wie Zeichnung
+    p.zero.pos = ZeroPos::Zeichnung;
+    let r = range(&p);
+    assert!((r.0 - 7.0).abs() < 0.01 && (r.2 - 17.0).abs() < 0.01, "{:?}", r);
+    // Z0 unten: tiefster Punkt = 0
+    p.zero.bottom = true;
+    let r = range(&p);
+    assert!(r.4.abs() < 1e-6, "{:?}", r);
+    p.zero.thickness = 8.0;
+    let r = range(&p);
+    assert!((r.4 - 3.0).abs() < 1e-6, "{:?}", r);
+}
+
+/// Alle Frästeile als Estlcam-Programm: Vorgaben des Herstellers eingehalten und gleicher Fräsweg wie für grblHAL
+#[test]
+fn estlcam_output_valid_and_same_path() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Testdateien");
+    let mut n = 0;
+    for path in std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().map_or(false, |x| x == "fcam")) {
+        let p: Project = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let prog = generate(&p);
+        let mut s = p.settings.clone();
+        s.tool_change = ToolChangeMode::M6;
+        s.target = Target::GrblHal;
+        let a = gcode::write(&prog.moves, &s, "x");
+        s.target = Target::Estlcam;
+        let b = gcode::write(&prog.moves, &s, "x");
+        assert_eq!(b.files.len(), 1);
+        let bad = super::estlcam::check(&b.files[0].1);
+        assert!(bad.is_empty(), "{}: {:?}", path.display(), &bad[..bad.len().min(5)]);
+        let (pa, pb) = (gcode::parse(&a.files[0].1), gcode::parse(&b.files[0].1));
+        // gleiche Länge von Eilgang und Fräsweg, gleicher Endpunkt
+        let len = |segs: &Vec<PreviewSeg>, rapid: bool| segs.iter().filter(|q| q.rapid == rapid).map(|q| q.a.dist(q.b)).sum::<f64>();
+        for r in [false, true] {
+            let (la, lb) = (len(&pa.segs, r), len(&pb.segs, r));
+            assert!((la - lb).abs() < 0.002 * la.max(10.0), "{}: Eilgang {}: {} / {}", path.display(), r, la, lb);
+        }
+        let zmin = |segs: &Vec<PreviewSeg>| segs.iter().map(|q| q.b.z).fold(f64::INFINITY, f64::min);
+        assert!((zmin(&pa.segs) - zmin(&pb.segs)).abs() < 1e-3);
+        let (ea, eb) = (pa.segs.last().unwrap().b, pb.segs.last().unwrap().b);
+        assert!(ea.dist(eb) < 1e-3);
+        n += 1;
+    }
+    assert!(n >= 4);
+    // Lufttest-Datei ebenfalls
+    let t = std::fs::read_to_string(dir.join("estlcam_lufttest.nc")).unwrap();
+    assert!(super::estlcam::check(&t).is_empty(), "{:?}", super::estlcam::check(&t));
+    // Fehler werden erkannt
+    for bad in ["G4 P2", "G00 X1 G01 Y2", "X5 Y5", "M30", "G00 X0 Y0\nG02 X0 Y0 I5 J0", "G02 X1 Y1 R5"] {
+        assert!(!super::estlcam::check(bad).is_empty(), "{}", bad);
+    }
+}
+
+#[test]
+fn estlcam_find_and_numbering() {
+    let t = std::env::temp_dir().join(format!("chiply_est_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&t);
+    for d in ["Estlcam11", "Estlcam12", "Anderes"] {
+        std::fs::create_dir_all(t.join(d)).unwrap();
+    }
+    for f in ["Estlcam11/Estlcam11_CNC.exe", "Estlcam12/Estlcam12_CAM.exe", "Estlcam12/Estlcam12_CNC.exe", "Estlcam12/Uninstall.exe"] {
+        std::fs::write(t.join(f), "").unwrap();
+    }
+    assert!(super::estlcam::find_exe(&[t.clone()]).unwrap().ends_with("Estlcam12_CNC.exe"));
+    let a = super::estlcam::write_numbered(&t, "Teil: 1/2", "a").unwrap();
+    let b = super::estlcam::write_numbered(&t, "Teil: 1/2", "b").unwrap();
+    assert_ne!(a, b);
+    assert_eq!(std::fs::read_to_string(a).unwrap(), "a");
+    let _ = std::fs::remove_dir_all(&t);
+}

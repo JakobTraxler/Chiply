@@ -1,0 +1,51 @@
+# Baut bei jedem Push auf main eine neue Chiply.exe und legt sie als Release "build-<Nummer>" ab.
+# Chiply findet sie beim nächsten Start selbst.
+name: Windows-Build
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["docs/**", "README.md"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: windows-build
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: win-${{ hashFiles('Cargo.lock') }}
+
+      - name: Bauen und testen
+        env:
+          DREHCAM_BUILD: ${{ github.run_number }}
+        run: cargo test --release --locked
+
+      - name: Chiply.exe
+        env:
+          DREHCAM_BUILD: ${{ github.run_number }}
+        run: |
+          cargo build --release --locked
+          Copy-Item target/release/drehcam.exe Chiply.exe
+
+      - name: Release anlegen
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TEXT: ${{ github.event.head_commit.message }}
+        run: |
+          Set-Content -Path notizen.md -Value "$env:TEXT" -Encoding utf8
+          gh release create "build-${{ github.run_number }}" Chiply.exe --title "Chiply Build ${{ github.run_number }}" --notes-file notizen.md --target ${{ github.sha }} --latest

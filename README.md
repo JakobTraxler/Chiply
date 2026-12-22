@@ -1,0 +1,55 @@
+<p align="center"><img src="assets/chiply_icon.png" width="110" alt="Chiply"></p>
+<h1 align="center">Chiply</h1>
+<p align="center">Einfaches CAM-Programm für CNC-Drehmaschinen und CNC-Fräsen<br>
+<b><a href="https://github.com/JakobTraxler/Chiply/releases/latest/download/Chiply.exe">⬇ Chiply.exe für Windows herunterladen</a></b></p>
+
+![Drehen: Schruppen außen](docs/bilder/drehen.png)
+
+Teil laden, Bearbeitungen anklicken, Programm speichern. Chiply erzeugt aus STEP, DXF oder einer eigenen Skizze fertigen G-Code, fürs Drehen (grblHAL) und fürs Fräsen (grblHAL oder Estlcam als Steuerung). Die Oberfläche ist auf Deutsch.
+
+## Drehen
+
+- **STEP laden:** Drehachse und Halbprofil werden erkannt. Auch DXF oder eine eigene bemaßte Skizze.
+- **Bearbeitungen:** Plandrehen, Schruppen und Schlichten außen/innen, Einstechen, Abstechen, Bohren, Gewinde außen/innen, Freistiche nach DIN 76.
+- **Schruppen mit dem Stechmeißel:** sticht die ganze Kontur bis aufs Aufmaß und fährt danach die Stufen ab.
+- **Zustellung und Durchgänge** rechnen sich gegenseitig um.
+- **Zwei Aufspannungen**, Dreibackenfutter in der Zeichnung, Ausspannung per Ziehen.
+- **Werkzeuge maßstäblich** nach ISO-Bezeichnung (z. B. CNMG 120408) mit Schnittwerten je Werkstoff.
+- Was ein Meißel nicht erreicht, wird rot markiert.
+
+| Stechschruppen, heller Modus | Gewinde mit bemaßter Skizze |
+|---|---|
+| ![Schruppen mit dem Stechmeißel](docs/bilder/stechschruppen_hell.png) | ![Gewinde](docs/bilder/gewinde.png) |
+| **Simulation mit Materialabtrag** | **Werkzeugliste** |
+| ![Simulation](docs/bilder/simulation.png) | ![Werkzeuge](docs/bilder/werkzeuge.png) |
+
+## Fräsen
+
+- Konturen außen/innen mit Haltestegen, Taschen mit Inseln, Restecken räumen, Gravuren und Schriften, Fasen
+- Bohren, Kreistaschen, Gewindefräsen
+- 2D- und 3D-Ansicht, Simulation
+- Übergabe an Estlcam CNC mit einem Knopf (noch in Erprobung)
+
+![Fräsen in 3D](docs/bilder/fraesen_3d.png)
+
+Die Fräsen-Seite bekommt als Nächstes dieselbe neue Oberfläche wie das Drehen.
+
+## Installieren
+
+1. [Chiply.exe](https://github.com/JakobTraxler/Chiply/releases/latest/download/Chiply.exe) herunterladen und in einen eigenen Ordner legen, z. B. `Dokumente\Chiply`.
+2. Starten. Eine Installation ist nicht nötig. Windows warnt beim ersten Mal, weil die Datei nicht signiert ist: „Weitere Informationen“ > „Trotzdem ausführen“.
+3. Zum Ausprobieren gibt es fertige Projekte im Ordner [`Testdateien`](Testdateien).
+
+**Updates:** Chiply sucht beim Start nach einer neuen Version und fragt, bevor es sie installiert.
+
+Voraussetzung: Windows 10 oder 11, 64 Bit. Bleibt das Fenster weiß, in Einstellungen > Aussehen den anderen Grafikweg wählen oder die Umgebungsvariable `CHIPLY_GRAFIK` setzen.
+
+## Wichtig
+
+> Chiply ist ein privates Projekt in Entwicklung. Prüfe jedes Programm in der Simulation und fahre es zuerst ohne Werkstück oder mit kleinem Vorschub. Benutzung auf eigene Gefahr.
+
+Gewindedrehen braucht grblHAL mit Spindel-Encoder (G33). Chiply gehört nicht zu Estlcam.
+
+## Selbst bauen
+
+[Rust](https://rustup.rs) und die Visual Studio Build Tools (C++) installieren, dann `build.bat` starten. Mehr dazu und zu allen Funktionen in der [ausführlichen Anleitung](docs/Anleitung.md).

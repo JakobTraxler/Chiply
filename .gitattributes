@@ -1,0 +1,11 @@
+* text=auto
+*.bat text eol=crlf
+Cargo.lock text eol=lf
+*.res binary
+*.rgba binary
+*.ico binary
+*.png binary
+*.nc -text
+*.step -text
+*.stp -text
+*.dxf -text

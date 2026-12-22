@@ -1,0 +1,28 @@
+[package]
+name = "drehcam"
+version = "0.4.0"
+edition = "2021"
+description = "Chiply - CAM fuer CNC-Drehmaschinen (grblHAL) und CNC-Fraesen"
+
+[dependencies]
+eframe = { version = "0.33", default-features = false, features = ["glow", "wgpu", "default_fonts"] }
+egui = "0.33"
+rfd = "0.15"
+serialport = { version = "4", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Zeichenweg DirectX 12 / Vulkan (wgpu) unter Windows – die Backends müssen ausdrücklich an sein
+[target.'cfg(windows)'.dependencies]
+wgpu = { version = "27", default-features = false, features = ["std", "parking_lot", "dx12", "vulkan", "wgsl"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+eframe = { version = "0.33", default-features = false, features = ["glow", "wgpu", "default_fonts", "x11", "wayland"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
+
+[profile.dev.package."*"]
+opt-level = 2

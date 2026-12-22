@@ -1,0 +1,92 @@
+SpanCAM – Beispielteile zum Testen
+==================================
+
+Alle Teile mit Datei > Öffnen laden (.dcam = Drehen, .fcam = Fräsen).
+Die Programme sind fertig eingerichtet und ohne Fehler berechnet.
+Einfach Schritte ändern, neue hinzufügen, simulieren und G-Code speichern.
+
+
+DREHEN
+------
+
+drehteil_komplett.dcam        Baustahl, Ø50, 2 Aufspannungen
+  Alle Dreh-Schritte: Plandrehen, Schruppen/Schlichten außen und innen,
+  Freistich DIN 76, Gewinde M24×1,5 außen, Einstich von Hand, Zentrieren,
+  Bohren (Tiefe automatisch), Pause, Abstechen (ausgeschaltet),
+  Innengewinde M16×1,5 von der anderen Seite.
+
+drehteil_griff.dcam           Aluminium, Ø32, 1 Aufspannung + Abstechen
+  Kugelkopf aus zwei Bögen R15, Taille als Hohlradius R14, Rändelzone mit
+  Pause, Absatz mit Rundung. Schlichten mit konstanter Schnittgeschwindigkeit
+  (G96). Einstechen automatisch für die Taille. Testet Bögen in der Skizze,
+  nicht erreichbare Bereiche und Drehzahl-Grenze der Maschine.
+
+drehteil_flanschbuchse.dcam   Edelstahl, Rohr Ø85 × Ø20, 2 Aufspannungen
+  Teil aus Rohr (Innen-Ø im Rohteil), geschlossene Kontur ohne Achse,
+  Flansch Ø80, Hohlkehle R1, O-Ring-Nut 3,2 breit (mehrfach gestochen),
+  Innenstufen von beiden Seiten, Innen-Freistich und Innengewinde M30×1,5,
+  „Kanten brechen“ 0,3 mm.
+
+drehteil_stechschruppen.dcam  Aluminium, Ø32, 1 Aufspannung
+  Kugelgriff, komplett mit dem Stechmeißel 3 mm geschruppt (Einstiche mit
+  Rückzug, Stufen abfahren, Aufmaß 0,3), danach mit VCMT geschlichtet.
+  Hinter dem Bund bleibt Material rot markiert stehen, dort kommt der
+  Schlichtmeißel nicht hin.
+
+drehteil_gewindespindel.dcam  Vergütungsstahl, Ø32, 2 Aufspannungen
+  M20×1,5 LINKSgewinde mit Freistich, Lagersitz Ø25, Kegel 1:5, Bund,
+  zweigängiges Gewinde M24×3 (Steigung 6) mit Auslaufnut als Einstich.
+  Testet Linksgewinde, mehrgängiges Gewinde, Z-Achsen-Grenze beim Gewinde.
+
+drehteil_duese.dcam           Messing, Ø30, 1 Aufspannung + Abstechen
+  Außenkegel, Hohlkehle R5, Innenkegel, Durchgangsbohrung Ø6.
+  Zwei Bohrer (Ø10 mit automatischer Tiefe im Innenkegel, Ø6 durch),
+  zusätzliche kleine Bohrstange (T10) in der Werkzeugliste.
+
+
+FRÄSEN
+------
+
+fraesteil_komplett.fcam (+ .dxf)       Platte 120 × 80 × 10
+  Alle Fräs-Bearbeitungen: Kontur außen mit Haltestegen, Tasche mit Insel,
+  Ringnut um einen Zapfen, Langloch, Helix-Bohrung Ø20, Bohren,
+  Gewindefräsen innen und außen, Gravur (geschlossen und offen).
+
+fraesteil_halter_skizze.fcam           Winkelhalter 100 × 60 × 8
+  Komplett in der FRÄS-SKIZZE gezeichnet und bemaßt: „Skizze“ anklicken,
+  Maße ändern, „Skizze übernehmen“ – die Bearbeitungen bleiben erhalten.
+  L-Form mit Rundungen (auch innen), Tasche mit Rundungen und Fase,
+  Langloch aus Bögen, Kreise Ø6,6 und Ø22, offener Linienzug als Gravur.
+
+fraesteil_gehaeusedeckel.fcam (+ .dxf) Deckel 160 × 100 × 12
+  DXF aus einzelnen LINE- und ARC-Elementen (wie aus einem CAD-Programm).
+  Tasche mit zwei Inseln (rund und eckig), durchgehendes Fenster IN der
+  Insel, 6 × M8 (bohren + Gewinde fräsen), Schriftzug „SPANCAM“ graviert,
+  Außenkontur mit 6 Haltestegen.
+
+fraesteil_zahnscheibe.fcam (+ .dxf)    Zahnscheibe Ø120 × 10
+  Zahnkontur mit 24 Zähnen (enge Lücken, Fräser Ø3), Mittelbohrung mit
+  Passfedernut, Ringnut, Lochkreis 6 × Ø10 (Helix) und 6 × Ø5 (Bohren).
+  Gut zum Testen von „Gleiche Kreise“ und Rahmen-Auswahl.
+
+fraesteil_strategien.fcam     Kopie des Gehäusedeckels mit den Estlcam-Optionen
+  Tasche mit Räumstrategie „Zeilen (Zick-Zack)“ unter 30°, Helix-Eintauchen,
+  Schlichtbahn und freigestellten Innenecken. Außenkontur mit Wirbelfräsen
+  (trochoidal) in voller Tiefe, Schlichtbahn, dreieckigen 3D-Haltestegen
+  und gesetztem Startpunkt (links in der Mitte).
+
+Weitere Dateien: welle.step / buchse.stp / onshape_spline.step (STEP-Import),
+welle_profil.dxf, estlcam_lufttest.nc (G-Code-Test in der Luft für Estlcam).
+
+Neu (22.12.2026)
+----------------
+drehteil_schlichten_achsparallel.dcam
+    Düse mit „Schlichten außen“ → Materialabtrag „Stufen parallel zur Achse“
+    (max. Schnitttiefe 0,8 mm). Im Schritt-Dialog lässt sich zwischen
+    „parallel Kontur“, „parallel Achse“ und „nur Kontur“ umschalten –
+    die Simulation zeigt den Unterschied.
+
+Zum Ausprobieren der neuen Oberfläche:
+  * Werkzeugliste → Drehwerkzeuge → „📦 ISO-Katalog“ → z. B. „DCMT 11T304“ anklicken
+  * Skizze → „Neue Drehteil-Skizze“ → zeichnen → „In CAM übernehmen“
+  * Einstellungen → Sicherung → „Sicherung erstellen…“
