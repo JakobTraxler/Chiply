@@ -181,16 +181,22 @@ pub fn download(st: Shared, rel: Release, s: UpdateSettings) {
     });
 }
 
+/// Laufende Datei umbenennen und die neue an ihre Stelle legen
+fn swap(exe: &std::path::Path, new: &std::path::Path) -> Result<(), String> {
+    let old = exe.with_extension("old.exe");
+    let _ = std::fs::remove_file(&old);
+    std::fs::rename(exe, &old).map_err(|e| format!("Konnte das laufende Programm nicht umbenennen: {}", e))?;
+    if let Err(e) = std::fs::rename(new, exe) {
+        let _ = std::fs::rename(&old, exe);
+        return Err(format!("Konnte die neue Version nicht einsetzen: {}", e));
+    }
+    Ok(())
+}
+
 /// Laufende exe gegen die neue tauschen und neu starten. Gibt Ok zurück, wenn das Programm sich beenden soll.
 pub fn install_and_restart(new: &PathBuf) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let old = exe.with_extension("old.exe");
-    let _ = std::fs::remove_file(&old);
-    std::fs::rename(&exe, &old).map_err(|e| format!("Konnte das laufende Programm nicht umbenennen: {}", e))?;
-    if let Err(e) = std::fs::rename(new, &exe) {
-        let _ = std::fs::rename(&old, &exe);
-        return Err(format!("Konnte die neue Version nicht einsetzen: {}", e));
-    }
+    swap(&exe, new)?;
     Command::new(&exe).spawn().map_err(|e| format!("Neustart fehlgeschlagen: {}", e))?;
     Ok(())
 }
@@ -212,4 +218,45 @@ fn release_answer_and_old_settings() {
     assert_eq!((old.repo.as_str(), old.token.as_str()), (REPO, ""));
     let own = UpdateSettings { repo: "wer/anders".into(), token: String::new(), auto_check: false }.migrated();
     assert_eq!(own.repo, "wer/anders");
+}
+
+/// Echter Durchlauf gegen GitHub: neueste Version suchen und herunterladen (braucht Internet, deshalb nur auf Wunsch)
+#[test]
+#[ignore]
+fn live_check_and_download() {
+    let st = Shared::default();
+    let wait = |st: &Shared| loop {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let s = st.lock().unwrap().clone();
+        if !matches!(s, State::Checking | State::Downloading) {
+            return s;
+        }
+    };
+    check(st.clone(), UpdateSettings::default());
+    let State::Available(rel) = wait(&st) else { panic!("{:?}", st.lock().unwrap()) };
+    println!("Build {} mit {} Bytes", rel.build, rel.size);
+    download(st.clone(), rel, UpdateSettings::default());
+    let State::Ready(p) = wait(&st) else { panic!("{:?}", st.lock().unwrap()) };
+    println!("geladen: {} Bytes", std::fs::metadata(&p).unwrap().len());
+    let _ = std::fs::remove_file(p);
+}
+
+/// Windows: ein laufendes Programm lässt sich austauschen, die alte Datei bleibt als *.old.exe liegen
+#[cfg(windows)]
+#[test]
+fn swap_running_program() {
+    let dir = std::env::temp_dir().join(format!("chiply_swap_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (exe, new) = (dir.join("Chiply.exe"), dir.join("Chiply.new.exe"));
+    std::fs::copy("C:\\Windows\\System32\\ping.exe", &exe).unwrap();
+    std::fs::write(&new, b"MZ neu").unwrap();
+    let mut run = Command::new(&exe).args(["-n", "20", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert!(run.try_wait().unwrap().is_none(), "Probe läuft nicht");
+    swap(&exe, &new).unwrap();
+    assert_eq!(std::fs::read(&exe).unwrap(), b"MZ neu");
+    assert!(dir.join("Chiply.old.exe").exists() && !new.exists());
+    let _ = run.kill();
+    let _ = run.wait();
+    let _ = std::fs::remove_dir_all(&dir);
 }

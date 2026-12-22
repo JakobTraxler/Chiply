@@ -20,7 +20,7 @@ mod sketch;
 mod step;
 mod theme;
 mod view3d;
-#[cfg(not(test))]
+#[cfg_attr(test, allow(dead_code))]
 mod update;
 #[cfg(test)]
 mod tests;
