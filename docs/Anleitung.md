@@ -2,6 +2,17 @@
 
 CAM-Programm für die eigene CNC-Drehmaschine (grblHAL) und Fräse (grblHAL oder Estlcam als Sender).
 
+## Neu in Version 0.7 (24.12.2026)
+
+Fräsen: Ablauf wie in Estlcam.
+
+* **Ablauf:** 1. Werkzeug in der Tabelle anklicken. 2. Links die Funktion wählen (Außen, Innen, Tasche, Bohren …). 3. Unten rechts Tiefe und Werte einstellen. 4. Konturen anklicken oder mit einem Rahmen aufziehen. Das gewählte Werkzeug bleibt für alles Weitere aktiv, die Werte gelten auch für die nächste Bearbeitung dieser Art.
+* **Mehrere Konturen auf einmal** geht bei jeder Funktion. Alles zusammen ist eine Bearbeitung. **„Einzeln aufteilen“** macht daraus eine Bearbeitung je Kontur, z. B. wenn ein Loch tiefer werden soll.
+* **Anderes Werkzeug wählen:** Direkt nach dem Anlegen beginnt damit die nächste Bearbeitung. Ist eine Bearbeitung angeklickt, bekommt sie das neue Werkzeug.
+* **Inseln nur, wenn du sie willst:** Eine Tasche räumt alles innerhalb der Kontur aus. Mit **„Insel“** bleiben die Konturen stehen, die du danach anklickst (grün), und alle inneren Konturen, die eine Bearbeitung „Außen“ haben. „Tasche“ und „Insel“ lassen sich wie in Estlcam auch bei „Innen“ einschalten.
+* **Starttiefe** (früher „Oberfläche Z“): Ebene, auf der eine Bearbeitung beginnt. 0 = Oberkante Werkstück, 5 = Grund einer 5 mm tiefen Tasche. Die Tiefe zählt ab dort. Wird an der Stelle vorher keine Tasche so tief geräumt, kommt ein Hinweis.
+* Projekte aus älteren Versionen behalten ihre Inseln.
+
 ## Neu in Version 0.6 (24.12.2026)
 
 Fräsen: Funktionen, die es bisher nur in Estlcam gab.
@@ -317,7 +328,7 @@ Projekte bleiben getrennt: `.dcam` für Drehen, `.fcam` für Fräsen. Eine `.fca
 - Drehen: Das Teil wird als Rotationskörper mit Futter und Backen gezeigt, die Werkzeugwege liegen in der senkrechten Mittelebene. „Halbschnitt“ schneidet die vordere Hälfte weg, dann sind Bohrungen und Innenkonturen sichtbar. Die Simulation läuft auch in 3D (grau = Fertigteil, braun = Restmaterial).
 - Fräsen: Das Werkstück wird so gezeigt, wie es nach allen Bearbeitungen aussieht, schon beim Programmieren. „Bahnen“ blendet die Fräsbahnen ein oder aus.
 
-**Taschen mit Inseln:** Wählst du eine Tasche zusammen mit Konturen, die darin liegen, gelten diese als Inseln und werden umfahren. Eine Kontur in einer Insel ist wieder Tasche.
+**Taschen mit Inseln:** Bei der Tasche „Insel“ einschalten und die Konturen anklicken, die stehen bleiben sollen. Ohne „Insel“ wird alles innerhalb der Kontur ausgeräumt.
 
 **Beispielteile:** Im Ordner `Testdateien` liegen mehrere Dreh- und Frästeile zum Testen. Was jedes Teil prüft, steht in `Testdateien/LIESMICH.txt`.
 

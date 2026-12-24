@@ -520,6 +520,7 @@ impl App {
             match std::fs::read_to_string(&p).map_err(|e| e.to_string()).and_then(|s| serde_json::from_str::<Project>(&s).map_err(|e| e.to_string())) {
                 Ok(mut pr) => {
                     analyze_nesting(&mut pr.contours);
+                    fix_islands(&mut pr);
                     self.project = pr;
                     self.sel.clear();
                     self.sel_op = None;
@@ -765,38 +766,13 @@ impl App {
         if contours.is_empty() {
             return;
         }
-        let want = match kind {
-            OpKind::Bohren => ToolKind::Bohrer,
-            OpKind::GewindeInnen | OpKind::GewindeAussen => ToolKind::Gewindefraeser,
-            OpKind::AufLinie | OpKind::VCarve => ToolKind::Gravierstichel,
-            OpKind::Fase => ToolKind::Fasenfraeser,
-            _ => ToolKind::Schaftfraeser,
-        };
-        let tool_id = self
-            .project
-            .tools
-            .iter()
-            .find(|t| t.kind == want)
-            .or_else(|| self.project.tools.iter().find(|t| kind == OpKind::Fase && t.kind == ToolKind::Gravierstichel))
-            .or_else(|| self.project.tools.iter().find(|t| t.kind == ToolKind::Schaftfraeser))
-            .or(self.project.tools.first())
-            .map(|t| t.id)
-            .unwrap_or(1);
-        // passende Größe: Bohrer nach dem Loch, Fräser kleiner als das Loch
-        let hole = contours.iter().filter_map(|&i| self.project.contours[i].circle.map(|c| 2.0 * c.1)).fold(f64::INFINITY, f64::min);
-        let tool_id = match kind {
-            OpKind::Bohren if hole.is_finite() => self.project.tools.iter().filter(|t| t.kind == ToolKind::Bohrer && t.diameter <= hole + 0.05).max_by(|a, b| a.diameter.partial_cmp(&b.diameter).unwrap()).map_or(tool_id, |t| t.id),
-            OpKind::Kreistasche | OpKind::KonturInnen | OpKind::Tasche if hole.is_finite() && self.project.tool(tool_id).map_or(false, |t| t.diameter >= hole) => self.project.tools.iter().filter(|t| t.kind.is_endmill() && t.diameter < hole).max_by(|a, b| a.diameter.partial_cmp(&b.diameter).unwrap()).map_or(tool_id, |t| t.id),
-            _ => tool_id,
-        };
-        let mut op = Operation::new(kind, tool_id, contours.clone());
-        // Kontur-Art passend vorschlagen
-        if matches!(kind, OpKind::KonturAussen) {
-            op.tabs = true;
-        }
+        // Werte wie vor dem Klicken eingestellt (Karte unten rechts), Werkzeug = das in der Tabelle gewählte
+        let mut op = self.mu.neu.take().filter(|o| o.kind == kind).unwrap_or_else(|| self.draft(kind));
+        op.contours = contours.clone();
         if kind.is_thread() {
-            if let Some((_, r)) = self.project.contours[contours[0]].circle {
-                if let Some(t) = thread::guess(2.0 * r, kind == OpKind::GewindeInnen) {
+            // Größe nach dem Loch vorschlagen, wenn vorher keine gewählt wurde
+            if self.mu.neu_thr.take().map_or(true, |t| t == op.thread.standard) {
+                if let Some(t) = self.project.contours[contours[0]].circle.and_then(|(_, r)| thread::guess(2.0 * r, kind == OpKind::GewindeInnen)) {
                     op.thread.standard = t.name.to_string();
                     op.thread.major = t.major;
                     op.thread.pitch = t.pitch;
@@ -1475,12 +1451,15 @@ impl App {
             }
         }
         let op_sel_contours: BTreeSet<usize> = self.sel_op.and_then(|i| self.project.ops.get(i)).map(|o| o.contours.iter().copied().collect()).unwrap_or_default();
+        let isl: Vec<usize> = self.sel_op.and_then(|i| self.project.ops.get(i)).filter(|o| o.kind == OpKind::Tasche && o.insel == Some(true)).map(|o| pocket_areas(&self.project, o).into_iter().flat_map(|a| a.1).collect()).unwrap_or_default();
         for (i, c) in self.project.contours.iter().enumerate() {
             let mut pts: Vec<Pos2> = c.pts.iter().map(|p| v.to_screen(rect, p.x, p.y, 0.0)).collect();
             if c.closed {
                 pts.push(pts[0]);
             }
-            let (w, col) = if self.sel.contains(&i) {
+            let (w, col) = if isl.contains(&i) {
+                (3.0f32, Color32::from_rgb(70, 215, 110))
+            } else if self.sel.contains(&i) {
                 (3.0f32, ORANGE)
             } else if op_sel_contours.contains(&i) {
                 (2.5f32, Color32::WHITE)
@@ -1616,6 +1595,7 @@ impl App {
         analyze_nesting(&mut cs);
         for op in self.project.ops.iter_mut() {
             op.contours = op.contours.iter().filter_map(|&k| map.get(k).copied().flatten()).collect();
+            op.islands = op.islands.iter().filter_map(|&k| map.get(k).copied().flatten()).collect();
         }
         let n_new = cs.len() - first_new;
         self.project.contours = cs;
@@ -1815,7 +1795,9 @@ impl App {
                 }
             });
             ui.end_row();
-            num(ui, "Oberfläche Z", &mut op.z_top, 0.1, -500.0..=500.0, " mm");
+            let mut st = -op.z_top;
+            num(ui, "Starttiefe", &mut st, 0.1, -500.0..=500.0, " mm");
+            op.z_top = if st == 0.0 { 0.0 } else { -st };
             let depth_label = match op.kind {
                 OpKind::GewindeInnen | OpKind::GewindeAussen => "Gewindelänge",
                 _ => "Tiefe",
@@ -3226,7 +3208,7 @@ impl eframe::App for App {
 
 const HELP: &str = "ABLAUF\n\
 1. DXF oder SVG laden (unten links „Laden“ oder ins Fenster ziehen). Maßeinheit mm, Zeichnungsnullpunkt = Werkstücknullpunkt.\n\
-2. Links eine Funktion wählen, z. B. Bohren.\n\
+2. Oben rechts das Werkzeug wählen, links die Funktion (Außen, Innen, Tasche, Bohren …), unten rechts die Tiefe.\n\
 3. Konturen anklicken oder mit einem Rahmen aufziehen – alles gehört zur selben Bearbeitung. Rechts Werkzeug, Tiefe usw. einstellen.\n\
 4. Reihenfolge unten durch Ziehen festlegen oder „Laufweg optimieren“ drücken. „G-Code speichern“ oder „An Maschine“.\n\n\
 Z-NULL: Z = 0 ist die Werkstückoberfläche, Tiefen werden positiv eingegeben.\n\n\
@@ -3251,8 +3233,8 @@ fn op_icon(k: OpKind) -> Icon {
 
 fn short_label(k: OpKind) -> &'static str {
     match k {
-        OpKind::KonturAussen => "Kontur außen",
-        OpKind::KonturInnen => "Kontur innen",
+        OpKind::KonturAussen => "Außen",
+        OpKind::KonturInnen => "Innen",
         OpKind::AufLinie => "Gravur / Linie",
         OpKind::Tasche => "Tasche",
         OpKind::Bohren => "Bohren",

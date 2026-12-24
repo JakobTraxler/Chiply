@@ -12,7 +12,6 @@ use egui::{Align2, Area, FontId, Id, Order, Ui};
 /// Gruppe mit mehreren Funktionen (klappt neben der Spalte auf)
 #[derive(PartialEq, Clone, Copy, Debug)]
 pub(super) enum Fly {
-    Ausschnitt,
     Gravur,
     Loch,
     Gewinde,
@@ -24,12 +23,21 @@ pub(super) struct Pick {
     pub kind: OpKind,
     /// Bearbeitung, zu der die Klicks gehören (None = der erste Klick legt sie an)
     pub op: Option<usize>,
+    /// Klicks bestimmen die Inseln der Tasche
+    pub insel: bool,
+    /// eben mit der Funktion angelegt: ein anderes Werkzeug beginnt die nächste Bearbeitung
+    pub frisch: bool,
 }
 
 pub(super) struct MillUi {
     fly: Option<Fly>,
     pub pick: Option<Pick>,
     clip: Option<Operation>,
+    /// Einstellungen für die nächste Bearbeitung (vor dem Anklicken der Konturen)
+    pub neu: Option<Operation>,
+    pub neu_thr: Option<String>,
+    /// zuletzt benutzte Werte je Art
+    last: Vec<Operation>,
     act_tool: Option<u32>,
     table_open: bool,
     pub tool_win: bool,
@@ -84,7 +92,7 @@ fn vorlagen_file() -> Option<PathBuf> {
 
 impl Default for MillUi {
     fn default() -> Self {
-        MillUi { fly: None, pick: None, clip: None, act_tool: None, table_open: true, tool_win: false, adv: false, msg_open: false, tools_dirty: false, cursor: None, way: None, text: None, font_find: String::new(), arrange: false, grab: None, arr: Arr::default(), vorl: None }
+        MillUi { fly: None, pick: None, clip: None, neu: None, neu_thr: None, last: Vec::new(), act_tool: None, table_open: true, tool_win: false, adv: false, msg_open: false, tools_dirty: false, cursor: None, way: None, text: None, font_find: String::new(), arrange: false, grab: None, arr: Arr::default(), vorl: None }
     }
 }
 
@@ -145,7 +153,7 @@ impl App {
 
     fn functions(&mut self, ctx: &egui::Context, rect: Rect) {
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.mu.pick = None;
+            self.finish_pick();
             self.mu.fly = None;
         }
         #[derive(Clone, Copy, PartialEq)]
@@ -156,9 +164,10 @@ impl App {
             Null,
             Sim,
         }
-        let list: [(F, Icon, &str, &str); 9] = [
+        let list: [(F, Icon, &str, &str); 10] = [
             (F::Wahl, Icon::Select, "Auswählen", "Konturen und Bearbeitungen anklicken. Strg+Klick wählt mehrere, Rahmen aufziehen wählt alles darin. Esc führt immer hierher zurück."),
-            (F::Fly(Fly::Ausschnitt), Icon::MillOut, "Ausschnitt", "Entlang einer Kontur ausschneiden – außen herum oder innen"),
+            (F::Op(OpKind::KonturAussen), Icon::MillOut, "Außen", OpKind::KonturAussen.help()),
+            (F::Op(OpKind::KonturInnen), Icon::MillIn, "Innen", OpKind::KonturInnen.help()),
             (F::Op(OpKind::Tasche), Icon::Pocket, "Tasche", OpKind::Tasche.help()),
             (F::Fly(Fly::Loch), Icon::DrillTop, "Bohren", "Löcher bohren oder als Kreistasche fräsen"),
             (F::Fly(Fly::Gravur), Icon::Engrave, "Gravur", "Auf der Linie gravieren oder V-Carving für Schriften und Verzierungen"),
@@ -178,7 +187,6 @@ impl App {
         };
         fn subs(g: Fly) -> Vec<(Icon, &'static str, OpKind)> {
             match g {
-                Fly::Ausschnitt => vec![(Icon::MillOut, "Außen", OpKind::KonturAussen), (Icon::MillIn, "Innen", OpKind::KonturInnen)],
                 Fly::Gravur => vec![(Icon::Engrave, "Auf Linie", OpKind::AufLinie), (Icon::VCarve, "V-Carving", OpKind::VCarve)],
                 Fly::Loch => vec![(Icon::DrillTop, "Bohren", OpKind::Bohren), (Icon::CirclePocket, "Kreistasche", OpKind::Kreistasche)],
                 Fly::Gewinde => vec![(Icon::ThreadMillIn, "Innen", OpKind::GewindeInnen), (Icon::ThreadMillOut, "Außen", OpKind::GewindeAussen)],
@@ -247,29 +255,69 @@ impl App {
         let from_op = self.sel_op.and_then(|i| self.project.ops.get(i)).map_or(false, |o| o.contours.iter().copied().collect::<BTreeSet<_>>() == self.sel);
         if !ok.is_empty() && !from_op {
             self.sel = ok;
+            self.mu.neu = None;
             self.add_op(k);
-            self.apply_act_tool();
         } else {
             self.sel.clear();
             self.sel_op = None;
-            self.mu.pick = Some(Pick { kind: k, op: None });
+            let d = self.draft(k);
+            self.mu.neu_thr = Some(d.thread.standard.clone());
+            self.mu.neu = Some(d);
+            self.mu.pick = Some(Pick { kind: k, op: None, insel: false, frisch: false });
         }
     }
 
-    /// in der Tabelle vorgewähltes Werkzeug für den neuen Schritt nehmen, wenn es passt
-    fn apply_act_tool(&mut self) {
-        let Some(t) = self.mu.act_tool.and_then(|id| self.project.tool(id)).cloned() else { return };
-        if let Some(o) = self.sel_op.and_then(|i| self.project.ops.get_mut(i)) {
-            if tool_ok(o.kind, &t) {
-                o.tool_id = t.id;
+    /// Das in der Tabelle gewählte Werkzeug: gilt für alles, was neu angelegt wird
+    fn cur_tool(&self) -> u32 {
+        self.mu.act_tool.filter(|id| self.project.tool(*id).is_some()).or(self.project.tools.first().map(|t| t.id)).unwrap_or(1)
+    }
+
+    /// Einstellungen für eine neue Bearbeitung: zuletzt benutzte Werte dieser Art, gewähltes Werkzeug
+    pub(super) fn draft(&self, k: OpKind) -> Operation {
+        let mut o = match self.mu.last.iter().find(|o| o.kind == k).or(self.project.ops.iter().rev().find(|o| o.kind == k)) {
+            Some(l) => l.clone(),
+            None => {
+                let mut o = Operation::new(k, 1, vec![]);
+                o.tabs = k == OpKind::KonturAussen;
+                o
             }
-        }
-        self.mu.act_tool = None;
+        };
+        o.name = k.label().into();
+        o.tool_id = self.cur_tool();
+        o.contours.clear();
+        o.islands.clear();
+        o.start_pt = None;
+        o.enabled = true;
+        o.z_top = 0.0;
+        o.insel = Some(false);
+        // eigene Zustellung und Restmaterial gehören zum alten Werkzeug
+        o.stepdown = 0.0;
+        o.rest_tool = 0;
+        o
     }
 
     /// Konturen zur aktiven Funktion dazunehmen (sind alle schon dabei: wegnehmen)
     pub(super) fn pick_contours(&mut self, ids: &[usize]) {
         let Some(pk) = self.mu.pick else { return };
+        if pk.insel {
+            let Some(oi) = pk.op.filter(|&i| i < self.project.ops.len()) else { return };
+            let ins: Vec<usize> = ids.iter().copied().filter(|&i| self.project.contours[i].closed && self.project.ops[oi].contours.iter().any(|&o| is_inside(&self.project, i, o))).collect();
+            if ins.is_empty() {
+                self.status = "Insel: geschlossene Konturen anklicken, die innerhalb der Tasche liegen".into();
+                return;
+            }
+            let op = &mut self.project.ops[oi];
+            if ins.iter().all(|i| op.islands.contains(i)) {
+                op.islands.retain(|i| !ins.contains(i));
+            } else {
+                for i in ins {
+                    if !op.islands.contains(&i) {
+                        op.islands.push(i);
+                    }
+                }
+            }
+            return;
+        }
         let ids: Vec<usize> = ids.iter().copied().filter(|&i| self.project.contours.get(i).map_or(false, |c| fits(pk.kind, c))).collect();
         if ids.is_empty() {
             self.status = format!("Für „{}“ {} wählen", pk.kind.label(), if matches!(pk.kind, OpKind::Bohren | OpKind::Kreistasche | OpKind::GewindeInnen | OpKind::GewindeAussen) { "Kreise" } else { "geschlossene Konturen" });
@@ -279,8 +327,7 @@ impl App {
             None => {
                 self.sel = ids.into_iter().collect();
                 self.add_op(pk.kind);
-                self.apply_act_tool();
-                self.mu.pick = Some(Pick { kind: pk.kind, op: self.sel_op });
+                self.mu.pick = Some(Pick { kind: pk.kind, op: self.sel_op, insel: false, frisch: true });
             }
             Some(oi) => {
                 let op = &mut self.project.ops[oi];
@@ -300,7 +347,7 @@ impl App {
     }
 
     fn same_circles(&mut self, all: bool) {
-        let Some(pk) = self.mu.pick.or(self.sel_op.and_then(|i| self.project.ops.get(i).map(|o| Pick { kind: o.kind, op: Some(i) }))) else { return };
+        let Some(pk) = self.mu.pick.or(self.sel_op.and_then(|i| self.project.ops.get(i).map(|o| Pick { kind: o.kind, op: Some(i), insel: false, frisch: false }))) else { return };
         let have: Vec<usize> = pk.op.and_then(|i| self.project.ops.get(i)).map(|o| o.contours.clone()).unwrap_or_default();
         let dias: Vec<f64> = have.iter().filter_map(|&i| self.project.contours[i].circle.map(|c| c.1)).collect();
         let ids: Vec<usize> = self.project.contours.iter().enumerate().filter(|(i, c)| !have.contains(i) && fits(pk.kind, c) && (all || c.circle.map_or(false, |c| dias.iter().any(|d| (d - c.1).abs() < 0.005)))).map(|x| x.0).collect();
@@ -326,15 +373,17 @@ impl App {
             egui::Frame::new().fill(theme::accent()).corner_radius(theme::rounding()).inner_margin(egui::Margin::symmetric(14, 8)).show(ui, |ui| {
                 ui.set_max_width((rect.width() - 760.0).max(330.0));
                 let c = theme::ON_ACCENT;
-                let t = if n == 0 { format!("{}: {} anklicken oder mit einem Rahmen aufziehen", pk.kind.label(), if circles { "Löcher" } else { "Konturen" }) } else { format!("{}: {} – weitere anklicken oder aufziehen, nochmal klicken nimmt weg", pk.kind.label(), what(pk.kind, n)) };
+                let t = if pk.insel {
+                    "Insel: Konturen anklicken, die in der Tasche stehen bleiben – nochmal klicken nimmt weg".to_string()
+                } else if n == 0 { format!("{} mit T{}: unten rechts die Tiefe einstellen, dann {} anklicken oder aufziehen", pk.kind.label(), self.mu.neu.as_ref().map_or(self.cur_tool(), |o| o.tool_id), if circles { "Löcher" } else { "Konturen" }) } else { format!("{}: {} – weitere anklicken oder aufziehen, nochmal klicken nimmt weg", pk.kind.label(), what(pk.kind, n)) };
                 ui.label(RichText::new(t).strong().color(c));
                 ui.horizontal(|ui| {
                     let b = |ui: &mut Ui, t: &str| ui.add(egui::Button::new(RichText::new(t).color(c)).fill(Color32::from_black_alpha(40)).stroke(Stroke::NONE)).clicked();
                     if circles && n > 0 {
                         same = b(ui, "Gleich große dazu");
                     }
-                    all = b(ui, if circles { "Alle Kreise" } else { "Alle" });
-                    done = b(ui, if n > 0 { "Fertig (Esc)" } else { "Abbrechen (Esc)" });
+                    all = !pk.insel && b(ui, if circles { "Alle Kreise" } else { "Alle" });
+                    done = b(ui, if n > 0 || pk.insel { "Fertig (Esc)" } else { "Abbrechen (Esc)" });
                 });
             });
         });
@@ -345,7 +394,7 @@ impl App {
             self.same_circles(true);
         }
         if done {
-            self.mu.pick = None;
+            self.finish_pick();
             self.mu.fly = None;
         }
     }
@@ -359,7 +408,7 @@ impl App {
         }
         let k = w / 600.0;
         let cx = [0.0, 30.0, 226.0, 290.0, 362.0, 430.0, 500.0, 570.0].map(|x: f32| x * k);
-        let used = self.sel_op.and_then(|i| self.project.ops.get(i)).map(|o| (o.tool_id, o.kind));
+        let cur = self.sel_op.and_then(|i| self.project.ops.get(i)).map_or(self.cur_tool(), |o| o.tool_id);
         let mut assign = None;
         let mut edit = None;
         let mut list_page = false;
@@ -388,7 +437,7 @@ impl App {
                     ui.set_width(w);
                     for (ti, t) in self.project.tools.iter_mut().enumerate() {
                         let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::click());
-                        let sel = used.map_or(self.mu.act_tool == Some(t.id), |u| u.0 == t.id);
+                        let sel = cur == t.id;
                         let p = ui.painter();
                         if sel {
                             let a = theme::accent();
@@ -437,7 +486,7 @@ impl App {
                         if resp.double_clicked() {
                             edit = Some(ti);
                         }
-                        resp.on_hover_text(format!("{} · {} Schneiden\nKlick: für den gewählten Schritt bzw. den nächsten neuen Schritt verwenden", t.kind.label(), t.flutes));
+                        resp.on_hover_text(format!("{} · {} Schneiden\nKlick: Werkzeug wählen. Es gilt für alles, was du danach anlegst, und für die gerade gewählte Bearbeitung.", t.kind.label(), t.flutes));
                     }
                 });
                 ui.add_space(4.0);
@@ -461,16 +510,34 @@ impl App {
         }
         if let Some(id) = assign {
             self.mu.act_tool = Some(id);
-            if let (Some((_, kind)), Some(i)) = (used, self.sel_op) {
-                let t = self.project.tool(id).cloned();
-                if t.as_ref().map_or(false, |t| tool_ok(kind, t)) {
-                    self.project.ops[i].tool_id = id;
-                } else {
-                    self.status = format!("Dieses Werkzeug passt nicht zu „{}“", self.project.ops[i].name);
+            let fresh = self.mu.pick.filter(|p| p.frisch && p.op == self.sel_op);
+            if let Some(o) = self.mu.neu.as_mut() {
+                o.tool_id = id;
+                o.stepdown = 0.0;
+            } else if let Some(pk) = fresh {
+                // eben angelegte Bearbeitung ist fertig, mit dem neuen Werkzeug kommt die nächste
+                if self.sel_op.and_then(|i| self.project.ops.get(i)).map_or(false, |o| o.tool_id != id) {
+                    self.start_kind(pk.kind);
+                    self.status = format!("T{} gewählt für die nächste Bearbeitung – die vorige bleibt, wie sie ist", id);
                 }
-                self.mu.act_tool = None;
+            } else if let Some(o) = self.sel_op.and_then(|i| self.project.ops.get_mut(i)) {
+                if o.tool_id != id {
+                    o.tool_id = id;
+                    o.stepdown = 0.0;
+                    self.status = format!("„{}“ verwendet jetzt T{}", o.name, id);
+                }
             }
         }
+    }
+
+    /// Anklicken beenden; eine eben angelegte Bearbeitung wird abgewählt, damit das nächste Werkzeug sie nicht ändert
+    fn finish_pick(&mut self) {
+        if self.mu.pick.map_or(false, |p| p.frisch) {
+            self.sel_op = None;
+            self.sel.clear();
+        }
+        self.mu.pick = None;
+        self.mu.neu = None;
     }
 
     // ------------------------------------------------------------- Eigenschaften
@@ -479,14 +546,17 @@ impl App {
         Area::new(Id::new("mill_props")).order(Order::Middle).pivot(Align2::RIGHT_BOTTOM).fixed_pos(rect.right_bottom() - Vec2::new(10.0, 10.0)).constrain(false).show(ctx, |ui| {
             ui.set_width(416.0);
             let sel = self.sel_op.filter(|&i| i < self.project.ops.len());
+            let neu = sel.is_none() && self.mu.neu.is_some() && self.mu.pick.is_some();
             card().show(ui, |ui| {
                 ui.set_width(398.0);
                 match sel {
-                    Some(i) => self.op_props(ui, i),
+                    Some(i) => self.op_props(ui, Some(i)),
+                    None if neu => self.op_props(ui, None),
                     None => self.part_props(ui),
                 }
             });
-            if let Some(i) = self.sel_op.filter(|&i| i < self.project.ops.len()) {
+            let i = self.sel_op.filter(|&i| i < self.project.ops.len());
+            if i.is_some() || neu && self.mu.neu.is_some() {
                 ui.add_space(2.0);
                 card().show(ui, |ui| {
                     ui.set_width(398.0);
@@ -557,8 +627,10 @@ impl App {
         });
     }
 
-    fn op_props(&mut self, ui: &mut Ui, i: usize) {
-        let mut op = self.project.ops[i].clone();
+    /// Eigenschaften einer Bearbeitung; None = Einstellungen für die nächste, bevor Konturen gewählt sind
+    fn op_props(&mut self, ui: &mut Ui, idx: Option<usize>) {
+        let i = idx.unwrap_or(self.project.ops.len());
+        let Some(mut op) = idx.map(|i| self.project.ops[i].clone()).or(self.mu.neu.clone()) else { return };
         let tool = self.project.tool(op.tool_id).cloned();
         let (d, sd, fl) = tool.as_ref().map_or((6.0, 1.0, 10.0), |t| (t.diameter, t.stepdown, t.flute_len_eff()));
         let mut close = false;
@@ -576,12 +648,19 @@ impl App {
                 }
             });
         });
+        if idx.is_none() {
+            ui.label(RichText::new("Werte einstellen, dann in die Zeichnung klicken").size(13.0).color(theme::accent()));
+        } else {
         ui.horizontal(|ui| {
             ui.label(RichText::new(format!("für {}", what(op.kind, op.contours.len()))).size(13.0).color(theme::accent()));
-            let editing = self.mu.pick.map_or(false, |p| p.op == Some(i));
+            let editing = self.mu.pick.map_or(false, |p| p.op == Some(i) && !p.insel);
             if ui.add(egui::Button::new(RichText::new(if editing { "Fertig" } else { "Auswahl ändern" }).size(12.0)).fill(if editing { theme::accent() } else { BTN }).stroke(Stroke::new(1.0f32, LINE))).on_hover_text("Konturen anklicken oder aufziehen: dazunehmen oder wegnehmen. Tiefe und alle Werte gelten für alle.").clicked() {
-                self.mu.pick = if editing { None } else { Some(Pick { kind: op.kind, op: Some(i) }) };
-                self.sel = op.contours.iter().copied().collect();
+                if editing {
+                    self.finish_pick();
+                } else {
+                    self.mu.pick = Some(Pick { kind: op.kind, op: Some(i), insel: false, frisch: false });
+                    self.sel = op.contours.iter().copied().collect();
+                }
                 self.view.d3 = false;
             }
             if op.contours.iter().any(|&c| self.project.contours.get(c).map_or(false, |c| c.circle.is_some())) && ui.add(egui::Button::new(RichText::new("Gleich große dazu").size(12.0)).fill(BTN).stroke(Stroke::new(1.0f32, LINE))).on_hover_text("Alle Kreise mit demselben Durchmesser ebenfalls so bearbeiten").clicked() {
@@ -589,8 +668,55 @@ impl App {
                 op.contours = self.project.ops[i].contours.clone();
             }
         });
+        }
+        // Innen, Tasche, Insel: wie in Estlcam umschaltbar
+        if matches!(op.kind, OpKind::KonturInnen | OpKind::Tasche) {
+            ui.horizontal(|ui| {
+                let tog = |ui: &mut Ui, t: &str, on: bool, tip: &str| ui.add(egui::Button::new(RichText::new(t).size(12.5).color(if on { theme::ON_ACCENT } else { TXT })).fill(if on { theme::accent() } else { BTN }).stroke(Stroke::new(1.0f32, if on { theme::accent() } else { LINE }))).on_hover_text(tip).clicked();
+                let tasche = op.kind == OpKind::Tasche;
+                let insel = tasche && op.insel == Some(true);
+                let old = op.kind;
+                if tog(ui, "Tasche", tasche, "Die ganze Fläche innerhalb der Kontur ausräumen") {
+                    op.kind = if tasche { OpKind::KonturInnen } else { OpKind::Tasche };
+                    op.insel = Some(false);
+                }
+                if tog(ui, "Insel", insel, "Tasche, in der Inseln stehen bleiben: alle inneren Konturen, die mit „Außen“ belegt sind, und die mit „Inseln wählen“ angeklickten") {
+                    op.kind = OpKind::Tasche;
+                    op.insel = Some(!insel);
+                    // gleich die Inseln anklicken lassen
+                    if idx.is_some() {
+                        let frisch = self.mu.pick.map_or(false, |p| p.frisch);
+                        self.mu.pick = (!insel).then_some(Pick { kind: op.kind, op: idx, insel: true, frisch });
+                        self.view.d3 = false;
+                    }
+                }
+                if op.kind != old {
+                    if op.name == old.label() {
+                        op.name = op.kind.label().into();
+                    }
+                    if op.kind == OpKind::KonturInnen && !matches!(op.entry, Entry::Senkrecht) {
+                        op.entry = Entry::Rampe;
+                    }
+                    if let Some(p) = self.mu.pick.as_mut().filter(|p| p.op == idx) {
+                        p.kind = op.kind;
+                        p.insel &= op.insel == Some(true);
+                    }
+                }
+                if idx.is_some() && op.kind == OpKind::Tasche && op.insel == Some(true) {
+                    let on = self.mu.pick.map_or(false, |p| p.op == idx && p.insel);
+                    if tog(ui, if on { "Inseln fertig" } else { "Inseln wählen" }, on, "Konturen in der Tasche anklicken, die stehen bleiben sollen") {
+                        self.mu.pick = if on { self.mu.pick.filter(|p| p.frisch).map(|p| Pick { insel: false, ..p }) } else { Some(Pick { kind: op.kind, op: idx, insel: true, frisch: self.mu.pick.map_or(false, |p| p.frisch) }) };
+                        self.view.d3 = false;
+                    }
+                }
+            });
+        }
+        let mut split = false;
         ui.horizontal(|ui| {
             self.vorlagen_menu(ui, &mut op);
+            if op.contours.len() > 1 && idx.is_some() {
+                split = ui.add(egui::Button::new(RichText::new("Einzeln aufteilen").size(12.0)).fill(BTN).stroke(Stroke::new(1.0f32, LINE))).on_hover_text("Für jede Kontur eine eigene Bearbeitung anlegen, z. B. um ein einzelnes Loch tiefer zu machen").clicked();
+            }
             let g = op.contours.first().and_then(|&c| self.project.contours.get(c)).map_or(0, |c| c.group);
             if g != 0 && self.project.texts.iter().any(|t| t.group == g) && ui.add(egui::Button::new(RichText::new("Text ändern").size(12.0)).fill(BTN).stroke(Stroke::new(1.0f32, LINE))).clicked() {
                 self.edit_text(g);
@@ -607,17 +733,22 @@ impl App {
                 fld(ui, egui::DragValue::new(nr).speed(0.03).range(1..=total.max(1) as u32), false, "Stelle in der Reihenfolge (auch unten in der Leiste ziehbar)");
             };
             let surf = |ui: &mut Ui, op: &mut Operation| {
-                lab(ui, "Oberfläche Z", "Höhe, ab der gefräst wird");
-                fld(ui, dvk(&mut op.z_top).speed(0.05).range(-500.0..=500.0).max_decimals(3).suffix(" mm"), false, "Höhe der Fläche, auf der diese Bearbeitung beginnt. 0 = Werkstückoberfläche, z. B. −5 für ein Loch am Grund einer 5 mm tiefen Tasche.");
+                lab(ui, "Starttiefe", "Ebene, ab der gefräst wird");
+                let mut st = if op.z_top == 0.0 { 0.0 } else { -op.z_top };
+                if fld(ui, dvk(&mut st).speed(0.05).range(-500.0..=500.0).max_decimals(3).suffix(" mm"), false, "Ebene, auf der diese Bearbeitung beginnt. 0 = Oberkante Werkstück, 5 = Grund einer 5 mm tiefen Tasche. Die Tiefe zählt ab hier.").changed() {
+                    op.z_top = if st == 0.0 { 0.0 } else { -st };
+                }
             };
             if op.kind == OpKind::Fase {
                 lab(ui, "Fasenbreite", "");
                 fld(ui, dvk(&mut op.chamfer).speed(0.02).range(0.01..=50.0).max_decimals(3).suffix(" mm"), true, "Breite der Fase an der Oberfläche");
             } else {
-                lab(ui, if op.kind.is_thread() { "Länge" } else if op.kind == OpKind::VCarve { "Tiefe max." } else { "Tiefe" }, "ab Oberfläche");
-                fld(ui, dvk(&mut op.depth).speed(0.05).range(0.0..=500.0).max_decimals(3).suffix(" mm"), true, "Gesamte Tiefe ab der Oberfläche – gilt für alle gewählten Konturen");
+                lab(ui, if op.kind.is_thread() { "Länge" } else if op.kind == OpKind::VCarve { "Tiefe max." } else { "Tiefe" }, "ab der Starttiefe");
+                fld(ui, dvk(&mut op.depth).speed(0.05).range(0.0..=500.0).max_decimals(3).suffix(" mm"), true, "Tiefe ab der Starttiefe – gilt für alle gewählten Konturen");
             }
-            nr_f(ui, &mut nr);
+            if idx.is_some() {
+                nr_f(ui, &mut nr);
+            }
             ui.end_row();
             let entry = |ui: &mut Ui, op: &mut Operation, list: &[Entry]| {
                 lab(ui, "Eintauchen", "");
@@ -701,6 +832,14 @@ impl App {
                     ui.end_row();
                     let n = n_of(&op, auto);
                     info = format!("{} {} zu {} mm", n, if n == 1 { "Ebene" } else { "Ebenen" }, komma(op.depth / n as f64, 2));
+                    let inner = op.contours.iter().filter(|&&j| op.contours.iter().any(|&o| is_inside(&self.project, j, o))).count();
+                    if op.insel != Some(true) && inner > 0 {
+                        info = format!("{} innere {} mit ausgeräumt – soll das stehen bleiben, „Insel“ einschalten", inner, if inner == 1 { "Kontur wird" } else { "Konturen werden" });
+                    }
+                    if op.insel == Some(true) && idx.is_some() {
+                        let k: usize = pocket_areas(&self.project, &op).iter().map(|a| a.1.len()).sum();
+                        info = if k == 0 { "Achtung: keine Insel gewählt – „Inseln wählen“ oder innere Kontur mit „Außen“ belegen".into() } else { format!("{} · {} {} stehen", info, k, if k == 1 { "Insel bleibt" } else { "Inseln bleiben" }) };
+                    }
                 }
                 OpKind::KonturAussen | OpKind::KonturInnen => {
                     let auto = if op.troch { fl.min(op.depth.max(0.1)) } else { sd };
@@ -793,6 +932,9 @@ impl App {
                 }
             }
         });
+        if let Some(t) = tool.as_ref().filter(|t| !tool_fits(op.kind, t)) {
+            info = format!("Achtung: T{} ist ein {} – oben ein passendes Werkzeug wählen", t.id, t.kind.label());
+        }
         ui.add_space(3.0);
         if !info.is_empty() {
             ui.label(RichText::new(&info).size(12.5).color(if info.starts_with("Achtung") || info.contains("ohne Haltestege") { Color32::from_rgb(240, 200, 80) } else { theme::accent() }));
@@ -809,6 +951,40 @@ impl App {
                 }
             });
         });
+        // Werte für die nächste Bearbeitung dieser Art merken
+        self.mu.last.retain(|o| o.kind != op.kind);
+        self.mu.last.push(op.clone());
+        let Some(i) = idx else {
+            self.mu.neu = Some(op);
+            if close {
+                self.mu.neu = None;
+                self.mu.pick = None;
+            }
+            return;
+        };
+        if split {
+            let mut ids = std::mem::take(&mut op.contours);
+            if op.kind == OpKind::Tasche {
+                // mitgewählte innere Konturen bleiben bei ihrer Tasche
+                let all = ids.clone();
+                ids.retain(|&j| !all.iter().any(|&o| is_inside(&self.project, j, o)));
+                op.islands.extend(all.into_iter().filter(|j| !ids.contains(j)));
+            }
+            let name = op.name.clone();
+            let n = ids.len();
+            self.project.ops.remove(i);
+            for (k, c) in ids.into_iter().enumerate() {
+                let mut o = op.clone();
+                o.contours = vec![c];
+                o.name = format!("{} {}", name, k + 1);
+                self.project.ops.insert(i + k, o);
+            }
+            self.sel.clear();
+            self.sel_op = None;
+            self.mu.pick = None;
+            self.status = format!("In {} einzelne Bearbeitungen aufgeteilt – unten in der Reihenfolge oder in der Zeichnung eine anklicken", n);
+            return;
+        }
         self.project.ops[i] = op;
         if nr != i as u32 + 1 {
             self.move_op(i, (nr as usize - 1).min(total - 1));
@@ -820,11 +996,14 @@ impl App {
         }
     }
 
-    fn extras(&mut self, ui: &mut Ui, i: usize) {
+    fn extras(&mut self, ui: &mut Ui, i: Option<usize>) {
         let mut open = false;
         let mut start = false;
         let sz = Vec2::new(61.0, 48.0);
-        let op = &mut self.project.ops[i];
+        let Some(op) = (match i {
+            Some(i) => self.project.ops.get_mut(i),
+            None => self.mu.neu.as_mut(),
+        }) else { return };
         let k = op.kind;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.4;
@@ -844,12 +1023,12 @@ impl App {
             if fbtn(ui, Icon::Gear, "Wirbeln", op.troch && tr, tr, sz).on_hover_text("Wirbelfräsen: breitere Nut aus kleinen Kreisen, volle Tiefe mit wenig Belastung").clicked() {
                 op.troch = !op.troch;
             }
-            if fbtn(ui, Icon::Zero, "Start", op.start_pt.is_some(), !matches!(k, OpKind::Bohren | OpKind::VCarve) && !k.is_thread(), sz).on_hover_text("Startpunkt auf der Kontur setzen (nochmal = automatisch)").clicked() {
+            if fbtn(ui, Icon::Zero, "Start", op.start_pt.is_some(), i.is_some() && !matches!(k, OpKind::Bohren | OpKind::VCarve) && !k.is_thread(), sz).on_hover_text("Startpunkt auf der Kontur setzen (nochmal = automatisch)").clicked() {
                 if op.start_pt.take().is_none() {
                     start = true;
                 }
             }
-            if fbtn(ui, Icon::Wrench, "Erweitert", false, true, sz).on_hover_text("Alle Einstellungen dieses Schritts").clicked() {
+            if fbtn(ui, Icon::Wrench, "Erweitert", false, i.is_some(), sz).on_hover_text("Alle Einstellungen dieses Schritts").clicked() {
                 open = true;
             }
         });
@@ -1130,6 +1309,8 @@ impl App {
                         op.enabled = old.enabled;
                         op.z_top = old.z_top;
                         op.start_pt = old.start_pt;
+                        op.islands = old.islands;
+                        op.insel = op.insel.or(Some(false));
                         if !self.project.tools.iter().any(|t| t.id == op.tool_id) {
                             op.tool_id = old.tool_id;
                         }
@@ -1154,6 +1335,7 @@ impl App {
             let mut v = op.clone();
             v.contours.clear();
             v.start_pt = None;
+            v.islands.clear();
             list.retain(|x| !(x.kind == v.kind && x.name == v.name));
             hinw = Some(format!("Vorlage „{}“ gespeichert", v.name));
             list.push(v);
@@ -1270,7 +1452,7 @@ impl App {
                 }
             });
             ui.add_space(4.0);
-            ui.label(RichText::new(if t.font == schrift::EINLINIG { "Danach links „Gravur › Auf Linie“ wählen." } else { "Danach links „Gravur › V-Carving“, „Tasche“ oder „Ausschnitt“ wählen." }).size(12.0).color(MUTED));
+            ui.label(RichText::new(if t.font == schrift::EINLINIG { "Danach links „Gravur › Auf Linie“ wählen." } else { "Danach links „Gravur › V-Carving“, „Tasche“ oder „Außen“ wählen." }).size(12.0).color(MUTED));
             ui.horizontal(|ui| {
                 done = ui.add(egui::Button::new(RichText::new("Fertig").color(theme::ON_ACCENT)).fill(theme::accent())).clicked();
                 del = ui.button("Löschen").clicked();
@@ -1511,17 +1693,5 @@ impl App {
             }
             self.mu.tool_win = open;
         }
-    }
-}
-
-/// passt das Werkzeug zu dieser Bearbeitung?
-fn tool_ok(k: OpKind, t: &Tool) -> bool {
-    match k {
-        OpKind::Bohren => t.kind == ToolKind::Bohrer || t.kind.is_endmill(),
-        OpKind::GewindeInnen | OpKind::GewindeAussen => t.kind == ToolKind::Gewindefraeser,
-        OpKind::Fase => t.kind.is_vbit() || t.kind == ToolKind::Bohrer,
-        OpKind::VCarve => t.kind.is_vbit(),
-        OpKind::AufLinie => t.kind != ToolKind::Gewindefraeser,
-        _ => t.kind.is_endmill(),
     }
 }

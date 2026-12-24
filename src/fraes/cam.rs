@@ -1161,39 +1161,19 @@ fn op_pocket(em: &mut Em, p: &Project, op: &Operation, tool: &Tool, warn: &mut V
     let step = if op.stepdown > 0.0 { op.stepdown } else { tool.stepdown };
     let zs = layers(op.z_top, op.depth, step);
     let fin_zs = layers(op.z_top, op.depth, tool.flute_len_eff().max(0.1));
-    // Mitgewählte Kinder einer gewählten Kontur sind Inseln, keine eigenen Taschen
-    // (Enkel einer Insel sind wieder Taschen usw.)
-    let is_island = |mut ci: usize| -> bool {
-        let mut island = false;
-        let mut n = 0;
-        while let Some(par) = p.contours.get(ci).and_then(|c| c.parent) {
-            if !op.contours.contains(&par) || n > 64 {
-                break;
-            }
-            island = !island;
-            ci = par;
-            n += 1;
-        }
-        island
-    };
     for &ci in &op.contours {
-        let Some(c) = p.contours.get(ci) else { continue };
-        if !c.closed {
+        if p.contours.get(ci).map_or(false, |c| !c.closed) {
             warn.push(format!("{}: offene Kontur übersprungen", op.name));
-            continue;
         }
-        if is_island(ci) {
-            continue;
-        }
-        // Inseln: direkte Kinder dieser Kontur
+    }
+    let areas = pocket_areas(p, op);
+    if op.insel == Some(true) && areas.iter().all(|a| a.1.is_empty()) {
+        warn.push(format!("{}: „Insel“ ist an, aber es ist keine gewählt – innere Kontur mit „Außen“ belegen oder „Inseln wählen“", op.name));
+    }
+    for (ci, islands) in areas {
+        let c = &p.contours[ci];
         let mut region = vec![c.pts.clone()];
-        for (j, o) in p.contours.iter().enumerate() {
-            // Schrift in der Tasche ist nur dann eine Insel, wenn sie mit ausgewählt ist
-            let text = o.group != 0 && p.texts.iter().any(|t| t.group == o.group) && !op.contours.contains(&j);
-            if o.closed && o.parent == Some(ci) && j != ci && !text {
-                region.push(o.pts.clone());
-            }
-        }
+        region.extend(islands.iter().map(|&j| p.contours[j].pts.clone()));
         let oriented = orient_region(&region);
         let idx = EdgeIndex::new(&oriented, r.max(0.5));
         let safe_link = |a: P, b: P| -> bool {
@@ -1793,6 +1773,24 @@ pub fn generate(p: &Project) -> Program {
         em.mv.push(Mv::OpStart(oi));
         em.comment(format!("--- {} ({}) mit {} ---", op.name, op.kind.label(), tool.label()));
         let tool0 = tool;
+        if !tool_fits(op.kind, tool) && !op.kind.is_thread() && !matches!(op.kind, OpKind::Fase | OpKind::VCarve) {
+            warnings.push(format!("{}: {} ist ein {} und passt nicht zu „{}“", op.name, tool.label(), tool.kind.label(), op.kind.label()));
+        }
+        // tiefer anfangen geht nur, wo vorher schon geräumt wurde
+        if op.z_top < -1e-6 {
+            let free = |i: usize| {
+                let Some(c) = p.contours.get(i) else { return true };
+                p.ops[..oi].iter().any(|o| {
+                    o.enabled
+                        && matches!(o.kind, OpKind::Tasche | OpKind::Kreistasche)
+                        && o.z_top - o.depth <= op.z_top + 1e-6
+                        && o.contours.iter().filter_map(|&k| p.contours.get(k)).any(|k| k.closed && (point_in_poly(c.pts[0], &k.pts) || point_in_poly(c.center(), &k.pts)))
+                })
+            };
+            if !op.contours.iter().all(|&i| free(i)) {
+                warnings.push(format!("{}: Starttiefe {} mm – dort räumt vorher keine Tasche so tief. Der Fräser fährt im Eilgang bis kurz darüber!", op.name, fmt_num(-op.z_top)));
+            }
+        }
         em.oi = oi;
         let (op_l, tool_l) = apply_limits(op, tool, &mut warnings);
         let (op, tool) = (&op_l, &tool_l);

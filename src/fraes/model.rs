@@ -501,8 +501,8 @@ pub enum OpKind {
 impl OpKind {
     pub fn label(&self) -> &'static str {
         match self {
-            OpKind::KonturAussen => "Kontur außen",
-            OpKind::KonturInnen => "Kontur innen",
+            OpKind::KonturAussen => "Außen",
+            OpKind::KonturInnen => "Innen",
             OpKind::AufLinie => "Auf Linie / Gravur",
             OpKind::Tasche => "Tasche",
             OpKind::Bohren => "Bohren",
@@ -518,7 +518,7 @@ impl OpKind {
             OpKind::KonturAussen => "Das Werkzeug fährt außen um die Kontur (Werkzeugradius wird automatisch berücksichtigt). Zum Ausschneiden von Teilen – mit Haltestegen, damit das Teil nicht wegfliegt.",
             OpKind::KonturInnen => "Das Werkzeug fährt innen an der Kontur entlang. Für Durchbrüche und Bohrungen, die größer als das Werkzeug sind (bei Kreisen entsteht mit Rampe eine Helix-Bohrung).",
             OpKind::AufLinie => "Werkzeugmitte fährt genau auf der Linie. Für Gravuren, Nuten und offene Linien.",
-            OpKind::Tasche => "Räumt die Fläche innerhalb der Kontur komplett aus. Innenliegende Konturen bleiben als Inseln stehen.",
+            OpKind::Tasche => "Räumt die Fläche innerhalb der Kontur komplett aus. Soll innen etwas stehen bleiben: innere Kontur mit „Außen“ belegen und bei der Tasche „Insel“ einschalten – oder die Inseln direkt anklicken.",
             OpKind::Bohren => "Bohrt in der Kreismitte (bei anderen Konturen in der Mitte des Umrisses). Optional mit Spanbrechen/Entspanen.",
             OpKind::GewindeInnen => "Fräst ein Innengewinde per Helix-Interpolation in eine vorgebohrte Bohrung (Kernloch). Gewählter Kreis = Lage der Bohrung.",
             OpKind::GewindeAussen => "Fräst ein Außengewinde an einem Zapfen. Gewählter Kreis = Lage des Zapfens.",
@@ -679,6 +679,12 @@ pub struct Operation {
     /// V-Carving: ebenen Boden (wo die Form breiter ist als die größte Tiefe erlaubt) mit dem Stichel räumen
     #[serde(default)]
     pub flat: bool,
+    /// Tasche mit Inseln (wie Estlcam): stehen bleiben innere Konturen, die eine Bearbeitung „Außen“ haben
+    /// oder in `islands` stehen. None = Projekt aus Version ≤ 0.6 (alles Innenliegende bleibt stehen)
+    #[serde(default)]
+    pub insel: Option<bool>,
+    #[serde(default)]
+    pub islands: Vec<usize>,
 }
 
 fn adapt_default() -> f64 {
@@ -863,6 +869,8 @@ impl Operation {
             keep_order: false,
             lead: 5.0,
             flat: false,
+            insel: Some(false),
+            islands: Vec::new(),
         }
     }
 }
@@ -1081,5 +1089,111 @@ impl Project {
 
     pub fn tool(&self, id: u32) -> Option<&Tool> {
         self.tools.iter().find(|t| t.id == id)
+    }
+}
+
+/// liegt Kontur `i` innerhalb von `outer`?
+pub fn is_inside(p: &Project, mut i: usize, outer: usize) -> bool {
+    for _ in 0..64 {
+        match p.contours.get(i).and_then(|c| c.parent) {
+            Some(a) if a == outer => return true,
+            Some(a) => i = a,
+            None => return false,
+        }
+    }
+    false
+}
+
+/// Taschen einer Bearbeitung: je äußere Kontur die Konturen, die als Insel stehen bleiben
+pub fn pocket_areas(p: &Project, op: &Operation) -> Vec<(usize, Vec<usize>)> {
+    // mitgewählte Konturen innerhalb einer gewählten: abwechselnd Insel und wieder Tasche
+    let level = |mut i: usize| -> usize {
+        let mut n = 0;
+        for _ in 0..64 {
+            match p.contours.get(i).and_then(|c| c.parent) {
+                Some(a) => {
+                    if op.contours.contains(&a) {
+                        n += 1;
+                    }
+                    i = a;
+                }
+                None => break,
+            }
+        }
+        n
+    };
+    let closed = |i: usize| p.contours.get(i).map_or(false, |c| c.closed);
+    let mut out = Vec::new();
+    for &ci in op.contours.iter().filter(|&&i| closed(i)) {
+        let lv = level(ci);
+        let isl: Vec<usize> = match op.insel {
+            None => {
+                // alte Projekte: direkte Kinder bleiben stehen
+                let mut a = ci;
+                let mut island = false;
+                while let Some(par) = p.contours[a].parent.filter(|q| op.contours.contains(q)) {
+                    island = !island;
+                    a = par;
+                }
+                if island {
+                    continue;
+                }
+                (0..p.contours.len())
+                    .filter(|&j| {
+                        let o = &p.contours[j];
+                        let text = o.group != 0 && p.texts.iter().any(|t| t.group == o.group) && !op.contours.contains(&j);
+                        o.closed && o.parent == Some(ci) && !text
+                    })
+                    .collect()
+            }
+            Some(false) => {
+                // ohne Insel wird alles innerhalb der äußeren Kontur geräumt
+                if lv > 0 {
+                    continue;
+                }
+                Vec::new()
+            }
+            Some(true) => {
+                if lv % 2 == 1 {
+                    continue;
+                }
+                let stays = |j: usize| -> bool {
+                    if op.contours.contains(&j) {
+                        return level(j) == lv + 1;
+                    }
+                    op.islands.contains(&j) || p.ops.iter().any(|o| o.enabled && o.kind == OpKind::KonturAussen && o.contours.contains(&j))
+                };
+                let all: Vec<usize> = (0..p.contours.len()).filter(|&j| closed(j) && is_inside(p, j, ci) && stays(j)).collect();
+                // Insel in einer Insel zählt nicht
+                all.iter().copied().filter(|&j| !all.iter().any(|&k| k != j && is_inside(p, j, k))).collect()
+            }
+        };
+        out.push((ci, isl));
+    }
+    out
+}
+
+/// Projekte bis 0.6: die damals automatischen Inseln als gewählte Inseln eintragen
+pub fn fix_islands(p: &mut Project) {
+    for i in 0..p.ops.len() {
+        if p.ops[i].insel.is_some() {
+            continue;
+        }
+        let isl: Vec<usize> = if p.ops[i].kind == OpKind::Tasche { pocket_areas(p, &p.ops[i]).into_iter().flat_map(|a| a.1).collect() } else { Vec::new() };
+        let o = &mut p.ops[i];
+        o.insel = Some(!isl.is_empty());
+        o.islands = isl.into_iter().filter(|j| !o.contours.contains(j)).collect();
+    }
+}
+
+/// passt das Werkzeug zu dieser Bearbeitung?
+pub fn tool_fits(k: OpKind, t: &Tool) -> bool {
+    match k {
+        OpKind::Bohren => t.kind == ToolKind::Bohrer || t.kind.is_endmill(),
+        OpKind::GewindeInnen | OpKind::GewindeAussen => t.kind == ToolKind::Gewindefraeser,
+        OpKind::Fase => t.kind.is_vbit() || t.kind == ToolKind::Bohrer,
+        OpKind::VCarve => t.kind.is_vbit(),
+        OpKind::AufLinie => !matches!(t.kind, ToolKind::Gewindefraeser | ToolKind::Bohrer),
+        _ => t.kind.is_endmill(),
     }
 }

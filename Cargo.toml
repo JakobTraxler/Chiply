@@ -1,6 +1,6 @@
 [package]
 name = "drehcam"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2021"
 description = "Chiply - CAM fuer CNC-Drehmaschinen (grblHAL) und CNC-Fraesen"
 

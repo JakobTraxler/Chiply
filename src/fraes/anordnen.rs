@@ -128,6 +128,9 @@ pub fn kopieren(p: &mut Project, ids: &BTreeSet<usize>, lagen: &[Abb]) -> BTreeS
                 if o.contours.contains(alt) {
                     o.contours.push(*n);
                 }
+                if o.islands.contains(alt) {
+                    o.islands.push(*n);
+                }
             }
         }
     }
@@ -158,6 +161,7 @@ pub fn loeschen(p: &mut Project, ids: &BTreeSet<usize>) {
     });
     for o in p.ops.iter_mut() {
         o.contours = o.contours.iter().filter_map(|&c| map.get(c).copied().flatten()).collect();
+        o.islands = o.islands.iter().filter_map(|&c| map.get(c).copied().flatten()).collect();
     }
     let used: BTreeSet<u32> = p.contours.iter().map(|c| c.group).collect();
     p.texts.retain(|t| used.contains(&t.group));
@@ -168,6 +172,7 @@ pub fn loeschen(p: &mut Project, ids: &BTreeSet<usize>) {
 pub fn ersetzen(p: &mut Project, group: u32, neu: Vec<(Vec<P>, bool)>) -> BTreeSet<usize> {
     let alt: BTreeSet<usize> = p.contours.iter().enumerate().filter(|(_, c)| c.group == group).map(|x| x.0).collect();
     let ops: Vec<usize> = p.ops.iter().enumerate().filter(|(_, o)| o.contours.iter().any(|c| alt.contains(c))).map(|x| x.0).collect();
+    let isl: Vec<usize> = p.ops.iter().enumerate().filter(|(_, o)| o.islands.iter().any(|c| alt.contains(c))).map(|x| x.0).collect();
     let keep = p.texts.clone();
     loeschen(p, &alt);
     p.texts = keep;
@@ -179,6 +184,9 @@ pub fn ersetzen(p: &mut Project, group: u32, neu: Vec<(Vec<P>, bool)>) -> BTreeS
     let ids: BTreeSet<usize> = (first..p.contours.len()).collect();
     for o in ops {
         p.ops[o].contours.extend(ids.iter().copied());
+    }
+    for o in isl {
+        p.ops[o].islands.extend(ids.iter().copied());
     }
     analyze_nesting(&mut p.contours);
     ids

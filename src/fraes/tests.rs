@@ -52,6 +52,8 @@ fn project() -> Project {
         Operation::new(OpKind::KonturAussen, 2, vec![0]),
         Operation::new(OpKind::AufLinie, 4, vec![5]),
     ];
+    ops[0].insel = Some(true);
+    ops[0].islands = vec![3];
     ops[2].thread = ThreadParams::default(); // M10
     ops[2].depth = 12.0;
     ops[3].thread.standard = "M16".into();
@@ -500,12 +502,14 @@ fn example_complex_mill_part() {
     pk.extend(island);
     let mut o = Operation::new(OpKind::Tasche, 2, pk);
     o.name = "Tasche mit Insel".into();
+    o.insel = Some(true);
     o.depth = 5.0;
     ops.push(o);
     let mut rg = ring.clone();
     rg.extend(boss.clone());
     let mut o = Operation::new(OpKind::Tasche, 2, rg);
     o.name = "Ringnut um den Zapfen".into();
+    o.insel = Some(true);
     o.depth = 8.0;
     ops.push(o);
     let mut o = Operation::new(OpKind::GewindeAussen, 7, boss);
@@ -785,7 +789,7 @@ fn example_gehaeusedeckel() {
     let ops = vec![
         o_drill,
         o_thr,
-        op(OpKind::Tasche, 2, pk, "Tasche mit zwei Inseln", 3.0),
+        Operation { insel: Some(true), ..op(OpKind::Tasche, 2, pk, "Tasche mit zwei Inseln", 3.0) },
         op(OpKind::KonturInnen, 1, window, "Fenster in der Insel (durch)", 12.5),
         op(OpKind::AufLinie, 4, text, "Schriftzug SPANCAM", 0.2),
         o_out,
@@ -869,7 +873,7 @@ fn example_zahnscheibe() {
     let ops = vec![
         o_drill,
         op(OpKind::KonturInnen, 1, h10, "Lochkreis Ø10 (Helix)", 10.5),
-        op(OpKind::Tasche, 1, ring, "Ringnut 6 breit", 2.0),
+        Operation { insel: Some(true), ..op(OpKind::Tasche, 1, ring, "Ringnut 6 breit", 2.0) },
         op(OpKind::KonturInnen, 1, keyway, "Mittelbohrung mit Passfedernut", 10.5),
         o_out,
     ];
@@ -901,6 +905,7 @@ fn pocket_project(strategy: PocketStrategy, entry: Entry, corners: bool, finish:
     let mut contours = vec![rect(0.0, 0.0, 40.0, 30.0), circ(26.0, 15.0, 8.0)];
     analyze_nesting(&mut contours);
     let mut o = Operation::new(OpKind::Tasche, 2, vec![0, 1]);
+    o.insel = Some(true);
     o.depth = 4.0;
     o.stepdown = 2.0;
     o.strategy = strategy;
@@ -1511,6 +1516,8 @@ fn hard_pocket(strategy: PocketStrategy, entry: Entry) -> Project {
     let mut contours = vec![Contour { pts: l, closed: true, circle: None, depth: 0, parent: None, from_sketch: false, group: 0 }, circ(64.0, 12.0, 9.0), rect(56.0, 42.0, 10.0, 9.0)];
     analyze_nesting(&mut contours);
     let mut o = Operation::new(OpKind::Tasche, 2, vec![0]);
+    o.insel = Some(true);
+    o.islands = vec![1, 2];
     o.depth = 4.0;
     o.stepdown = 2.0;
     o.strategy = strategy;
@@ -1820,4 +1827,76 @@ fn finish_swings_in_beside_the_wall() {
         }
         assert!(plunges == 1 && at_wall >= 4, "{:?} {} {}", kind, plunges, at_wall);
     }
+}
+
+/// Inseln wie in Estlcam: von selbst bleibt nichts stehen
+#[test]
+fn islands_only_when_chosen() {
+    let base = |ops: Vec<Operation>| {
+        let mut p = Project { contours: vec![rect(0.0, 0.0, 60.0, 40.0), circ(20.0, 20.0, 12.0), rect(38.0, 12.0, 12.0, 12.0), circ(44.0, 18.0, 5.0)], ops, ..project() };
+        analyze_nesting(&mut p.contours);
+        p
+    };
+    let mk = |insel: bool, islands: Vec<usize>, cs: Vec<usize>| {
+        let mut o = Operation::new(OpKind::Tasche, 1, cs);
+        o.insel = Some(insel);
+        o.islands = islands;
+        o
+    };
+    // steht an der Stelle noch Material?
+    let stands = |p: &Project| -> Vec<bool> {
+        let prog = generate(p);
+        assert!(prog.errors.is_empty(), "{:?}", prog.errors);
+        let hm = simulate_all(p, &prog, BBox { min: P::new(-5.0, -5.0), max: P::new(65.0, 45.0) }, -5.0);
+        let at = |q: P| hm.h[((q.y - hm.y0) / hm.cell) as usize * hm.nx + ((q.x - hm.x0) / hm.cell) as usize] > -0.01;
+        [P::new(20.0, 20.0), P::new(40.0, 14.0), P::new(44.0, 18.0), P::new(30.0, 5.0)].map(at).to_vec()
+    };
+    let p = base(vec![mk(false, vec![], vec![0])]);
+    assert_eq!(stands(&p), [false; 4], "ohne Insel alles räumen");
+    let p = base(vec![mk(false, vec![], vec![0, 1, 2, 3])]);
+    assert_eq!(stands(&p), [false; 4], "alles aufgezogen, ohne Insel");
+    let p = base(vec![mk(true, vec![1], vec![0])]);
+    assert_eq!(stands(&p), [true, false, false, false], "angeklickte Insel");
+    // innere Kontur mit „Außen“ belegt
+    let mut aussen = Operation::new(OpKind::KonturAussen, 1, vec![2]);
+    aussen.depth = 3.0;
+    let p = base(vec![aussen.clone(), mk(true, vec![], vec![0])]);
+    assert_eq!(stands(&p), [false, true, true, false], "Insel über Außen");
+    aussen.enabled = false;
+    let p = base(vec![aussen, mk(true, vec![], vec![0])]);
+    assert!(generate(&p).warnings.iter().any(|w| w.contains("keine gewählt")));
+    // Ring: beide Kreise gewählt, Insel an
+    let p = base(vec![mk(true, vec![], vec![2, 3])]);
+    assert_eq!(pocket_areas(&p, &p.ops[0]), vec![(2, vec![3])]);
+}
+
+/// alte Projekte (alles Innenliegende blieb stehen) fräsen nach dem Laden dasselbe
+#[test]
+fn old_projects_keep_their_islands() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/Testdateien");
+    let mut n = 0;
+    for e in std::fs::read_dir(dir).unwrap().flatten().filter(|e| e.path().extension().map_or(false, |x| x == "fcam")) {
+        let mut p: Project = serde_json::from_str(&std::fs::read_to_string(e.path()).unwrap()).unwrap();
+        analyze_nesting(&mut p.contours);
+        let a = format!("{:?}", generate(&p).moves);
+        n += p.ops.iter().filter(|o| o.insel.is_none()).count();
+        fix_islands(&mut p);
+        assert!(p.ops.iter().all(|o| o.insel.is_some()));
+        assert!(a == format!("{:?}", generate(&p).moves), "{:?}", e.path());
+    }
+    assert!(n > 5);
+}
+
+#[test]
+fn start_depth_warns_without_pocket() {
+    let mut p = Project { contours: vec![rect(0.0, 0.0, 60.0, 40.0), circ(20.0, 20.0, 6.0)], ..project() };
+    analyze_nesting(&mut p.contours);
+    let mut t = Operation::new(OpKind::Tasche, 2, vec![0]);
+    t.depth = 5.0;
+    let mut b = Operation::new(OpKind::Bohren, 3, vec![1]);
+    b.z_top = -5.0;
+    p.ops = vec![b.clone()];
+    assert!(generate(&p).warnings.iter().any(|w| w.contains("Starttiefe")));
+    p.ops = vec![t, b];
+    assert!(!generate(&p).warnings.iter().any(|w| w.contains("Starttiefe")));
 }
