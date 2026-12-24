@@ -478,7 +478,7 @@ impl App {
             sim_mesh3: None,
             seg3: 128,
         };
-        if let Some(a) = std::env::args().nth(1).filter(|a| !a.to_lowercase().ends_with(".fcam")) {
+        if let Some(a) = std::env::args().nth(1).filter(|a| !a.to_lowercase().ends_with(".fcam") && !a.to_lowercase().ends_with(".svg")) {
             app.open_path(PathBuf::from(a));
         }
         app.committed = app.snapshot();

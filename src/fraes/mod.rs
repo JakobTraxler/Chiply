@@ -1,6 +1,7 @@
 //! Fräsen (früher FräsCAM): 2,5D-CAM für CNC-Fräsen
 #[cfg(not(test))]
 pub mod app;
+pub mod anordnen;
 pub mod cam;
 pub mod dxf;
 pub mod estlcam;
@@ -9,7 +10,10 @@ pub mod geom;
 pub mod laufweg;
 pub mod model;
 pub mod raeumen;
+pub mod schrift;
 pub mod sender;
+pub mod svg;
 pub mod thread;
+pub mod vcarve;
 #[cfg(test)]
 mod tests;

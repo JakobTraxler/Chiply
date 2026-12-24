@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::fraes::laufweg;
+use crate::fraes::schrift::{self, Align, TextObj};
 use crate::theme;
 use crate::uikit::*;
 use egui::{Align2, Area, FontId, Id, Order, Ui};
@@ -12,6 +13,7 @@ use egui::{Align2, Area, FontId, Id, Order, Ui};
 #[derive(PartialEq, Clone, Copy, Debug)]
 pub(super) enum Fly {
     Ausschnitt,
+    Gravur,
     Loch,
     Gewinde,
 }
@@ -37,11 +39,52 @@ pub(super) struct MillUi {
     pub cursor: Option<P>,
     /// zuletzt optimierter Laufweg (Text)
     way: Option<String>,
+    /// Text wird bearbeitet (Gruppe)
+    text: Option<u32>,
+    font_find: String,
+    pub arrange: bool,
+    /// gewählte Konturen werden mit der Maus gezogen (letzter Punkt)
+    pub grab: Option<P>,
+    arr: Arr,
+    /// gespeicherte Einstellungen (Vorlagen)
+    vorl: Option<Vec<Operation>>,
+}
+
+/// Eingaben im Fenster „Anordnen“
+struct Arr {
+    dx: f64,
+    dy: f64,
+    grad: f64,
+    ratio: bool,
+    nx: u32,
+    ny: u32,
+    gap_x: f64,
+    gap_y: f64,
+    n: u32,
+    cx: f64,
+    cy: f64,
+    span: f64,
+}
+
+impl Default for Arr {
+    fn default() -> Self {
+        Arr { dx: 10.0, dy: 0.0, grad: 45.0, ratio: true, nx: 2, ny: 1, gap_x: 10.0, gap_y: 10.0, n: 6, cx: 0.0, cy: 0.0, span: 360.0 }
+    }
+}
+
+impl MillUi {
+    pub fn can_drag(&self) -> bool {
+        self.pick.is_none() && (self.arrange || self.text.is_some())
+    }
+}
+
+fn vorlagen_file() -> Option<PathBuf> {
+    config_path().map(|p| p.with_file_name("vorlagen_fraesen.json"))
 }
 
 impl Default for MillUi {
     fn default() -> Self {
-        MillUi { fly: None, pick: None, clip: None, act_tool: None, table_open: true, tool_win: false, adv: false, msg_open: false, tools_dirty: false, cursor: None, way: None }
+        MillUi { fly: None, pick: None, clip: None, act_tool: None, table_open: true, tool_win: false, adv: false, msg_open: false, tools_dirty: false, cursor: None, way: None, text: None, font_find: String::new(), arrange: false, grab: None, arr: Arr::default(), vorl: None }
     }
 }
 
@@ -88,6 +131,8 @@ impl App {
         self.edit_card(ctx, rect);
         self.pick_banner(ctx, rect);
         self.mill_windows(ctx, rect);
+        self.text_window(ctx, rect);
+        self.arrange_window(ctx, rect);
         if self.mu.tools_dirty && !ctx.input(|i| i.pointer.any_down()) && !ctx.wants_keyboard_input() {
             self.mu.tools_dirty = false;
             if let Err(e) = save_tools(&self.project.tools) {
@@ -116,7 +161,7 @@ impl App {
             (F::Fly(Fly::Ausschnitt), Icon::MillOut, "Ausschnitt", "Entlang einer Kontur ausschneiden – außen herum oder innen"),
             (F::Op(OpKind::Tasche), Icon::Pocket, "Tasche", OpKind::Tasche.help()),
             (F::Fly(Fly::Loch), Icon::DrillTop, "Bohren", "Löcher bohren oder als Kreistasche fräsen"),
-            (F::Op(OpKind::AufLinie), Icon::Engrave, "Gravur", OpKind::AufLinie.help()),
+            (F::Fly(Fly::Gravur), Icon::Engrave, "Gravur", "Auf der Linie gravieren oder V-Carving für Schriften und Verzierungen"),
             (F::Fly(Fly::Gewinde), Icon::ThreadMillIn, "Gewinde", "Gewinde fräsen – innen oder außen"),
             (F::Op(OpKind::Fase), Icon::Chamfer, "Fase", OpKind::Fase.help()),
             (F::Null, Icon::Zero, "Nullpunkt", "Werkstück-Nullpunkt X0 Y0 Z0 festlegen"),
@@ -134,6 +179,7 @@ impl App {
         fn subs(g: Fly) -> Vec<(Icon, &'static str, OpKind)> {
             match g {
                 Fly::Ausschnitt => vec![(Icon::MillOut, "Außen", OpKind::KonturAussen), (Icon::MillIn, "Innen", OpKind::KonturInnen)],
+                Fly::Gravur => vec![(Icon::Engrave, "Auf Linie", OpKind::AufLinie), (Icon::VCarve, "V-Carving", OpKind::VCarve)],
                 Fly::Loch => vec![(Icon::DrillTop, "Bohren", OpKind::Bohren), (Icon::CirclePocket, "Kreistasche", OpKind::Kreistasche)],
                 Fly::Gewinde => vec![(Icon::ThreadMillIn, "Innen", OpKind::GewindeInnen), (Icon::ThreadMillOut, "Außen", OpKind::GewindeAussen)],
             }
@@ -457,7 +503,7 @@ impl App {
         ui.add_space(3.0);
         let n = self.project.contours.len();
         if n == 0 {
-            ui.label(RichText::new("Links unten eine Zeichnung laden (DXF) oder selbst zeichnen.").color(MUTED));
+            ui.label(RichText::new("Links unten eine Zeichnung laden (DXF, SVG), selbst zeichnen oder Text einfügen.").color(MUTED));
             return;
         }
         let mut bb = BBox::empty();
@@ -475,6 +521,16 @@ impl App {
             let t = if self.sel.len() == 1 { self.project.contours[*self.sel.iter().next().unwrap()].describe() } else { format!("{} Konturen gewählt", self.sel.len()) };
             ui.label(RichText::new(t).size(13.0).color(theme::accent()));
             ui.label(RichText::new("Links eine Funktion wählen – sie gilt für alle gewählten.").size(12.5).color(MUTED));
+            ui.horizontal(|ui| {
+                let b = |ui: &mut Ui, t: &str| ui.add(egui::Button::new(RichText::new(t).size(12.5).color(theme::accent())).fill(BTN).stroke(Stroke::new(1.0f32, theme::accent())));
+                let g = self.sel.iter().next().and_then(|&c| self.project.contours.get(c)).map_or(0, |c| c.group);
+                if g != 0 && self.project.texts.iter().any(|t| t.group == g) && b(ui, "Text ändern").clicked() {
+                    self.edit_text(g);
+                }
+                if b(ui, "Anordnen …").on_hover_text("Verschieben, drehen, spiegeln, skalieren, vervielfältigen, verbinden").clicked() {
+                    self.mu.arrange = true;
+                }
+            });
         }
         ui.horizontal(|ui| {
             let b = |ui: &mut Ui, t: &str, tip: &str| ui.add(egui::Button::new(RichText::new(t).size(12.5)).fill(BTN).stroke(Stroke::new(1.0f32, LINE))).on_hover_text(tip).clicked();
@@ -533,6 +589,13 @@ impl App {
                 op.contours = self.project.ops[i].contours.clone();
             }
         });
+        ui.horizontal(|ui| {
+            self.vorlagen_menu(ui, &mut op);
+            let g = op.contours.first().and_then(|&c| self.project.contours.get(c)).map_or(0, |c| c.group);
+            if g != 0 && self.project.texts.iter().any(|t| t.group == g) && ui.add(egui::Button::new(RichText::new("Text ändern").size(12.0)).fill(BTN).stroke(Stroke::new(1.0f32, LINE))).clicked() {
+                self.edit_text(g);
+            }
+        });
         ui.add_space(3.0);
         let total = self.project.ops.len();
         let mut nr = i as u32 + 1;
@@ -551,7 +614,7 @@ impl App {
                 lab(ui, "Fasenbreite", "");
                 fld(ui, dvk(&mut op.chamfer).speed(0.02).range(0.01..=50.0).max_decimals(3).suffix(" mm"), true, "Breite der Fase an der Oberfläche");
             } else {
-                lab(ui, if op.kind.is_thread() { "Länge" } else { "Tiefe" }, "ab Oberfläche");
+                lab(ui, if op.kind.is_thread() { "Länge" } else if op.kind == OpKind::VCarve { "Tiefe max." } else { "Tiefe" }, "ab Oberfläche");
                 fld(ui, dvk(&mut op.depth).speed(0.05).range(0.0..=500.0).max_decimals(3).suffix(" mm"), true, "Gesamte Tiefe ab der Oberfläche – gilt für alle gewählten Konturen");
             }
             nr_f(ui, &mut nr);
@@ -678,6 +741,17 @@ impl App {
                     fld(ui, dvk(&mut op.stepover_pct).speed(0.5).range(5.0..=95.0).max_decimals(0).suffix(" % Ø"), false, "Abstand der Kreisbahnen in Prozent vom Fräserdurchmesser");
                     ui.end_row();
                 }
+                OpKind::VCarve => {
+                    step(ui, &mut op, sd, step_tip);
+                    surf(ui, &mut op);
+                    ui.end_row();
+                    lab(ui, "Boden", "ebene Fläche");
+                    ui.checkbox(&mut op.flat, "räumen").on_hover_text("Wo die Form breiter ist, als die Tiefe erlaubt, den ebenen Boden mit dem Stichel ausräumen. Bei großen Flächen besser vorher eine Tasche mit dem Schaftfräser.");
+                    ui.end_row();
+                    if let Some(t) = &tool {
+                        info = if t.kind.is_vbit() { format!("Stichel {}° – die Tiefe folgt der Breite der Form", komma(t.angle, 0)) } else { "Achtung: Gravierstichel (V) wählen".into() };
+                    }
+                }
                 OpKind::Fase => {
                     lab(ui, "Spitze tiefer", "");
                     fld(ui, dvk(&mut op.chamfer_extra).speed(0.02).range(0.0..=10.0).max_decimals(3).suffix(" mm"), false, "So weit steht die Spitze unter der Fase, damit die Kante sauber wird");
@@ -725,7 +799,7 @@ impl App {
         }
         ui.horizontal(|ui| {
             if let Some(t) = &tool {
-                ui.label(RichText::new(format!("{} · {} U/min · {} mm/min", t.label(), komma(t.rpm, 0), komma(if op.kind == OpKind::Bohren { t.plunge } else { t.feed }, 0))).size(12.0).color(MUTED));
+                ui.label(RichText::new(format!("T{} Ø{} · {} U/min · {} mm/min", t.id, komma(t.diameter, 3).trim_end_matches('0').trim_end_matches(','), komma(t.rpm, 0), komma(if op.kind == OpKind::Bohren { t.plunge } else { t.feed }, 0))).size(12.0).color(MUTED));
             } else {
                 ui.label(RichText::new(format!("Werkzeug T{} fehlt – oben eines anklicken", op.tool_id)).size(12.5).color(Color32::from_rgb(255, 90, 90)));
             }
@@ -770,7 +844,7 @@ impl App {
             if fbtn(ui, Icon::Gear, "Wirbeln", op.troch && tr, tr, sz).on_hover_text("Wirbelfräsen: breitere Nut aus kleinen Kreisen, volle Tiefe mit wenig Belastung").clicked() {
                 op.troch = !op.troch;
             }
-            if fbtn(ui, Icon::Zero, "Start", op.start_pt.is_some(), k != OpKind::Bohren && !k.is_thread(), sz).on_hover_text("Startpunkt auf der Kontur setzen (nochmal = automatisch)").clicked() {
+            if fbtn(ui, Icon::Zero, "Start", op.start_pt.is_some(), !matches!(k, OpKind::Bohren | OpKind::VCarve) && !k.is_thread(), sz).on_hover_text("Startpunkt auf der Kontur setzen (nochmal = automatisch)").clicked() {
                 if op.start_pt.take().is_none() {
                     start = true;
                 }
@@ -803,10 +877,12 @@ impl App {
                             act = id;
                         }
                     };
-                    b(ui, Icon::Dxf, "Laden", "dxf", true, false, "DXF-Zeichnung laden – geht auch durch Hineinziehen. Maße in mm.");
+                    b(ui, Icon::Dxf, "Laden", "dxf", true, false, "Zeichnung laden (DXF oder SVG) – geht auch durch Hineinziehen");
                     b(ui, Icon::Sketch, "Zeichnen", "sketch", true, false, "Frästeil selbst zeichnen oder die vorhandene Skizze bearbeiten");
                     b(ui, Icon::Circle, "Kreis", "kreis", true, false, "Kreis mit Koordinaten einfügen, z. B. für eine Bohrung");
                     b(ui, Icon::Rect, "Rechteck", "rechteck", true, false, "Rechteck mit Koordinaten einfügen");
+                    b(ui, Icon::Text, "Text", "text", true, self.mu.text.is_some(), "Text einfügen – mit jeder Schrift des Rechners oder einer einlinigen Gravurschrift");
+                    b(ui, Icon::Arrange, "Anordnen", "arrange", !self.sel.is_empty() || self.mu.arrange, self.mu.arrange, "Gewählte Konturen verschieben, drehen, spiegeln, skalieren, vervielfältigen, verbinden oder löschen");
                     ui.separator();
                     b(ui, Icon::Copy, "Kopieren", "copy", has, false, "Bearbeitung kopieren (Strg+C)");
                     b(ui, Icon::Paste, "Einfügen", "paste", self.mu.clip.is_some(), false, "Bearbeitung einfügen (Strg+V). Sind Konturen gewählt, gilt sie für diese.");
@@ -832,6 +908,8 @@ impl App {
         }
         match act {
             "dxf" => self.open_dxf_dialog(),
+            "text" => self.new_text(),
+            "arrange" => self.mu.arrange = !self.mu.arrange,
             "sketch" => self.sketch_req = true,
             "kreis" => self.dialog = Some(Dialog::Kreis { x: 0.0, y: 0.0, d: 10.0 }),
             "rechteck" => self.dialog = Some(Dialog::Rechteck { x: 0.0, y: 0.0, w: 50.0, h: 30.0 }),
@@ -1029,6 +1107,361 @@ impl App {
         }
     }
 
+    // ------------------------------------------------------------- Vorlagen
+
+    fn vorlagen_menu(&mut self, ui: &mut Ui, op: &mut Operation) {
+        let list = self.mu.vorl.get_or_insert_with(|| vorlagen_file().and_then(|f| std::fs::read_to_string(f).ok()).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default());
+        let mut save = false;
+        let mut del = None;
+        let mut hinw = None;
+        ui.menu_button(RichText::new("Vorlage ⏷").size(12.0), |ui| {
+            ui.set_min_width(230.0);
+            let mut any = false;
+            let kind = op.kind;
+            for (i, v) in list.iter().enumerate().filter(|(_, v)| v.kind == kind) {
+                any = true;
+                ui.horizontal(|ui| {
+                    if ui.button(&v.name).on_hover_text("Diese Einstellungen übernehmen").clicked() {
+                        // alles außer Name, Konturen und Lage
+                        let old = op.clone();
+                        *op = v.clone();
+                        op.name = old.name;
+                        op.contours = old.contours;
+                        op.enabled = old.enabled;
+                        op.z_top = old.z_top;
+                        op.start_pt = old.start_pt;
+                        if !self.project.tools.iter().any(|t| t.id == op.tool_id) {
+                            op.tool_id = old.tool_id;
+                        }
+                        hinw = Some(format!("Vorlage „{}“ übernommen", v.name));
+                        ui.close();
+                    }
+                    if ui.small_button("✖").on_hover_text("Vorlage löschen").clicked() {
+                        del = Some(i);
+                    }
+                });
+            }
+            if !any {
+                ui.label(RichText::new(format!("noch keine Vorlage für „{}“", op.kind.label())).size(12.0).color(MUTED));
+            }
+            ui.separator();
+            if ui.button(format!("„{}“ als Vorlage speichern", op.name)).on_hover_text("Werkzeug, Tiefe und alle Werte merken. Der Name kommt vom Schritt (unter „Erweitert“ änderbar).").clicked() {
+                save = true;
+                ui.close();
+            }
+        });
+        if save {
+            let mut v = op.clone();
+            v.contours.clear();
+            v.start_pt = None;
+            list.retain(|x| !(x.kind == v.kind && x.name == v.name));
+            hinw = Some(format!("Vorlage „{}“ gespeichert", v.name));
+            list.push(v);
+        }
+        if let Some(i) = del {
+            list.remove(i);
+        }
+        if save || del.is_some() {
+            if let (Some(f), Ok(s)) = (vorlagen_file(), serde_json::to_string_pretty(list)) {
+                if let Some(d) = f.parent() {
+                    let _ = std::fs::create_dir_all(d);
+                }
+                if let Err(e) = std::fs::write(&f, s) {
+                    hinw = Some(format!("Vorlage nicht gespeichert: {}", e));
+                }
+            }
+        }
+        if let Some(h) = hinw {
+            self.status = h;
+        }
+    }
+
+    // ------------------------------------------------------------- Text
+
+    pub(super) fn new_text(&mut self) {
+        self.mu.pick = None;
+        self.mu.fly = None;
+        self.sel_op = None;
+        self.view.d3 = false;
+        let g = anordnen::next_group(&self.project);
+        let c = self.view.c;
+        let last = self.project.texts.last().cloned().unwrap_or_default();
+        let o = self.project.zero_xyz().0;
+        let empty = self.project.contours.is_empty();
+        let t = TextObj { group: g, text: "Text".into(), x: if empty { o.x } else { c.x.round() }, y: if empty { o.y } else { c.y.round() }, angle: 0.0, ..last };
+        self.project.texts.push(t);
+        self.mu.text = Some(g);
+        self.apply_text(g);
+        if empty {
+            self.view.fitted = false;
+        }
+    }
+
+    fn edit_text(&mut self, g: u32) {
+        self.mu.text = Some(g);
+        self.mu.pick = None;
+        self.sel = self.project.contours.iter().enumerate().filter(|(_, c)| c.group == g).map(|x| x.0).collect();
+    }
+
+    /// Konturen des Textes neu erzeugen
+    fn apply_text(&mut self, g: u32) {
+        let Some(t) = self.project.texts.iter().find(|t| t.group == g).cloned() else { return };
+        match schrift::outline(&t) {
+            Ok(v) => {
+                self.sel = anordnen::ersetzen(&mut self.project, g, v);
+                self.status = String::new();
+            }
+            Err(e) => self.status = e,
+        }
+    }
+
+    fn text_window(&mut self, ctx: &egui::Context, rect: Rect) {
+        let Some(g) = self.mu.text else { return };
+        let Some(k) = self.project.texts.iter().position(|t| t.group == g) else {
+            self.mu.text = None;
+            return;
+        };
+        let mut t = self.project.texts[k].clone();
+        let zero = self.project.zero_xyz().0;
+        let mut open = true;
+        let (mut done, mut del) = (false, false);
+        egui::Window::new("Text").id(Id::new("mill_text")).open(&mut open).collapsible(false).resizable(false).default_pos(rect.left_top() + Vec2::new(200.0, 60.0)).show(ctx, |ui| {
+            ui.set_width(330.0);
+            ui.add(egui::TextEdit::multiline(&mut t.text).desired_rows(2).desired_width(f32::INFINITY).font(FontId::proportional(16.0)));
+            egui::Grid::new("txtg").num_columns(4).spacing([10.0, 6.0]).show(ui, |ui| {
+                lab(ui, "Höhe", "der Großbuchstaben");
+                fld(ui, dvk(&mut t.height).speed(0.1).range(0.5..=1000.0).max_decimals(2).suffix(" mm"), true, "Höhe der Großbuchstaben");
+                lab(ui, "Abstand", "der Buchstaben");
+                fld(ui, dvk(&mut t.spacing).speed(0.5).range(-50.0..=300.0).max_decimals(0).suffix(" %"), false, "zusätzlicher Abstand zwischen den Buchstaben, in Prozent der Höhe");
+                ui.end_row();
+                let (mut x, mut y) = (t.x - zero.x, t.y - zero.y);
+                lab(ui, "X", "vom Nullpunkt");
+                fld(ui, dvk(&mut x).speed(0.1).range(-10000.0..=10000.0).max_decimals(3).suffix(" mm"), false, "Lage der Grundlinie, bezogen auf den Nullpunkt. Den Text kannst du auch mit der Maus ziehen.");
+                lab(ui, "Y", "vom Nullpunkt");
+                fld(ui, dvk(&mut y).speed(0.1).range(-10000.0..=10000.0).max_decimals(3).suffix(" mm"), false, "Lage der Grundlinie, bezogen auf den Nullpunkt");
+                ui.end_row();
+                t.x = x + zero.x;
+                t.y = y + zero.y;
+                lab(ui, "Winkel", "");
+                fld(ui, dvk(&mut t.angle).speed(0.5).range(-360.0..=360.0).max_decimals(1).suffix("°"), false, "Text drehen");
+                lab(ui, "Zeilen", "Abstand");
+                fld(ui, dvk(&mut t.line).speed(1.0).range(50.0..=500.0).max_decimals(0).suffix(" %"), false, "Zeilenabstand in Prozent der Höhe");
+                ui.end_row();
+            });
+            ui.horizontal(|ui| {
+                for (a, n) in [(Align::Links, "links"), (Align::Mitte, "mittig"), (Align::Rechts, "rechts")] {
+                    ui.radio_value(&mut t.align, a, n);
+                }
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                lab(ui, "Schrift", "");
+                ui.add(egui::TextEdit::singleline(&mut self.mu.font_find).desired_width(130.0).hint_text("suchen …"));
+                ui.label(RichText::new(&t.font).size(12.5).color(theme::accent()));
+            });
+            let find = self.mu.font_find.to_lowercase();
+            egui::ScrollArea::vertical().id_salt("fonts").max_height(150.0).show(ui, |ui| {
+                ui.set_width(320.0);
+                let names = [schrift::EINLINIG, schrift::EINGEBAUT].into_iter().chain(schrift::system_fonts().iter().map(|f| f.0.as_str()));
+                for n in names.filter(|n| find.is_empty() || n.to_lowercase().contains(&find)) {
+                    if ui.selectable_label(t.font == n, n).clicked() {
+                        t.font = n.to_string();
+                    }
+                }
+            });
+            ui.add_space(4.0);
+            ui.label(RichText::new(if t.font == schrift::EINLINIG { "Danach links „Gravur › Auf Linie“ wählen." } else { "Danach links „Gravur › V-Carving“, „Tasche“ oder „Ausschnitt“ wählen." }).size(12.0).color(MUTED));
+            ui.horizontal(|ui| {
+                done = ui.add(egui::Button::new(RichText::new("Fertig").color(theme::ON_ACCENT)).fill(theme::accent())).clicked();
+                del = ui.button("Löschen").clicked();
+            });
+        });
+        if t != self.project.texts[k] {
+            self.project.texts[k] = t;
+            self.apply_text(g);
+        }
+        if del {
+            let ids: BTreeSet<usize> = self.project.contours.iter().enumerate().filter(|(_, c)| c.group == g).map(|x| x.0).collect();
+            anordnen::loeschen(&mut self.project, &ids);
+            self.project.texts.retain(|t| t.group != g);
+            self.sel.clear();
+        }
+        if del || done || !open {
+            self.mu.text = None;
+        }
+    }
+
+    // ------------------------------------------------------------- Anordnen
+
+    pub(super) fn delete_contours(&mut self) {
+        let n = self.sel.len();
+        anordnen::loeschen(&mut self.project, &self.sel);
+        self.sel.clear();
+        self.sel_op = None;
+        self.mu.pick = None;
+        self.status = format!("{} Kontur(en) gelöscht – Strg+Z holt sie zurück", n);
+    }
+
+    fn arrange_window(&mut self, ctx: &egui::Context, rect: Rect) {
+        if !self.mu.arrange {
+            return;
+        }
+        use anordnen::Abb;
+        self.sel.retain(|&i| i < self.project.contours.len());
+        let zero = self.project.zero_xyz().0;
+        let bb = anordnen::bbox_of(&self.project, &self.sel);
+        let mut open = true;
+        let mut abb: Option<Abb> = None;
+        let mut copies: Vec<Abb> = Vec::new();
+        let mut act = "";
+        egui::Window::new("Anordnen").id(Id::new("mill_arr")).open(&mut open).collapsible(false).resizable(false).default_pos(rect.left_top() + Vec2::new(200.0, 60.0)).show(ctx, |ui| {
+            ui.set_width(330.0);
+            if !bb.is_valid() {
+                ui.label(RichText::new("Konturen wählen, die bewegt oder vervielfältigt werden sollen.").color(MUTED));
+                return;
+            }
+            let c = bb.center();
+            let (w, h) = (bb.max.x - bb.min.x, bb.max.y - bb.min.y);
+            ui.label(RichText::new(format!("{} Konturen, {} × {} mm – auch mit der Maus ziehbar", self.sel.len(), komma(w, 2), komma(h, 2))).size(12.5).color(theme::accent()));
+            let head = |ui: &mut Ui, t: &str| {
+                ui.add_space(4.0);
+                ui.label(RichText::new(t).strong().size(13.0));
+            };
+            let go = |ui: &mut Ui, t: &str, tip: &str| ui.add(egui::Button::new(RichText::new(t).size(12.5)).fill(BTN).stroke(Stroke::new(1.0f32, LINE))).on_hover_text(tip).clicked();
+            let a = &mut self.mu.arr;
+            head(ui, "Lage");
+            ui.horizontal(|ui| {
+                let (mut x, mut y) = (bb.min.x - zero.x, bb.min.y - zero.y);
+                lab(ui, "links X", "linke Kante, vom Nullpunkt");
+                let cx = fld(ui, dvk(&mut x).speed(0.1).range(-10000.0..=10000.0).max_decimals(3), false, "linke Kante der Auswahl, vom Nullpunkt aus").changed();
+                lab(ui, "vorne Y", "vordere Kante, vom Nullpunkt");
+                let cy = fld(ui, dvk(&mut y).speed(0.1).range(-10000.0..=10000.0).max_decimals(3), false, "vordere Kante der Auswahl, vom Nullpunkt aus").changed();
+                if cx || cy {
+                    abb = Some(Abb::schieben(P::new(x + zero.x - bb.min.x, y + zero.y - bb.min.y)));
+                }
+            });
+            ui.horizontal(|ui| {
+                lab(ui, "um X", "");
+                fld(ui, dvk(&mut a.dx).speed(0.1).range(-10000.0..=10000.0).max_decimals(3), false, "so weit nach rechts");
+                lab(ui, "um Y", "");
+                fld(ui, dvk(&mut a.dy).speed(0.1).range(-10000.0..=10000.0).max_decimals(3), false, "so weit nach hinten");
+                if go(ui, "Verschieben", "um diese Maße verschieben") {
+                    abb = Some(Abb::schieben(P::new(a.dx, a.dy)));
+                }
+            });
+            head(ui, "Drehen und Spiegeln");
+            ui.horizontal(|ui| {
+                fld(ui, dvk(&mut a.grad).speed(0.5).range(-360.0..=360.0).max_decimals(3).suffix("°"), false, "Winkel, gegen den Uhrzeigersinn");
+                if go(ui, "Drehen", "um die Mitte der Auswahl drehen") {
+                    abb = Some(Abb::drehen(a.grad, c));
+                }
+                if go(ui, "90°", "um 90° gegen den Uhrzeigersinn") {
+                    abb = Some(Abb::drehen(90.0, c));
+                }
+                if go(ui, "↔", "links und rechts vertauschen") {
+                    abb = Some(Abb::spiegeln(true, c));
+                }
+                if go(ui, "↕", "vorne und hinten vertauschen") {
+                    abb = Some(Abb::spiegeln(false, c));
+                }
+            });
+            head(ui, "Größe");
+            ui.horizontal(|ui| {
+                let (mut nw, mut nh) = (w, h);
+                let cw = w > 1e-6 && fld(ui, dvk(&mut nw).speed(0.1).range(0.01..=10000.0).max_decimals(3).suffix(" mm"), false, "Breite (linke vordere Ecke bleibt)").changed();
+                let ch = h > 1e-6 && fld(ui, dvk(&mut nh).speed(0.1).range(0.01..=10000.0).max_decimals(3).suffix(" mm"), false, "Höhe (linke vordere Ecke bleibt)").changed();
+                ui.checkbox(&mut a.ratio, "Verhältnis").on_hover_text("Breite und Höhe gemeinsam ändern");
+                if cw || ch {
+                    let (fx, fy) = (if cw { nw / w } else { 1.0 }, if ch { nh / h } else { 1.0 });
+                    let f = if cw { fx } else { fy };
+                    abb = Some(if a.ratio { Abb::skalieren(f, f, bb.min) } else { Abb::skalieren(fx, fy, bb.min) });
+                }
+            });
+            head(ui, "Vervielfältigen");
+            ui.horizontal(|ui| {
+                lab(ui, "Spalten", "");
+                ui.add(egui::DragValue::new(&mut a.nx).speed(0.03).range(1..=100));
+                lab(ui, "Reihen", "");
+                ui.add(egui::DragValue::new(&mut a.ny).speed(0.03).range(1..=100));
+                lab(ui, "Luft", "zwischen den Teilen, X und Y");
+                ui.add(dvk(&mut a.gap_x).speed(0.1).range(-1000.0..=1000.0).max_decimals(2)).on_hover_text("Abstand zwischen den Kopien in X (mm). Fürs Ausschneiden mindestens Fräser-Ø.");
+                ui.add(dvk(&mut a.gap_y).speed(0.1).range(-1000.0..=1000.0).max_decimals(2)).on_hover_text("Abstand zwischen den Kopien in Y (mm)");
+                if go(ui, "Anlegen", "Bearbeitungen gelten auch für die Kopien") {
+                    for j in 0..a.ny {
+                        for i in 0..a.nx {
+                            if i + j > 0 {
+                                copies.push(Abb::schieben(P::new(i as f64 * (w + a.gap_x), j as f64 * (h + a.gap_y))));
+                            }
+                        }
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                lab(ui, "im Kreis", "Anzahl gesamt");
+                ui.add(egui::DragValue::new(&mut a.n).speed(0.03).range(2..=360)).on_hover_text("Anzahl mit dem Original");
+                lab(ui, "um X, Y", "Mitte, vom Nullpunkt");
+                ui.add(dvk(&mut a.cx).speed(0.1).range(-10000.0..=10000.0).max_decimals(3));
+                ui.add(dvk(&mut a.cy).speed(0.1).range(-10000.0..=10000.0).max_decimals(3));
+                ui.add(dvk(&mut a.span).speed(1.0).range(-360.0..=360.0).max_decimals(1).suffix("°")).on_hover_text("Winkel vom ersten bis zum letzten Teil (360° = rundherum)");
+                if go(ui, "Anlegen ", "Kopien im Kreis, z. B. ein Lochkreis") {
+                    let full = a.span.abs() > 359.9;
+                    let st = a.span / if full { a.n as f64 } else { (a.n - 1).max(1) as f64 };
+                    copies = (1..a.n).map(|i| Abb::drehen(st * i as f64, P::new(a.cx + zero.x, a.cy + zero.y))).collect();
+                }
+            });
+            head(ui, "Linien");
+            ui.horizontal(|ui| {
+                if go(ui, "Verbinden", "offene Linien an den nächsten Enden zu einem Zug verbinden") {
+                    act = "join";
+                }
+                if go(ui, "Schließen", "verbinden und zu einer geschlossenen Kontur machen – auch über Lücken") {
+                    act = "close";
+                }
+                if go(ui, "Gruppieren", "ein Klick wählt danach alle zusammen") {
+                    act = "group";
+                }
+                if go(ui, "Lösen", "Gruppe aufheben") {
+                    act = "ungroup";
+                }
+                if go(ui, "Löschen", "gewählte Konturen entfernen (Entf)") {
+                    act = "del";
+                }
+            });
+        });
+        if let Some(a) = abb {
+            anordnen::anwenden(&mut self.project, &self.sel, a);
+        }
+        if !copies.is_empty() {
+            let n = copies.len();
+            let neu = anordnen::kopieren(&mut self.project, &self.sel, &copies);
+            self.sel.extend(neu);
+            self.view.fitted = false;
+            self.status = format!("{} Kopien angelegt – die Bearbeitungen gelten auch für sie", n);
+        }
+        match act {
+            "join" | "close" => match anordnen::verbinden(&mut self.project, &self.sel, act == "close") {
+                Ok(i) => {
+                    self.sel = [i].into();
+                    self.status = format!("Verbunden: {}", self.project.contours[i].describe());
+                }
+                Err(e) => self.status = e,
+            },
+            "group" | "ungroup" => {
+                let g = if act == "group" { anordnen::next_group(&self.project) } else { 0 };
+                for &i in &self.sel {
+                    self.project.contours[i].group = g;
+                }
+                let used: BTreeSet<u32> = self.project.contours.iter().map(|c| c.group).collect();
+                self.project.texts.retain(|t| used.contains(&t.group));
+            }
+            "del" => self.delete_contours(),
+            _ => {}
+        }
+        if !open {
+            self.mu.arrange = false;
+        }
+    }
+
     fn mill_windows(&mut self, ctx: &egui::Context, rect: Rect) {
         if self.mu.msg_open {
             let mut open = true;
@@ -1087,6 +1520,7 @@ fn tool_ok(k: OpKind, t: &Tool) -> bool {
         OpKind::Bohren => t.kind == ToolKind::Bohrer || t.kind.is_endmill(),
         OpKind::GewindeInnen | OpKind::GewindeAussen => t.kind == ToolKind::Gewindefraeser,
         OpKind::Fase => t.kind.is_vbit() || t.kind == ToolKind::Bohrer,
+        OpKind::VCarve => t.kind.is_vbit(),
         OpKind::AufLinie => t.kind != ToolKind::Gewindefraeser,
         _ => t.kind.is_endmill(),
     }

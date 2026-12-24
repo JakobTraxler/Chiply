@@ -107,7 +107,7 @@ pub fn order_points(pts: &[P], start: P) -> Vec<usize> {
 
 fn rank(k: OpKind) -> i32 {
     match k {
-        OpKind::AufLinie => 0,
+        OpKind::AufLinie | OpKind::VCarve => 0,
         OpKind::Bohren => 1,
         OpKind::GewindeInnen => 2,
         OpKind::Tasche | OpKind::Kreistasche => 3,

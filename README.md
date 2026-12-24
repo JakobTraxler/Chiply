@@ -5,7 +5,7 @@
 
 ![Drehen: Schruppen außen](docs/bilder/drehen.png)
 
-Teil laden, Bearbeitungen anklicken, Programm speichern. Chiply erzeugt aus STEP, DXF oder einer eigenen Skizze fertigen G-Code, fürs Drehen (grblHAL) und fürs Fräsen (grblHAL oder Estlcam als Steuerung). Die Oberfläche ist auf Deutsch.
+Teil laden, Bearbeitungen anklicken, Programm speichern. Chiply erzeugt aus STEP, DXF, SVG oder einer eigenen Skizze fertigen G-Code, fürs Drehen (grblHAL) und fürs Fräsen (grblHAL oder Estlcam als Steuerung). Die Oberfläche ist auf Deutsch.
 
 ## Drehen
 
@@ -33,10 +33,15 @@ Teil laden, Bearbeitungen anklicken, Programm speichern. Chiply erzeugt aus STEP
 - **Taschen** konturparallel, als Spirale, adaptiv (gleichbleibender Eingriff), im Zickzack, einseitig oder mit Wirbelfräsen. Inseln bleiben stehen, Restecken räumt ein kleinerer Fräser.
 - **Eintauchen** mit Helix, Rampe, senkrecht oder in ein vorgebohrtes Loch.
 - **Laufweg optimieren:** wenig Werkzeugwechsel, kurze Wege.
+- **Text** mit jeder Schrift des Rechners oder einer einlinigen Gravurschrift, **V-Carving** für Schriften und Verzierungen.
+- **Anordnen:** verschieben (auch mit der Maus), drehen, spiegeln, skalieren, vervielfältigen im Raster oder im Kreis.
+- Laden aus DXF und SVG oder selbst zeichnen. Einstellungen als Vorlage speichern.
 - Ausschnitte mit Haltestegen, Bohren, Kreistaschen, Gewindefräsen, Gravuren, Fasen.
 - 2D- und 3D-Ansicht, Simulation, Übergabe an Estlcam CNC mit einem Knopf (noch in Erprobung).
 
-![Fräsen in 3D](docs/bilder/fraesen_3d.png)
+| Fertiges Werkstück in 3D | Schild mit V-Carving |
+|---|---|
+| ![Fräsen in 3D](docs/bilder/fraesen_3d.png) | ![Schild](docs/bilder/schild_3d.png) |
 
 ## Installieren
 

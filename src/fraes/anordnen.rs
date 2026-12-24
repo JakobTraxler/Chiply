@@ -1,0 +1,240 @@
+//! Konturen verschieben, drehen, spiegeln, skalieren, vervielfältigen, verbinden, gruppieren.
+
+use crate::fraes::geom::*;
+use crate::fraes::model::*;
+use std::collections::BTreeSet;
+
+/// Lineare Abbildung mit Verschiebung
+#[derive(Clone, Copy, Debug)]
+pub struct Abb {
+    pub m: [f64; 4],
+    pub t: P,
+}
+
+impl Abb {
+    pub fn schieben(d: P) -> Abb {
+        Abb { m: [1.0, 0.0, 0.0, 1.0], t: d }
+    }
+    fn um(m: [f64; 4], c: P) -> Abb {
+        Abb { m, t: P::new(c.x - m[0] * c.x - m[1] * c.y, c.y - m[2] * c.x - m[3] * c.y) }
+    }
+    pub fn drehen(grad: f64, c: P) -> Abb {
+        let (s, k) = grad.to_radians().sin_cos();
+        Abb::um([k, -s, s, k], c)
+    }
+    /// links/rechts bzw. oben/unten vertauschen
+    pub fn spiegeln(lr: bool, c: P) -> Abb {
+        Abb::um(if lr { [-1.0, 0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0, -1.0] }, c)
+    }
+    pub fn skalieren(fx: f64, fy: f64, c: P) -> Abb {
+        Abb::um([fx, 0.0, 0.0, fy], c)
+    }
+    pub fn p(&self, q: P) -> P {
+        P::new(self.m[0] * q.x + self.m[1] * q.y + self.t.x, self.m[2] * q.x + self.m[3] * q.y + self.t.y)
+    }
+    fn contour(&self, c: &Contour) -> Contour {
+        let mut o = c.clone();
+        for q in o.pts.iter_mut() {
+            *q = self.p(*q);
+        }
+        let (a, b) = (P::new(self.m[0], self.m[2]), P::new(self.m[1], self.m[3]));
+        o.circle = c.circle.filter(|_| (a.len() - b.len()).abs() < 1e-9 && a.dot(b).abs() < 1e-9).map(|(m, r)| (self.p(m), r * a.len()));
+        o.from_sketch = false;
+        o
+    }
+}
+
+pub fn bbox_of(p: &Project, ids: &BTreeSet<usize>) -> BBox {
+    let mut b = BBox::empty();
+    for c in ids.iter().filter_map(|&i| p.contours.get(i)) {
+        let x = c.bbox();
+        b.add(x.min);
+        b.add(x.max);
+    }
+    b
+}
+
+/// gewählte Konturen verändern
+pub fn anwenden(p: &mut Project, ids: &BTreeSet<usize>, a: Abb) {
+    for &i in ids {
+        if let Some(c) = p.contours.get_mut(i) {
+            *c = a.contour(c);
+        }
+    }
+    // Startpunkte mitnehmen, wenn die ganze Bearbeitung bewegt wurde
+    for o in p.ops.iter_mut() {
+        if !o.contours.is_empty() && o.contours.iter().all(|c| ids.contains(c)) {
+            o.start_pt = o.start_pt.map(|q| a.p(q));
+        }
+    }
+    // Texte bleiben änderbar, solange sie nur verschoben, gedreht oder gleichmäßig skaliert werden
+    let (u, v) = (P::new(a.m[0], a.m[2]), P::new(a.m[1], a.m[3]));
+    let gleich = (u.len() - v.len()).abs() < 1e-9 && u.dot(v).abs() < 1e-9 && u.cross(v) > 0.0;
+    let contours = &p.contours;
+    p.texts.retain_mut(|t| {
+        let mut its = contours.iter().enumerate().filter(|(_, c)| c.group == t.group).map(|(i, _)| ids.contains(&i));
+        let (some, all) = its.try_fold((false, true), |s: (bool, bool), x| Some((s.0 || x, s.1 && x))).unwrap_or((false, false));
+        if !some {
+            return true;
+        }
+        if !all || !gleich {
+            return false;
+        }
+        let q = a.p(P::new(t.x, t.y));
+        t.x = q.x;
+        t.y = q.y;
+        t.angle += u.angle().to_degrees();
+        t.height *= u.len();
+        true
+    });
+    analyze_nesting(&mut p.contours);
+}
+
+/// alle Konturen, die mit `i` in einer Gruppe sind (oder nur `i`)
+pub fn gruppe_von(p: &Project, i: usize) -> Vec<usize> {
+    match p.contours.get(i).map(|c| c.group) {
+        Some(g) if g != 0 => p.contours.iter().enumerate().filter(|(_, c)| c.group == g).map(|x| x.0).collect(),
+        Some(_) => vec![i],
+        None => vec![],
+    }
+}
+
+/// Kopien anlegen; Bearbeitungen der Vorlage gelten auch für die Kopien. Liefert die neuen Konturen.
+pub fn kopieren(p: &mut Project, ids: &BTreeSet<usize>, lagen: &[Abb]) -> BTreeSet<usize> {
+    let mut neu = BTreeSet::new();
+    for a in lagen {
+        let mut map: Vec<(usize, usize)> = Vec::new();
+        let mut groups: Vec<(u32, u32)> = Vec::new();
+        for &i in ids {
+            let Some(c) = p.contours.get(i) else { continue };
+            let mut c = a.contour(c);
+            if c.group != 0 {
+                let g = match groups.iter().find(|g| g.0 == c.group) {
+                    Some(g) => g.1,
+                    None => {
+                        let n = next_group(p) + groups.len() as u32;
+                        groups.push((c.group, n));
+                        n
+                    }
+                };
+                c.group = g;
+            }
+            map.push((i, p.contours.len()));
+            neu.insert(p.contours.len());
+            p.contours.push(c);
+        }
+        for o in p.ops.iter_mut() {
+            for (alt, n) in &map {
+                if o.contours.contains(alt) {
+                    o.contours.push(*n);
+                }
+            }
+        }
+    }
+    analyze_nesting(&mut p.contours);
+    neu
+}
+
+pub fn next_group(p: &Project) -> u32 {
+    p.contours.iter().map(|c| c.group).chain(p.texts.iter().map(|t| t.group)).max().unwrap_or(0) + 1
+}
+
+/// Konturen löschen; Bearbeitungen und Indizes werden angepasst
+pub fn loeschen(p: &mut Project, ids: &BTreeSet<usize>) {
+    let mut map = Vec::with_capacity(p.contours.len());
+    let mut n = 0;
+    for i in 0..p.contours.len() {
+        if ids.contains(&i) {
+            map.push(None);
+        } else {
+            map.push(Some(n));
+            n += 1;
+        }
+    }
+    let mut i = 0;
+    p.contours.retain(|_| {
+        i += 1;
+        map[i - 1].is_some()
+    });
+    for o in p.ops.iter_mut() {
+        o.contours = o.contours.iter().filter_map(|&c| map.get(c).copied().flatten()).collect();
+    }
+    let used: BTreeSet<u32> = p.contours.iter().map(|c| c.group).collect();
+    p.texts.retain(|t| used.contains(&t.group));
+    analyze_nesting(&mut p.contours);
+}
+
+/// Konturen einer Gruppe durch neue ersetzen (Text geändert), Bearbeitungen bleiben zugeordnet
+pub fn ersetzen(p: &mut Project, group: u32, neu: Vec<(Vec<P>, bool)>) -> BTreeSet<usize> {
+    let alt: BTreeSet<usize> = p.contours.iter().enumerate().filter(|(_, c)| c.group == group).map(|x| x.0).collect();
+    let ops: Vec<usize> = p.ops.iter().enumerate().filter(|(_, o)| o.contours.iter().any(|c| alt.contains(c))).map(|x| x.0).collect();
+    let keep = p.texts.clone();
+    loeschen(p, &alt);
+    p.texts = keep;
+    let first = p.contours.len();
+    for (pts, closed) in neu {
+        let circle = if closed { fit_circle(&pts, 0.01) } else { None };
+        p.contours.push(Contour { pts, closed, circle, depth: 0, parent: None, from_sketch: false, group });
+    }
+    let ids: BTreeSet<usize> = (first..p.contours.len()).collect();
+    for o in ops {
+        p.ops[o].contours.extend(ids.iter().copied());
+    }
+    analyze_nesting(&mut p.contours);
+    ids
+}
+
+/// Offene Linien der Auswahl an den nächstgelegenen Enden verbinden (auch über Lücken).
+/// `schliessen` = zum Schluss Anfang und Ende verbinden. Liefert die neue Kontur.
+pub fn verbinden(p: &mut Project, ids: &BTreeSet<usize>, schliessen: bool) -> Result<usize, String> {
+    let mut rest: Vec<Vec<P>> = ids.iter().filter_map(|&i| p.contours.get(i)).filter(|c| !c.closed).map(|c| c.pts.clone()).collect();
+    if rest.is_empty() {
+        return Err("Zum Verbinden offene Linien wählen – geschlossene Konturen sind schon fertig".into());
+    }
+    let mut l = rest.remove(0);
+    while !rest.is_empty() {
+        let mut best = (f64::INFINITY, 0, 0);
+        for (i, r) in rest.iter().enumerate() {
+            let (a, b, s, e) = (l[0], *l.last().unwrap(), r[0], *r.last().unwrap());
+            for (k, d) in [b.dist(s), b.dist(e), a.dist(e), a.dist(s)].into_iter().enumerate() {
+                if d < best.0 {
+                    best = (d, i, k);
+                }
+            }
+        }
+        let mut r = rest.remove(best.1);
+        match best.2 {
+            0 => {}
+            1 => r.reverse(),
+            2 => std::mem::swap(&mut l, &mut r),
+            _ => {
+                r.reverse();
+                std::mem::swap(&mut l, &mut r);
+            }
+        }
+        let skip = usize::from(l.last().unwrap().dist(r[0]) < 1e-6);
+        l.extend_from_slice(&r[skip..]);
+    }
+    let zu = schliessen || l.len() > 2 && l[0].dist(*l.last().unwrap()) < 0.02;
+    if zu {
+        while l.len() > 3 && l[0].dist(*l.last().unwrap()) < 0.02 {
+            l.pop();
+        }
+        if l.len() < 3 {
+            return Err("Daraus lässt sich keine geschlossene Kontur machen".into());
+        }
+    }
+    let weg: BTreeSet<usize> = ids.iter().copied().filter(|&i| p.contours.get(i).map_or(false, |c| !c.closed)).collect();
+    // Bearbeitungen, in denen eines der Stücke war, bekommen die neue Kontur
+    let ops: Vec<usize> = p.ops.iter().enumerate().filter(|(_, o)| o.contours.iter().any(|c| weg.contains(c))).map(|x| x.0).collect();
+    loeschen(p, &weg);
+    let l = simplify(&l, zu, 1e-5);
+    let circle = if zu { fit_circle(&l, 0.01) } else { None };
+    p.contours.push(Contour { pts: l, closed: zu, circle, depth: 0, parent: None, from_sketch: false, group: 0 });
+    let n = p.contours.len() - 1;
+    for o in ops {
+        p.ops[o].contours.push(n);
+    }
+    analyze_nesting(&mut p.contours);
+    Ok(n)
+}

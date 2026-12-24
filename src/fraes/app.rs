@@ -1,5 +1,6 @@
 //! Oberfläche (egui): CAM-Ansicht und Maschinensteuerung.
 
+use crate::fraes::anordnen;
 use crate::fraes::cam::{self, Mv, PreviewSeg, P3};
 use crate::fraes::dxf;
 use crate::fraes::gcode;
@@ -350,7 +351,7 @@ impl App {
             sketch_req: false,
         };
         // im gemeinsamen Programm: nur Fräs-Projekte hier öffnen
-        if let Some(a) = std::env::args().nth(1).filter(|a| a.to_lowercase().ends_with(".fcam")) {
+        if let Some(a) = std::env::args().nth(1).filter(|a| a.to_lowercase().ends_with(".fcam") || a.to_lowercase().ends_with(".svg")) {
             app.open_path(PathBuf::from(a));
         }
         if let Ok(v) = std::env::var("FRAESCAM_DEMO") {
@@ -373,6 +374,11 @@ impl App {
                     "settings" => app.settings_open = true,
                     "zero" => app.zero_open = true,
                     "adv" => app.mu.adv = true,
+                    "text" => app.new_text(),
+                    "anordnen" => {
+                        app.sel = (0..app.project.contours.len()).collect();
+                        app.mu.arrange = true;
+                    }
                     x if x.starts_with("op=") => {
                         app.sel_op = x[3..].parse().ok();
                     }
@@ -420,8 +426,10 @@ impl App {
         match std::fs::read(&path) {
             Ok(bytes) => {
                 let text = String::from_utf8_lossy(&bytes);
-                match dxf::parse_dxf(&text, 0.002) {
-                    Ok(raw) => {
+                let svg = path.extension().map_or(false, |e| e.eq_ignore_ascii_case("svg"));
+                let res = if svg { crate::fraes::svg::parse_svg(&text, 0.004) } else { dxf::parse_dxf(&text, 0.002).map(|r| (r, Vec::new())) };
+                match res {
+                    Ok((raw, hints)) => {
                         let cs = build_contours(raw, self.project.settings.join_tol);
                         let n_closed = cs.iter().filter(|c| c.closed).count();
                         let n_circ = cs.iter().filter(|c| c.circle.is_some()).count();
@@ -433,7 +441,11 @@ impl App {
                             n_circ,
                             cs.len() - n_closed
                         );
+                        for h in hints {
+                            self.status += &format!(" · {}", h);
+                        }
                         self.project.contours = cs;
+                        self.project.texts.clear();
                         self.project.ops.clear();
                         self.project.source_name = path.file_stem().unwrap_or_default().to_string_lossy().to_string();
                         self.sel.clear();
@@ -449,7 +461,7 @@ impl App {
     }
 
     fn open_dxf_dialog(&mut self) {
-        let mut d = rfd::FileDialog::new().add_filter("DXF-Zeichnung", &["dxf", "DXF"]);
+        let mut d = rfd::FileDialog::new().add_filter("Zeichnung (DXF, SVG)", &["dxf", "DXF", "svg", "SVG"]);
         if let Some(dir) = &self.last_dir {
             d = d.set_directory(dir);
         }
@@ -481,7 +493,7 @@ impl App {
     pub fn open_path(&mut self, p: PathBuf) {
         let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
         match ext.as_str() {
-            "dxf" => self.load_dxf(p),
+            "dxf" | "svg" => self.load_dxf(p),
             "fcam" => self.load_project(p),
             "nc" | "gcode" | "ngc" | "tap" | "txt" => {
                 if let Ok(s) = std::fs::read_to_string(&p) {
@@ -756,7 +768,7 @@ impl App {
         let want = match kind {
             OpKind::Bohren => ToolKind::Bohrer,
             OpKind::GewindeInnen | OpKind::GewindeAussen => ToolKind::Gewindefraeser,
-            OpKind::AufLinie => ToolKind::Gravierstichel,
+            OpKind::AufLinie | OpKind::VCarve => ToolKind::Gravierstichel,
             OpKind::Fase => ToolKind::Fasenfraeser,
             _ => ToolKind::Schaftfraeser,
         };
@@ -1252,7 +1264,28 @@ impl App {
             }
         } else {
             if resp.drag_started_by(egui::PointerButton::Primary) {
-                self.box_start = resp.interact_pointer_pos();
+                let press = ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos());
+                // Fenster „Anordnen“ oder „Text“ offen: gewählte Konturen mit der Maus ziehen
+                let grab = press.map(|q| self.view.to_world(rect, q)).filter(|w| {
+                    let b = anordnen::bbox_of(&self.project, &self.sel);
+                    let t = 6.0 / self.view.s;
+                    self.mu.can_drag() && !self.sim_on && b.is_valid() && w.x > b.min.x - t && w.x < b.max.x + t && w.y > b.min.y - t && w.y < b.max.y + t
+                });
+                self.mu.grab = grab;
+                if grab.is_none() {
+                    self.box_start = press;
+                }
+            }
+            if let (Some(g), Some(q)) = (self.mu.grab, resp.interact_pointer_pos()) {
+                let w = self.view.to_world(rect, q);
+                let d = w.sub(g);
+                if d.len() > 0.5 / self.view.s {
+                    anordnen::anwenden(&mut self.project, &self.sel, anordnen::Abb::schieben(d));
+                    self.mu.grab = Some(w);
+                }
+                if resp.drag_stopped() {
+                    self.mu.grab = None;
+                }
             }
             if resp.drag_stopped_by(egui::PointerButton::Primary) {
                 if let (Some(a), Some(b)) = (self.box_start.take(), resp.interact_pointer_pos()) {
@@ -1364,16 +1397,21 @@ impl App {
                         }
                     }
                     match best {
-                        Some((i, _)) if self.mu.pick.is_some() && !self.sim_on => self.pick_contours(&[i]),
+                        Some((i, _)) if self.mu.pick.is_some() && !self.sim_on => {
+                            let g = anordnen::gruppe_von(&self.project, i);
+                            self.pick_contours(&g)
+                        }
                         None if self.mu.pick.is_some() && !self.sim_on => {}
                         Some((i, _)) => {
                             if shift {
-                                if !self.sel.remove(&i) {
-                                    self.sel.insert(i);
+                                let g = anordnen::gruppe_von(&self.project, i);
+                                if self.sel.contains(&i) {
+                                    self.sel.retain(|x| !g.contains(x));
+                                } else {
+                                    self.sel.extend(g);
                                 }
                             } else {
-                                self.sel.clear();
-                                self.sel.insert(i);
+                                self.sel = anordnen::gruppe_von(&self.project, i).into_iter().collect();
                                 // Bearbeitung zu dieser Kontur anzeigen
                                 self.sel_op = self.op_of_contour(i);
                             }
@@ -1533,7 +1571,7 @@ impl App {
         }
         let cursor = resp.hover_pos().map(|pos| v.to_world(rect, pos));
         if self.project.contours.is_empty() {
-            painter.text(rect.center(), egui::Align2::CENTER_CENTER, "DXF-Datei hier hineinziehen\noder unten links „Laden“", egui::FontId::proportional(20.0), Color32::from_gray(120));
+            painter.text(rect.center(), egui::Align2::CENTER_CENTER, "DXF- oder SVG-Datei hier hineinziehen\noder unten links „Laden“", egui::FontId::proportional(20.0), Color32::from_gray(120));
         }
         let hint = if v.d3 {
             "Links drehen · rechts verschieben · Rad zoomen"
@@ -1808,6 +1846,9 @@ impl App {
             }
         });
 
+        if op.kind == OpKind::VCarve {
+            ui.checkbox(&mut op.flat, "Boden räumen").on_hover_text("Wo die Form breiter ist, als die Tiefe erlaubt, den ebenen Boden mit dem Stichel ausräumen. Bei großen Flächen besser vorher eine Tasche mit dem Schaftfräser.");
+        }
         if op.kind == OpKind::Fase {
             if let Some(t) = tools.iter().find(|t| t.id == op.tool_id) {
                 let info = match crate::fraes::cam::chamfer_geom(op, t) {
@@ -1913,6 +1954,10 @@ impl App {
                     if op.finish_pass {
                         ui.label("Zugabe");
                         ui.add(egui::DragValue::new(&mut op.finish_allow).speed(0.01).range(0.0..=5.0).suffix(" mm").max_decimals(2));
+                        if op.kind != OpKind::Kreistasche && !op.corners {
+                            ui.label("Anfahrweg").on_hover_text("Die Schlichtbahn taucht neben der Wand ein und fährt auf dieser Länge schräg heran, am Ende ebenso wieder weg. So bleibt an der Wand keine Marke. 0 = gerade an der Wand eintauchen.");
+                            ui.add(egui::DragValue::new(&mut op.lead).speed(0.1).range(0.0..=50.0).suffix(" mm").max_decimals(1));
+                        }
                     }
                 });
                 if op.kind != OpKind::Kreistasche {
@@ -2419,6 +2464,11 @@ impl App {
                     ui.end_row();
                     num(ui, "Eintauchvorschub", &mut t.plunge, 10.0, 1.0..=20000.0, " mm/min");
                     num(ui, "Zustellung (ap)", &mut t.stepdown, 0.05, 0.01..=100.0, " mm");
+                    if t.kind.is_endmill() {
+                        num(ui, "Schlichten: Vorschub (0 = gleich)", &mut t.fin_feed, 10.0, 0.0..=30000.0, " mm/min");
+                        num(ui, "Schlichten: Drehzahl (0 = gleich)", &mut t.fin_rpm, 100.0, 0.0..=100000.0, " U/min");
+                        num(ui, "Bohren: Vorschub (0 = Eintauchen)", &mut t.drill_feed, 10.0, 0.0..=20000.0, " mm/min");
+                    }
                 });
                 if t.rpm >= 24000.0 && t.vc > 0.0 {
                     ui.label(RichText::new("Drehzahl auf 24 000 U/min begrenzt (Spindel)").small().color(Color32::from_rgb(255, 190, 90)));
@@ -2858,7 +2908,7 @@ impl eframe::App for App {
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
         for p in dropped {
             let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-            if ext == "dxf" || ext == "fcam" {
+            if ext == "dxf" || ext == "svg" || ext == "fcam" {
                 self.mode = Mode::Cam;
             }
             self.open_path(p);
@@ -2893,6 +2943,8 @@ impl eframe::App for App {
             if ctx.input(|i| i.key_pressed(egui::Key::Delete)) {
                 if let Some(i) = self.sel_op {
                     self.op_action(i, 0);
+                } else if !self.sel.is_empty() {
+                    self.delete_contours();
                 }
             }
         }
@@ -3109,7 +3161,7 @@ impl eframe::App for App {
                         ui.horizontal(|ui| {
                             if ui.button("Einfügen").clicked() {
                                 let c = P::new(*x, *y);
-                                add = Some(Contour { pts: circle_points(c, *d / 2.0, 0.002), closed: true, circle: Some((c, *d / 2.0)), depth: 0, parent: None, from_sketch: false });
+                                add = Some(Contour { pts: circle_points(c, *d / 2.0, 0.002), closed: true, circle: Some((c, *d / 2.0)), depth: 0, parent: None, from_sketch: false, group: 0 });
                             }
                             if ui.button("Schließen").clicked() {
                                 close = true;
@@ -3134,6 +3186,7 @@ impl eframe::App for App {
                                     depth: 0,
                                     parent: None,
                                     from_sketch: false,
+                                    group: 0,
                                 });
                             }
                             if ui.button("Schließen").clicked() {
@@ -3172,7 +3225,7 @@ impl eframe::App for App {
 }
 
 const HELP: &str = "ABLAUF\n\
-1. DXF laden (Datei > DXF öffnen oder ins Fenster ziehen). Maßeinheit mm, Zeichnungsnullpunkt = Werkstücknullpunkt.\n\
+1. DXF oder SVG laden (unten links „Laden“ oder ins Fenster ziehen). Maßeinheit mm, Zeichnungsnullpunkt = Werkstücknullpunkt.\n\
 2. Links eine Funktion wählen, z. B. Bohren.\n\
 3. Konturen anklicken oder mit einem Rahmen aufziehen – alles gehört zur selben Bearbeitung. Rechts Werkzeug, Tiefe usw. einstellen.\n\
 4. Reihenfolge unten durch Ziehen festlegen oder „Laufweg optimieren“ drücken. „G-Code speichern“ oder „An Maschine“.\n\n\
@@ -3192,6 +3245,7 @@ fn op_icon(k: OpKind) -> Icon {
         OpKind::GewindeAussen => Icon::ThreadMillOut,
         OpKind::Kreistasche => Icon::CirclePocket,
         OpKind::Fase => Icon::Chamfer,
+        OpKind::VCarve => Icon::VCarve,
     }
 }
 
@@ -3206,6 +3260,7 @@ fn short_label(k: OpKind) -> &'static str {
         OpKind::GewindeAussen => "Gewinde außen",
         OpKind::Kreistasche => "Kreistasche",
         OpKind::Fase => "Fase",
+        OpKind::VCarve => "V-Carving",
     }
 }
 

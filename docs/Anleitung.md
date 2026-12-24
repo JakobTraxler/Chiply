@@ -2,6 +2,20 @@
 
 CAM-Programm für die eigene CNC-Drehmaschine (grblHAL) und Fräse (grblHAL oder Estlcam als Sender).
 
+## Neu in Version 0.6 (24.12.2026)
+
+Fräsen: Funktionen, die es bisher nur in Estlcam gab.
+
+* **Text** (unten links): schreiben, Schrift wählen (alle Schriften des Rechners oder „Einlinig (Gravur)“), Höhe, Abstand, Winkel. Der Text lässt sich mit der Maus ziehen und später über „Text ändern“ bearbeiten, die Bearbeitungen bleiben zugeordnet. Einlinige Schrift: „Gravur › Auf Linie“. Umriss-Schrift: „Gravur › V-Carving“, „Tasche“ oder „Ausschnitt“.
+* **V-Carving** (Gravur › V-Carving) mit dem Gravierstichel: Die Tiefe folgt der Breite der Form, in den Ecken läuft der Stichel spitz nach oben aus. „Tiefe max.“ begrenzt; wo die Form breiter ist, bleibt die Mitte stehen oder wird mit „Boden räumen“ ausgefräst.
+* **SVG laden:** Pfade, Kreise, Rechtecke usw., Maße aus der Datei. Text vorher im Zeichenprogramm in Pfade umwandeln.
+* **Anordnen** (Konturen wählen, unten links): verschieben (Zahlen oder Maus), drehen, spiegeln, Größe ändern, vervielfältigen in Spalten und Reihen oder im Kreis. Bearbeitungen gelten auch für die Kopien. Dazu offene Linien verbinden oder schließen, gruppieren, löschen (Entf).
+* **Vorlagen** („Vorlage“ beim Schritt): Werkzeug, Tiefe und alle Werte unter einem Namen speichern und bei anderen Teilen übernehmen.
+* **Anfahrweg** bei der Schlichtbahn: taucht neben der Wand ein und schwenkt auf 5 mm Länge heran und wieder weg, damit keine Marke bleibt („Erweitert“).
+* **Eigene Werkzeugwerte** fürs Schlichten (Vorschub, Drehzahl) und fürs Bohren mit dem Fräser (Werkzeug bearbeiten › Schnittdaten).
+
+Beispiele: `Testdateien/fraesteil_schild.fcam`, `Testdateien/zeichnung_herz.svg`.
+
 ## Neu in Version 0.5 (24.12.2026)
 
 **Fräsen – Bedienung**

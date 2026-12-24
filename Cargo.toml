@@ -1,6 +1,6 @@
 [package]
 name = "drehcam"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 description = "Chiply - CAM fuer CNC-Drehmaschinen (grblHAL) und CNC-Fraesen"
 
@@ -11,6 +11,8 @@ rfd = "0.15"
 serialport = { version = "4", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Schriften für Text zum Fräsen
+ttf-parser = "0.25"
 
 # Zeichenweg DirectX 12 / Vulkan (wgpu) unter Windows – die Backends müssen ausdrücklich an sein
 [target.'cfg(windows)'.dependencies]

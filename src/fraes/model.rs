@@ -19,6 +19,9 @@ pub struct Contour {
     /// stammt aus der Fräs-Skizze (wird beim erneuten Übernehmen ersetzt)
     #[serde(default)]
     pub from_sketch: bool,
+    /// Gruppe (0 = keine): ein Klick wählt alle Konturen der Gruppe
+    #[serde(default)]
+    pub group: u32,
 }
 
 impl Contour {
@@ -52,11 +55,11 @@ pub fn build_contours(raw: Vec<RawPath>, join_tol: f64) -> Vec<Contour> {
             continue;
         }
         if r.closed {
-            out.push(Contour { pts: r.pts, closed: true, circle: r.circle, depth: 0, parent: None, from_sketch: false });
+            out.push(Contour { pts: r.pts, closed: true, circle: r.circle, depth: 0, parent: None, from_sketch: false, group: 0 });
         } else if r.pts.len() > 2 && r.pts[0].dist(*r.pts.last().unwrap()) <= join_tol {
             let mut p = r.pts;
             p.pop();
-            out.push(Contour { pts: p, closed: true, circle: None, depth: 0, parent: None, from_sketch: false });
+            out.push(Contour { pts: p, closed: true, circle: None, depth: 0, parent: None, from_sketch: false, group: 0 });
         } else {
             open.push(r.pts);
         }
@@ -141,7 +144,7 @@ pub fn build_contours(raw: Vec<RawPath>, join_tol: f64) -> Vec<Contour> {
         }
         let chain = simplify(&chain, closed, 1e-5);
         if chain.len() >= 2 {
-            out.push(Contour { pts: chain, closed, circle: None, depth: 0, parent: None, from_sketch: false });
+            out.push(Contour { pts: chain, closed, circle: None, depth: 0, parent: None, from_sketch: false, group: 0 });
         }
     }
     // Kreise erkennen
@@ -176,7 +179,7 @@ pub fn contours_from_sketch(sk: &crate::sketch::Sketch) -> Vec<Contour> {
         .map(|(pts, closed, circle)| {
             let pts: Vec<P> = pts.iter().map(|q| P::new(q.x, q.y)).collect();
             let circle = circle.map(|(c, r)| (P::new(c.x, c.y), r)).or_else(|| if closed { crate::fraes::geom::fit_circle(&pts, 0.01) } else { None });
-            Contour { pts, closed, circle, depth: 0, parent: None, from_sketch: true }
+            Contour { pts, closed, circle, depth: 0, parent: None, from_sketch: true, group: 0 }
         })
         .collect()
 }
@@ -320,6 +323,14 @@ pub struct Tool {
     /// größte Drehzahl in U/min (0 = keine Grenze)
     #[serde(default)]
     pub max_rpm: f64,
+    /// Schlichtbahn: eigener Vorschub mm/min und eigene Drehzahl (0 = wie sonst)
+    #[serde(default)]
+    pub fin_feed: f64,
+    #[serde(default)]
+    pub fin_rpm: f64,
+    /// Bohren mit diesem Werkzeug: eigener Vorschub mm/min (0 = Eintauchvorschub)
+    #[serde(default)]
+    pub drill_feed: f64,
 }
 
 impl Default for Tool {
@@ -349,6 +360,9 @@ impl Default for Tool {
             max_stepdown: 0.0,
             max_feed: 0.0,
             max_rpm: 0.0,
+            fin_feed: 0.0,
+            fin_rpm: 0.0,
+            drill_feed: 0.0,
         }
     }
 }
@@ -480,6 +494,8 @@ pub enum OpKind {
     Kreistasche,
     /// Fase an einer Kante mit Fasenfräser oder Gravierstichel
     Fase,
+    /// V-Carving: Tiefe folgt der Breite der Form
+    VCarve,
 }
 
 impl OpKind {
@@ -494,6 +510,7 @@ impl OpKind {
             OpKind::GewindeAussen => "Gewinde außen",
             OpKind::Kreistasche => "Kreistasche",
             OpKind::Fase => "Fase",
+            OpKind::VCarve => "V-Carving",
         }
     }
     pub fn help(&self) -> &'static str {
@@ -507,9 +524,10 @@ impl OpKind {
             OpKind::GewindeAussen => "Fräst ein Außengewinde an einem Zapfen. Gewählter Kreis = Lage des Zapfens.",
             OpKind::Kreistasche => "Wie in Estlcam: Bohrungen, die größer als der Fräser sind. Helix nach unten und Kreisbahnen nach außen – schneller und schonender als Kontur innen + Tasche. Kleine Löcher in einer durchgehenden Helix bis zum Grund.",
             OpKind::Fase => "Fase an der Oberkante mit dem Fasenfräser (oder Gravierstichel). Außenkonturen werden außen, Löcher und Taschen innen angefast. Fasenbreite eintragen – Lage und Tiefe rechnet das Programm aus Spitzenwinkel und Spitzen-Ø.",
+            OpKind::VCarve => "Schriften und Verzierungen mit dem V-Stichel: Wo die Form breit ist, fährt er tief, in den Ecken läuft er spitz nach oben aus – wie mit dem Schnitzmesser gemacht. Bei Buchstaben alle Konturen wählen, auch die Innenteile.",
         }
     }
-    pub const ALL: [OpKind; 9] = [
+    pub const ALL: [OpKind; 10] = [
         OpKind::KonturAussen,
         OpKind::KonturInnen,
         OpKind::AufLinie,
@@ -519,6 +537,7 @@ impl OpKind {
         OpKind::GewindeAussen,
         OpKind::Kreistasche,
         OpKind::Fase,
+        OpKind::VCarve,
     ];
     pub fn is_thread(&self) -> bool {
         matches!(self, OpKind::GewindeInnen | OpKind::GewindeAussen)
@@ -534,6 +553,7 @@ impl OpKind {
             OpKind::GewindeAussen => [180, 160, 255],
             OpKind::Kreistasche => [255, 160, 60],
             OpKind::Fase => [240, 230, 120],
+            OpKind::VCarve => [255, 130, 200],
         }
     }
 }
@@ -653,6 +673,12 @@ pub struct Operation {
     /// Löcher/Linien in der Reihenfolge der Auswahl statt auf kurzem Weg
     #[serde(default)]
     pub keep_order: bool,
+    /// Schlichtbahn: so lang schräg zur Wand hin- und wieder wegfahren (0 = gerade eintauchen)
+    #[serde(default)]
+    pub lead: f64,
+    /// V-Carving: ebenen Boden (wo die Form breiter ist als die größte Tiefe erlaubt) mit dem Stichel räumen
+    #[serde(default)]
+    pub flat: bool,
 }
 
 fn adapt_default() -> f64 {
@@ -802,6 +828,7 @@ impl Operation {
                 OpKind::AufLinie => 0.5,
                 OpKind::GewindeInnen | OpKind::GewindeAussen => 10.0,
                 OpKind::Fase => 0.0,
+                OpKind::VCarve => 5.0,
                 _ => 3.0,
             },
             stepdown: 0.0,
@@ -834,6 +861,8 @@ impl Operation {
             chamfer_extra: chamfer_extra_default(),
             adapt_pct: adapt_default(),
             keep_order: false,
+            lead: 5.0,
+            flat: false,
         }
     }
 }
@@ -1009,6 +1038,9 @@ pub struct Project {
     /// Werkstück-Nullpunkt (Standard: links vorne, Z0 oben)
     #[serde(default)]
     pub zero: Zero,
+    /// Texte (zum erneuten Bearbeiten)
+    #[serde(default)]
+    pub texts: Vec<crate::fraes::schrift::TextObj>,
 }
 
 impl Project {

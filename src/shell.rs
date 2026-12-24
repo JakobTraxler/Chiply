@@ -73,7 +73,7 @@ impl Shell {
         cc.egui_ctx.set_theme(egui::ThemePreference::Dark);
         let fraes = crate::fraes::app::App::new(cc);
         let dreh = crate::app::App::new(cc);
-        let arg_fcam = std::env::args().nth(1).map_or(false, |a| a.to_lowercase().ends_with(".fcam"));
+        let arg_fcam = std::env::args().nth(1).map_or(false, |a| a.to_lowercase().ends_with(".fcam") || a.to_lowercase().ends_with(".svg"));
         let page = match std::env::var("SPANCAM_SEITE").or_else(|_| std::env::var("SPANCAM_WS")).unwrap_or_default().as_str() {
             "fraesen" => Page::Fraesen,
             "skizze" => Page::Skizze,

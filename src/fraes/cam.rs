@@ -5,6 +5,7 @@ use crate::fraes::laufweg::{order_items, order_points};
 use crate::fraes::model::*;
 use crate::fraes::raeumen::{adaptive, nachraeumen, nearest_s, nest_order, plan, rotate_to_point, spiral, troch_air, Ctx, Cut, Enter, Step};
 use crate::fraes::thread;
+use crate::fraes::vcarve;
 use std::f64::consts::PI;
 
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
@@ -332,6 +333,167 @@ fn cut_loop_layers(em: &mut Em, lp: &[P], zs: &[f64], z_start: f64, tool: &Tool,
         walk_r(em, &w, s, w.per, z, z, tabs, tool, ramp_deg);
         s += w.per;
         zp = z;
+    }
+}
+
+/// Werkzeug mit den Werten für die Schlichtbahn
+fn fin_tool(t: &Tool) -> Tool {
+    let mut f = t.clone();
+    if t.fin_feed > 0.0 {
+        f.feed = if t.max_feed > 0.0 { t.fin_feed.min(t.max_feed) } else { t.fin_feed };
+    }
+    f
+}
+
+/// Drehzahl fürs Schlichten umstellen bzw. zurück
+fn fin_speed(em: &mut Em, t: &Tool, on: bool) {
+    if t.fin_rpm > 0.0 && (t.fin_rpm - t.rpm).abs() > 0.5 {
+        let lim = |v: f64| if t.max_rpm > 0.0 { v.min(t.max_rpm) } else { v };
+        em.retract_safe();
+        em.mv.push(Mv::Spindle { rpm: lim(if on { t.fin_rpm } else { t.rpm }), delay: 1.0 });
+    }
+}
+
+/// Schlichtbahn an der Wand: im schon freien Spalt (Breite `gap` = Schlichtzugabe) eintauchen,
+/// über `lead` mm schräg an die Wand heran, eine Runde mit etwas Überlappung und schräg wieder weg.
+/// `free` = Seite, auf der frei ist (+1 links der Fahrtrichtung, −1 rechts)
+#[allow(clippy::too_many_arguments)]
+fn finish_loop(em: &mut Em, lp: &[P], zs: &[f64], z_start: f64, tool: &Tool, tabs: &Tabs, lead: f64, gap: f64, free: f64) {
+    let w = LoopWalker::new(lp);
+    if lead <= 0.05 || gap <= 0.005 || w.per < 4.0 * lead {
+        cut_loop_layers(em, lp, zs, z_start, tool, 0.0, tabs);
+        return;
+    }
+    let n = ((lead / 0.5).ceil() as usize).max(6);
+    // Punkt neben der Wandbahn; weich ein- und ausschwenken
+    let beside = |s: f64, k: f64| {
+        let (a, b) = (w.at(s - 1e-3), w.at(s + 1e-3));
+        let t = b.sub(a).norm();
+        w.at(s).add(t.left().mul(free * gap * 0.95 * k * k))
+    };
+    for &z in zs {
+        let p0 = beside(-lead, 1.0);
+        em.retract_clear(z_start);
+        em.go_above(p0, z_start);
+        em.feed(P3::new(p0.x, p0.y, z), tool.plunge);
+        for i in 1..=n {
+            let k = 1.0 - i as f64 / n as f64;
+            let q = beside(-lead * k, k);
+            em.feed(P3::new(q.x, q.y, z), tool.feed);
+        }
+        walk_r(em, &w, 0.0, w.per + 0.5, z, z, tabs, tool, 0.0);
+        for i in 1..=n {
+            let k = i as f64 / n as f64;
+            let q = beside(0.5 + lead * k, k);
+            let zt = if tabs.spans.is_empty() || !tabs.contains(0.5 + lead * k, w.per) { z } else { z.max(tabs.z) };
+            if zt > em.pos.z + 1e-9 {
+                em.feed(P3::new(em.pos.x, em.pos.y, zt), tool.feed);
+            }
+            em.feed(P3::new(q.x, q.y, zt.max(em.pos.z)), tool.feed);
+        }
+    }
+}
+
+fn op_vcarve(em: &mut Em, p: &Project, op: &Operation, tool: &Tool, warn: &mut Vec<String>) {
+    let a = tool.angle;
+    if !(tool.kind.is_vbit() || tool.kind == ToolKind::Bohrer) || !(a > 1.0 && a < 179.0) {
+        warn.push(format!("{}: für V-Carving einen Gravierstichel (V) mit Spitzenwinkel wählen", op.name));
+        return;
+    }
+    let region: Vec<Vec<P>> = op.contours.iter().filter_map(|&i| p.contours.get(i)).filter(|c| c.closed).map(|c| c.pts.clone()).collect();
+    if region.len() < op.contours.len() {
+        warn.push(format!("{}: offene Linien übersprungen (dafür „Gravur auf Linie“)", op.name));
+    }
+    if region.is_empty() {
+        return;
+    }
+    let ta = (a / 2.0).to_radians().tan();
+    let tip = tool.tip_d.max(0.0) / 2.0;
+    let r_tool = tool.diameter / 2.0;
+    let r_depth = tip + op.depth * ta;
+    let rmax = r_depth.min(r_tool);
+    let (paths, big) = vcarve::paths(&region, a / 2.0, tip, rmax);
+    if r_tool < r_depth - 1e-6 && big >= rmax - 1e-6 {
+        warn.push(format!("{}: {} ist nur bis {} mm Tiefe kegelig – tiefer wird nicht gefräst", op.name, tool.label(), fmt_num(((r_tool - tip) / ta * 100.0).round() / 100.0)));
+    }
+    let step = if op.stepdown > 0.0 { op.stepdown } else { tool.stepdown }.max(0.02);
+    let go = |em: &mut Em, q: P3| {
+        let d = q.dist(em.pos);
+        let dz = em.pos.z - q.z;
+        em.feed(q, if dz > 1e-9 { tool.feed.min(tool.plunge * d / dz) } else { tool.feed });
+    };
+    let z_full = -(rmax - tip) / ta;
+    let ends: Vec<(P, P)> = paths.iter().map(|l| (l[0].xy(), l[0].xy())).collect();
+    let order = order_items(&ends, false, em.pos.xy());
+    // ebener Boden: Form ist breiter, als die Tiefe erlaubt
+    let floor = if big >= rmax - 1e-6 { offset_region(&region, rmax, p.settings.arc_tol) } else { Vec::new() };
+    if !floor.is_empty() && !op.flat && floor.iter().map(|l| area(l)).sum::<f64>().abs() > 0.5 {
+        warn.push(format!("{}: die Form ist breiter als bei {} mm Tiefe möglich – in der Mitte bleibt Material stehen („Boden räumen“ einschalten oder tiefer)", op.name, fmt_num((-z_full * 100.0).round() / 100.0)));
+    }
+    if op.flat && !floor.is_empty() {
+        let so = (tool.tip_d * 0.8).clamp(0.15, 5.0);
+        let mut levels = Vec::new();
+        for k in 0..4000 {
+            let l = offset_region(&region, rmax + k as f64 * so, p.settings.arc_tol);
+            if l.is_empty() {
+                break;
+            }
+            levels.push(l);
+        }
+        let len: f64 = levels.iter().flatten().map(|l| perimeter(l, true)).sum();
+        if len > 30_000.0 {
+            warn.push(format!("{}: der Boden braucht {:.0} m Weg mit dem Stichel – schneller geht es mit einer Tasche (Schaftfräser, Aufmaß {} mm, Tiefe {} mm) davor", op.name, len / 1000.0, fmt_num((rmax * 100.0).round() / 100.0), fmt_num((-z_full * 100.0).round() / 100.0)));
+        }
+        let idx = EdgeIndex::new(&orient_region(&region), 1.0);
+        let order = nest_order(levels, em.pos.xy());
+        for z in layers(op.z_top, -z_full, step) {
+            for (l, _) in &order {
+                let l = rotate_to_point(l, em.pos.xy());
+                let q = l[0];
+                let near = em.pos.z <= z + 1e-9 && em.pos.xy().dist(q) < 4.0 * so && (0..=8).all(|k| idx.clear_of(em.pos.xy().lerp(q, k as f64 / 8.0), rmax - 0.02));
+                if !near {
+                    em.retract_clear(op.z_top);
+                    em.go_above(q, op.z_top);
+                }
+                em.feed(P3::new(q.x, q.y, z), if near { tool.feed } else { tool.plunge });
+                for r in l[1..].iter().chain([&l[0]]) {
+                    em.feed(P3::new(r.x, r.y, z), tool.feed);
+                }
+            }
+            em.retract_clear(op.z_top);
+        }
+        em.retract_safe();
+    }
+    for (i, _) in order {
+        let l = &paths[i];
+        let deep = l.iter().map(|q| q.z).fold(0.0, f64::min);
+        let n = ((-deep / step) - 1e-6).ceil().max(1.0) as usize;
+        for k in 1..=n {
+            // Vorschnitte in Stufen: nur dort, wo es noch tiefer geht als im Durchgang davor
+            let zl = if k == n { f64::NEG_INFINITY } else { -step * k as f64 };
+            let zv = -step * (k - 1) as f64;
+            let want: Vec<bool> = l.iter().map(|q| k == 1 || q.z < zv - 1e-6).collect();
+            let mut down = false;
+            for j in 0..l.len() {
+                let use_it = want[j] || j > 0 && want[j - 1] || j + 1 < l.len() && want[j + 1];
+                if !use_it {
+                    if down {
+                        em.retract_clear(op.z_top);
+                        down = false;
+                    }
+                    continue;
+                }
+                let q = P3::new(l[j].x, l[j].y, op.z_top + l[j].z.max(zl));
+                if !down {
+                    em.go_above(q.xy(), op.z_top);
+                    em.feed(P3::new(q.x, q.y, (q.z + 0.3).min(op.z_top + 0.3)), tool.plunge);
+                    down = true;
+                }
+                go(em, q);
+            }
+            em.retract_clear(op.z_top);
+        }
+        em.retract_safe();
     }
 }
 
@@ -923,12 +1085,19 @@ fn op_contour(em: &mut Em, p: &Project, op: &Operation, tool: &Tool, warn: &mut 
             em.retract_safe();
         }
         // Schlichtbahn in voller Tiefe (so tief die Schneide reicht), senkrecht im geschruppten Spalt eintauchen
+        if !fin.is_empty() {
+            fin_speed(em, tool, true);
+        }
+        let ft = fin_tool(tool);
         for l in &fin {
             let w = LoopWalker::new(l);
             let tabs = make_tabs(op, tool, &w, z_bottom, &tab_pts, maxd);
             em.comment("Schlichtbahn".into());
-            cut_loop_layers(em, l, &fin_zs, op.z_top, tool, 0.0, &tabs);
+            finish_loop(em, l, &fin_zs, op.z_top, &ft, &tabs, if op.corners { 0.0 } else { op.lead }, fa, if op.climb { 1.0 } else { -1.0 });
             em.retract_safe();
+        }
+        if !fin.is_empty() {
+            fin_speed(em, tool, false);
         }
     }
 }
@@ -1019,7 +1188,9 @@ fn op_pocket(em: &mut Em, p: &Project, op: &Operation, tool: &Tool, warn: &mut V
         // Inseln: direkte Kinder dieser Kontur
         let mut region = vec![c.pts.clone()];
         for (j, o) in p.contours.iter().enumerate() {
-            if o.closed && o.parent == Some(ci) && j != ci {
+            // Schrift in der Tasche ist nur dann eine Insel, wenn sie mit ausgewählt ist
+            let text = o.group != 0 && p.texts.iter().any(|t| t.group == o.group) && !op.contours.contains(&j);
+            if o.closed && o.parent == Some(ci) && j != ci && !text {
                 region.push(o.pts.clone());
             }
         }
@@ -1313,13 +1484,16 @@ fn op_pocket(em: &mut Em, p: &Project, op: &Operation, tool: &Tool, warn: &mut V
         // Schlichtbahn an Wand und Inseln in voller Tiefe
         if fa > 0.0 {
             let fin = offset_region(&region, r + op.allowance, tol);
+            fin_speed(em, tool, true);
+            let ft = fin_tool(tool);
             for l in order_nearest(fin.into_iter().map(dir).collect(), em.pos.xy(), |l| l[0]) {
                 let l = rotate_to_nearest(&l, op.start_pt.unwrap_or(em.pos.xy()));
                 let l = if op.corners { dogbone(&l, &region, r + op.allowance, op.corner_style) } else { l };
                 em.comment("Schlichtbahn".into());
-                cut_loop_layers(em, &l, &fin_zs, op.z_top, tool, 0.0, &Tabs::none());
+                finish_loop(em, &l, &fin_zs, op.z_top, &ft, &Tabs::none(), if op.corners { 0.0 } else { op.lead }, fa, if op.climb { 1.0 } else { -1.0 });
                 em.retract_safe();
             }
+            fin_speed(em, tool, false);
         }
     }
 }
@@ -1495,6 +1669,7 @@ fn op_drill(em: &mut Em, p: &Project, ops: &[(usize, Operation, Tool)], warn: &m
     for i in order {
         let (q, k) = holes[i];
         let (oi, op, tool) = &ops[k];
+        let fd = if tool.drill_feed > 0.0 { tool.drill_feed } else { tool.plunge };
         if k != last {
             em.mv.push(Mv::OpStart(*oi));
             last = k;
@@ -1509,14 +1684,14 @@ fn op_drill(em: &mut Em, p: &Project, ops: &[(usize, Operation, Tool)], warn: &m
                 if z < op.z_top {
                     em.rapid(P3::new(q.x, q.y, z + 0.3));
                 }
-                em.feed(P3::new(q.x, q.y, zn), tool.plunge);
+                em.feed(P3::new(q.x, q.y, zn), fd);
                 z = zn;
                 if z > z_bottom + 1e-9 {
                     em.rapid(P3::new(q.x, q.y, za));
                 }
             }
         } else {
-            em.feed(P3::new(q.x, q.y, z_bottom), tool.plunge);
+            em.feed(P3::new(q.x, q.y, z_bottom), fd);
         }
         if op.dwell > 0.0 {
             em.mv.push(Mv::Dwell(op.dwell));
@@ -1648,6 +1823,7 @@ pub fn generate(p: &Project) -> Program {
             }
             OpKind::Kreistasche => op_circle_pocket(&mut em, p, op, tool, &mut warnings),
             OpKind::Fase => op_chamfer(&mut em, p, op, tool, &mut warnings),
+            OpKind::VCarve => op_vcarve(&mut em, p, op, tool, &mut warnings),
         }
         em.retract_safe();
     }

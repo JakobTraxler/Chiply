@@ -14,10 +14,11 @@ fn rect(x: f64, y: f64, w: f64, h: f64) -> Contour {
         depth: 0,
         parent: None,
         from_sketch: false,
+        group: 0,
     }
 }
 fn circ(x: f64, y: f64, d: f64) -> Contour {
-    Contour { pts: circle_points(P::new(x, y), d / 2.0, 0.002), closed: true, circle: Some((P::new(x, y), d / 2.0)), depth: 0, parent: None, from_sketch: false }
+    Contour { pts: circle_points(P::new(x, y), d / 2.0, 0.002), closed: true, circle: Some((P::new(x, y), d / 2.0)), depth: 0, parent: None, from_sketch: false, group: 0 }
 }
 
 fn star(cx: f64, cy: f64, r1: f64, r2: f64, n: usize) -> Contour {
@@ -28,7 +29,7 @@ fn star(cx: f64, cy: f64, r1: f64, r2: f64, n: usize) -> Contour {
             P::new(cx + r * a.cos(), cy + r * a.sin())
         })
         .collect();
-    Contour { pts, closed: true, circle: None, depth: 0, parent: None, from_sketch: false }
+    Contour { pts, closed: true, circle: None, depth: 0, parent: None, from_sketch: false, group: 0 }
 }
 
 fn project() -> Project {
@@ -1051,7 +1052,7 @@ fn contour_trochoidal_finish_tabs_start() {
 
 #[test]
 fn trochoidal_slot_on_line() {
-    let line = Contour { pts: vec![P::new(0.0, 0.0), P::new(40.0, 0.0), P::new(40.0, 20.0)], closed: false, circle: None, depth: 0, parent: None, from_sketch: false };
+    let line = Contour { pts: vec![P::new(0.0, 0.0), P::new(40.0, 0.0), P::new(40.0, 20.0)], closed: false, circle: None, depth: 0, parent: None, from_sketch: false, group: 0 };
     let mut o = Operation::new(OpKind::AufLinie, 2, vec![0]);
     o.depth = 5.0;
     o.troch = true;
@@ -1152,7 +1153,7 @@ fn pocket_new_strategies_clear_everything() {
 #[test]
 fn pocket_rest_material() {
     // Tasche mit schmalem Schlitz (4 mm – passt für Ø6 nicht) und Ecken
-    let mut contours = vec![Contour { pts: vec![P::new(0.0, 0.0), P::new(40.0, 0.0), P::new(40.0, 30.0), P::new(24.0, 30.0), P::new(24.0, 45.0), P::new(20.0, 45.0), P::new(20.0, 30.0), P::new(0.0, 30.0)], closed: true, circle: None, depth: 0, parent: None, from_sketch: false }];
+    let mut contours = vec![Contour { pts: vec![P::new(0.0, 0.0), P::new(40.0, 0.0), P::new(40.0, 30.0), P::new(24.0, 30.0), P::new(24.0, 45.0), P::new(20.0, 45.0), P::new(20.0, 30.0), P::new(0.0, 30.0)], closed: true, circle: None, depth: 0, parent: None, from_sketch: false, group: 0 }];
     analyze_nesting(&mut contours);
     let mut big = Operation::new(OpKind::Tasche, 2, vec![0]);
     big.depth = 4.0;
@@ -1507,7 +1508,7 @@ fn check_rapids(p: &Project, prog: &Program, bb: BBox, tag: &str) -> u32 {
 /// Form mit Armen, Schlitz und zwei Inseln
 fn hard_pocket(strategy: PocketStrategy, entry: Entry) -> Project {
     let l = vec![P::new(0.0, 0.0), P::new(80.0, 0.0), P::new(80.0, 25.0), P::new(45.0, 25.0), P::new(45.0, 34.0), P::new(80.0, 34.0), P::new(80.0, 60.0), P::new(0.0, 60.0), P::new(0.0, 40.0), P::new(20.0, 38.0), P::new(20.0, 22.0), P::new(0.0, 20.0)];
-    let mut contours = vec![Contour { pts: l, closed: true, circle: None, depth: 0, parent: None, from_sketch: false }, circ(64.0, 12.0, 9.0), rect(56.0, 42.0, 10.0, 9.0)];
+    let mut contours = vec![Contour { pts: l, closed: true, circle: None, depth: 0, parent: None, from_sketch: false, group: 0 }, circ(64.0, 12.0, 9.0), rect(56.0, 42.0, 10.0, 9.0)];
     analyze_nesting(&mut contours);
     let mut o = Operation::new(OpKind::Tasche, 2, vec![0]);
     o.depth = 4.0;
@@ -1683,4 +1684,140 @@ fn adaptive_keeps_engagement_low() {
     }
     println!("adaptiv: {:.1}% des Weges über doppeltem Eingriff", 100.0 * big / all);
     assert!(big / all < 0.05, "{}", big / all);
+}
+
+// ---------------------------------------------------------------------------
+// Text, V-Carving, Anordnen, Anfahrweg
+// ---------------------------------------------------------------------------
+
+fn closed(pts: Vec<P>) -> Contour {
+    Contour { pts, closed: true, circle: None, depth: 0, parent: None, from_sketch: false, group: 0 }
+}
+
+/// Nach dem V-Carving liegt jede Stelle so tief wie ihr Abstand zum Rand – Ränder und Ecken scharf
+#[test]
+fn vcarve_depth_follows_width() {
+    let shapes = vec![rect(0.0, 0.0, 30.0, 6.0), star(50.0, 10.0, 12.0, 5.0, 5), closed(vec![P::new(0.0, 15.0), P::new(20.0, 15.0), P::new(20.0, 19.0), P::new(5.0, 19.0), P::new(5.0, 30.0), P::new(0.0, 30.0)]), circ(30.0, 25.0, 10.0), circ(30.0, 25.0, 5.0)];
+    for (flat, depth) in [(false, 20.0), (true, 1.5)] {
+        let mut p = Project { contours: shapes.clone(), ..project() };
+        analyze_nesting(&mut p.contours);
+        p.tools.push(Tool { id: 30, kind: ToolKind::Gravierstichel, diameter: 16.0, angle: 90.0, tip_d: if flat { 0.4 } else { 0.0 }, stepdown: 2.0, flute_len: 9.0, ..Tool::default() });
+        let mut o = Operation::new(OpKind::VCarve, 30, (0..5).collect());
+        o.depth = depth;
+        o.flat = flat;
+        p.ops = vec![o];
+        let t0 = std::time::Instant::now();
+        let prog = generate(&p);
+        println!("V-Carving in {:?}, {} Bewegungen, {:?}", t0.elapsed(), prog.moves.len(), prog.warnings);
+        assert!(prog.errors.is_empty() && prog.warnings.is_empty(), "{:?} {:?}", prog.errors, prog.warnings);
+        let region: Vec<Vec<P>> = p.contours.iter().map(|c| c.pts.clone()).collect();
+        let idx = EdgeIndex::new(&region, 1.0);
+        let (segs, total) = timed(&prog.moves, P3::new(0.0, 0.0, 5.0), 3000.0);
+        let mut hm = HeightMap::with_res(BBox { min: P::new(-3.0, -3.0), max: P::new(65.0, 33.0) }, 0.0, -10.0, 900.0);
+        hm.advance(&segs, total + 1.0);
+        let (mut worst_deep, mut worst_high) = (0.0f64, 0.0f64);
+        for (q, h) in hm_cells(&hm) {
+            let d = idx.min_dist(q);
+            let want = if idx.inside(q) { if flat { -(d.min(1.7) - 0.2).max(0.0).min(1.5) } else { -d } } else { 0.0 };
+            worst_deep = worst_deep.max(want - h);
+            worst_high = worst_high.max(h - want);
+        }
+        println!("Boden räumen {}: zu tief höchstens {:.3}, zu hoch höchstens {:.3}", flat, worst_deep, worst_high);
+        assert!(worst_deep < if flat { 0.28 } else { 0.1 }, "zu tief {}", worst_deep);
+        assert!(worst_high < 0.16, "zu hoch {}", worst_high);
+    }
+}
+
+#[test]
+fn text_vcarve_is_fast_enough() {
+    let t = crate::fraes::schrift::TextObj { text: "Chiply 2026\nDrehen & Fräsen".into(), height: 12.0, ..Default::default() };
+    let mut p = Project { contours: vec![], ..project() };
+    let ids = crate::fraes::anordnen::ersetzen(&mut p, 1, crate::fraes::schrift::outline(&t).unwrap());
+    let mut o = Operation::new(OpKind::VCarve, 4, ids.into_iter().collect());
+    o.depth = 3.0;
+    p.ops = vec![o];
+    let t0 = std::time::Instant::now();
+    let prog = generate(&p);
+    println!("Text: {} Konturen, {:?}, {} Bewegungen, {:?}", p.contours.len(), t0.elapsed(), prog.moves.len(), prog.warnings);
+    assert!(prog.errors.is_empty());
+    assert!(t0.elapsed().as_secs_f64() < 20.0);
+}
+
+#[test]
+fn arrange_copies_keep_operations() {
+    use crate::fraes::anordnen::*;
+    use std::collections::BTreeSet;
+    let mut p = Project { contours: vec![rect(0.0, 0.0, 20.0, 10.0), circ(5.0, 5.0, 4.0)], ops: vec![Operation::new(OpKind::Bohren, 3, vec![1]), Operation::new(OpKind::KonturAussen, 2, vec![0])], ..project() };
+    analyze_nesting(&mut p.contours);
+    let ids: BTreeSet<usize> = [0, 1].into();
+    let lagen: Vec<Abb> = (1..4).map(|i| Abb::schieben(P::new(25.0 * i as f64, 0.0))).collect();
+    let neu = kopieren(&mut p, &ids, &lagen);
+    assert_eq!(neu.len(), 6);
+    assert_eq!(p.ops[0].contours, vec![1, 3, 5, 7]);
+    assert_eq!(p.contours[7].parent, Some(6));
+    assert!(p.contours[7].circle.unwrap().0.dist(P::new(80.0, 5.0)) < 1e-9);
+    anwenden(&mut p, &ids, Abb::drehen(90.0, P::new(0.0, 0.0)));
+    assert!(p.contours[1].circle.unwrap().0.dist(P::new(-5.0, 5.0)) < 1e-9);
+    anwenden(&mut p, &ids, Abb::spiegeln(true, P::new(0.0, 0.0)));
+    assert!(p.contours[1].circle.unwrap().0.dist(P::new(5.0, 5.0)) < 1e-9);
+    anwenden(&mut p, &ids, Abb::skalieren(2.0, 1.0, P::new(0.0, 0.0)));
+    assert!(p.contours[1].circle.is_none());
+    loeschen(&mut p, &[0usize, 1].into());
+    assert_eq!(p.ops[0].contours, vec![1, 3, 5]);
+    assert!(p.contours[1].circle.is_some());
+    // drei Seiten eines Rechtecks mit Lücken verbinden
+    let l = |a: P, b: P| Contour { closed: false, ..closed(vec![a, b]) };
+    p.contours = vec![l(P::new(0.0, 0.0), P::new(10.0, 0.0)), l(P::new(10.0, 5.0), P::new(0.0, 5.0)), l(P::new(10.1, 0.1), P::new(10.0, 4.8))];
+    p.ops.clear();
+    let k = verbinden(&mut p, &[0usize, 1, 2].into(), true).unwrap();
+    assert_eq!((k, p.contours.len(), p.contours[0].closed), (0, 1, true));
+    assert!((area(&p.contours[0].pts).abs() - 50.0).abs() < 1.0, "{}", area(&p.contours[0].pts));
+}
+
+/// Anfahrweg: Schlichtbahn taucht neben der Wand ein und verletzt nichts
+#[test]
+fn finish_swings_in_beside_the_wall() {
+    for (kind, climb) in [(OpKind::KonturAussen, true), (OpKind::KonturAussen, false), (OpKind::KonturInnen, true), (OpKind::Tasche, true), (OpKind::Tasche, false)] {
+        let mut p = Project { contours: vec![rect(0.0, 0.0, 50.0, 40.0)], ..project() };
+        p.tools.iter_mut().for_each(|t| {
+            t.fin_feed = 333.0;
+            t.fin_rpm = 9000.0;
+        });
+        let mut o = Operation::new(kind, 2, vec![0]);
+        o.finish_pass = true;
+        o.finish_allow = 0.4;
+        o.lead = 6.0;
+        o.climb = climb;
+        o.tabs = kind == OpKind::KonturAussen;
+        p.ops = vec![o];
+        let prog = generate(&p);
+        assert!(prog.moves.iter().any(|m| matches!(m, Mv::Spindle { rpm, .. } if *rpm == 9000.0)));
+        let start = prog.moves.iter().position(|m| matches!(m, Mv::Comment(c) if c == "Schlichtbahn")).unwrap();
+        let idx = EdgeIndex::new(&[p.contours[0].pts.clone()], 1.0);
+        let mut plunges = 0;
+        let mut pos = P3::default();
+        let mut at_wall = 0;
+        for m in &prog.moves[start..] {
+            match m {
+                Mv::Rapid(q) => pos = *q,
+                Mv::Feed { to, f } => {
+                    let d = idx.min_dist(to.xy());
+                    assert!(d > 3.0 - 0.01, "{:?}: Wand verletzt {}", kind, d);
+                    assert!(d < 3.45, "{:?}: zu weit weg {}", kind, d);
+                    if to.z < pos.z - 1.0 && pos.xy().dist(to.xy()) < 1e-9 && pos.z >= 0.0 {
+                        plunges += 1;
+                        assert!(d > 3.3, "{:?}: taucht an der Wand ein ({})", kind, d);
+                    } else if to.z < 0.0 {
+                        assert!(*f <= 333.0 + 1e-9);
+                    }
+                    if d < 3.01 {
+                        at_wall += 1;
+                    }
+                    pos = *to;
+                }
+                _ => {}
+            }
+        }
+        assert!(plunges == 1 && at_wall >= 4, "{:?} {} {}", kind, plunges, at_wall);
+    }
 }

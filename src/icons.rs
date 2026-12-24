@@ -60,6 +60,9 @@ pub enum Icon {
     Fit,
     Drop,
     Wrench,
+    Text,
+    Arrange,
+    VCarve,
 }
 
 /// Zeichnet ein Symbol in `r` (etwa 30×24 px)
@@ -300,6 +303,37 @@ pub fn paint(p: &egui::Painter, r: Rect, icon: Icon, col: Color32) {
             }).collect();
             path(&pts, Stroke::new(1.6f32, col));
             poly(&[(0.42, 0.05), (0.58, 0.05), (0.5, 0.45)], Color32::from_gray(200), Stroke::NONE);
+        }
+        Icon::Text => {
+            line((0.2, 0.15), (0.8, 0.15), s);
+            line((0.2, 0.15), (0.2, 0.32), s);
+            line((0.8, 0.15), (0.8, 0.32), s);
+            line((0.5, 0.15), (0.5, 0.88), s);
+            line((0.36, 0.88), (0.64, 0.88), s);
+        }
+        Icon::Arrange => {
+            line((0.5, 0.06), (0.5, 0.94), s);
+            line((0.14, 0.5), (0.86, 0.5), s);
+            for (x, y, dx, dy) in [(0.5, 0.06, 0.09, 0.14), (0.5, 0.94, 0.09, -0.14)] {
+                line((x, y), (x - dx, y + dy), s);
+                line((x, y), (x + dx, y + dy), s);
+            }
+            for (x, dx) in [(0.14, 0.11), (0.86, -0.11)] {
+                line((x, 0.5), (x + dx, 0.38), s);
+                line((x, 0.5), (x + dx, 0.62), s);
+            }
+        }
+        Icon::VCarve => {
+            poly(&[(0.02, 0.5), (0.3, 0.5), (0.5, 0.92), (0.02, 0.92)], part_fill, Stroke::NONE);
+            poly(&[(0.98, 0.5), (0.7, 0.5), (0.5, 0.92), (0.98, 0.92)], part_fill, Stroke::NONE);
+            line((0.02, 0.5), (0.3, 0.5), thin);
+            line((0.7, 0.5), (0.98, 0.5), thin);
+            line((0.3, 0.5), (0.5, 0.92), s);
+            line((0.7, 0.5), (0.5, 0.92), s);
+            line((0.34, 0.06), (0.34, 0.34), thin);
+            line((0.66, 0.06), (0.66, 0.34), thin);
+            line((0.34, 0.34), (0.5, 0.66), thin);
+            line((0.66, 0.34), (0.5, 0.66), thin);
         }
         Icon::Zero => {
             // Werkstück mit Nullpunkt-Symbol (Kreis mit zwei gefüllten Vierteln) an der Ecke
