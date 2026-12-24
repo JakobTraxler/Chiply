@@ -1,5 +1,5 @@
-# Baut bei jedem Push auf main eine neue Chiply.exe und legt sie als Release "build-<Nummer>" ab.
-# Chiply findet sie beim nächsten Start selbst.
+# Testet und baut Chiply für Windows. Steht in Cargo.toml eine neue Versionsnummer, wird der Installer
+# mit den Hinweisen aus CHANGELOG.md unter „Releases“ veröffentlicht. Chiply findet ihn beim nächsten Start selbst.
 name: Windows-Build
 
 on:
@@ -17,8 +17,23 @@ concurrency:
 jobs:
   build:
     runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v5
+
+      - name: Version prüfen
+        id: v
+        shell: pwsh
+        run: |
+          $v = [regex]::Match((Get-Content Cargo.toml -Raw), '(?m)^version = "(.+?)"').Groups[1].Value
+          $da = gh release list --limit 200 --json name --jq '.[].name'
+          if ($LASTEXITCODE) { throw 'Releases nicht lesbar' }
+          $neu = if ($da -contains "Chiply $v") { 'false' } else { 'true' }
+          "version=$v" >> $env:GITHUB_OUTPUT
+          "neu=$neu" >> $env:GITHUB_OUTPUT
+          Write-Host "Version $v, neu: $neu"
 
       - name: Rust
         run: rustup toolchain install stable --profile minimal && rustup default stable
@@ -31,21 +46,61 @@ jobs:
           key: win-${{ hashFiles('Cargo.lock') }}
 
       - name: Bauen und testen
-        env:
-          DREHCAM_BUILD: ${{ github.run_number }}
         run: cargo test --release --locked
 
       - name: Chiply.exe
-        env:
-          DREHCAM_BUILD: ${{ github.run_number }}
+        shell: pwsh
         run: |
           cargo build --release --locked
+          if ($LASTEXITCODE) { throw 'Build fehlgeschlagen' }
           Copy-Item target/release/drehcam.exe Chiply.exe
 
-      - name: Release anlegen
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TEXT: ${{ github.event.head_commit.message }}
+      - name: Installer (Inno Setup)
+        shell: pwsh
         run: |
-          Set-Content -Path notizen.md -Value "$env:TEXT" -Encoding utf8
-          gh release create "build-${{ github.run_number }}" Chiply.exe --title "Chiply Build ${{ github.run_number }}" --notes-file notizen.md --target ${{ github.sha }} --latest
+          choco install innosetup -y --no-progress | Out-Null
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Q "/DMyAppVersion=${{ steps.v.outputs.version }}" installer\Chiply.iss
+          if ($LASTEXITCODE) { throw 'Installer fehlgeschlagen' }
+
+      - name: Installer testen
+        shell: pwsh
+        run: |
+          $app = "$env:LOCALAPPDATA\Programs\Chiply"
+          $arg = '/SILENT', '/SUPPRESSMSGBOXES', '/NORESTART'
+          Start-Process dist\Chiply-Setup.exe -ArgumentList $arg -Wait
+          foreach ($f in 'Chiply.exe', 'unins000.exe', 'Testdateien\LIESMICH.txt') { if (-not (Test-Path "$app\$f")) { throw "$f fehlt" } }
+          if (-not (Test-Path "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Chiply.lnk")) { throw 'Startmenü-Eintrag fehlt' }
+          # Update über ein laufendes Chiply, danach startet es von selbst wieder
+          $p = Start-Process "$app\Chiply.exe" -PassThru
+          Start-Sleep 8
+          Write-Host "Chiply läuft: $(-not $p.HasExited)"
+          Get-Content "$app\chiply.log" -ErrorAction SilentlyContinue
+          Remove-Item "$app\chiply.log" -ErrorAction SilentlyContinue
+          $s = Start-Process dist\Chiply-Setup.exe -ArgumentList ($arg + '/CHIPLYUPDATE=1') -PassThru
+          if (-not $s.WaitForExit(120000)) { throw 'Update hängt' }
+          if ($s.ExitCode) { throw "Update fehlgeschlagen: $($s.ExitCode)" }
+          Start-Sleep 8
+          if (-not (Test-Path "$app\chiply.log")) { throw 'Chiply ist nach dem Update nicht neu gestartet' }
+          Get-Content "$app\chiply.log"
+          Stop-Process -Name Chiply -Force -ErrorAction SilentlyContinue
+          Start-Sleep 2
+          Start-Process "$app\unins000.exe" -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES' -Wait
+          Start-Sleep 3
+          if (Test-Path "$app\Chiply.exe") { throw 'Deinstallieren hat nicht geklappt' }
+
+      - name: Veröffentlichen
+        if: steps.v.outputs.neu == 'true'
+        shell: pwsh
+        run: |
+          $v = '${{ steps.v.outputs.version }}'
+          $tag = 'build-${{ github.run_number }}'
+          $m = [regex]::Match((Get-Content CHANGELOG.md -Raw -Encoding utf8), "(?ms)^## $([regex]::Escape($v))\b.*?\r?\n(.*?)(?=^## |\z)")
+          if (-not $m.Success) { throw "In CHANGELOG.md fehlt der Abschnitt zu $v" }
+          Set-Content notizen.md $m.Groups[1].Value.Trim() -Encoding utf8
+          # Erst als Entwurf, sichtbar wird alles auf einmal. Chiply.exe zuerst: Chiply bis 0.7 lädt diese Datei.
+          gh release create $tag Chiply.exe --draft --title "Chiply $v" --notes-file notizen.md --target ${{ github.sha }}
+          if ($LASTEXITCODE) { throw 'Release fehlgeschlagen' }
+          gh release upload $tag dist\Chiply-Setup.exe
+          if ($LASTEXITCODE) { throw 'Installer nicht hochgeladen' }
+          gh release edit $tag --draft=false --latest
+          if ($LASTEXITCODE) { throw 'Veröffentlichen fehlgeschlagen' }

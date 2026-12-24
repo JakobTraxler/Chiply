@@ -229,6 +229,8 @@ pub struct App {
     dirty_check: bool,
     /// Wunsch an das Hauptprogramm: Fräs-Skizze öffnen
     pub sketch_req: bool,
+    /// Hilfe › Nach Updates suchen
+    pub update_req: bool,
     /// schwebende Felder (Aufbau wie beim Drehen)
     mu: ui::MillUi,
 }
@@ -349,6 +351,7 @@ impl App {
             dirty_check: true,
             mu: Default::default(),
             sketch_req: false,
+            update_req: false,
         };
         // im gemeinsamen Programm: nur Fräs-Projekte hier öffnen
         if let Some(a) = std::env::args().nth(1).filter(|a| a.to_lowercase().ends_with(".fcam") || a.to_lowercase().ends_with(".svg")) {
@@ -515,7 +518,7 @@ impl App {
         }
     }
 
-    fn load_project(&mut self, p: PathBuf) {
+    pub fn load_project(&mut self, p: PathBuf) {
         {
             match std::fs::read_to_string(&p).map_err(|e| e.to_string()).and_then(|s| serde_json::from_str::<Project>(&s).map_err(|e| e.to_string())) {
                 Ok(mut pr) => {
@@ -2972,9 +2975,16 @@ impl eframe::App for App {
                         ui.close();
                     }
                 });
-                if ui.button("Hilfe").clicked() {
-                    self.dialog = Some(Dialog::Hilfe);
-                }
+                ui.menu_button("Hilfe", |ui| {
+                    if ui.button("Bedienung").clicked() {
+                        self.dialog = Some(Dialog::Hilfe);
+                        ui.close();
+                    }
+                    if ui.button("Nach Updates suchen…").clicked() {
+                        self.update_req = true;
+                        ui.close();
+                    }
+                });
                 ui.separator();
                 if ui.add_enabled(!self.undo.is_empty(), egui::Button::new("⟲")).on_hover_text("Rückgängig (Strg+Z)").clicked() {
                     self.do_undo();

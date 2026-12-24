@@ -2,6 +2,11 @@
 
 CAM-Programm für die eigene CNC-Drehmaschine (grblHAL) und Fräse (grblHAL oder Estlcam als Sender).
 
+## Neu in Version 0.8 (25.12.2026)
+
+* **Installer:** Chiply kommt jetzt als `Chiply-Setup.exe`, mit Symbol im Startmenü und auf Wunsch am Desktop.
+* **Updates mit einem Klick**, siehe Abschnitt „Updates“.
+
 ## Neu in Version 0.7 (24.12.2026)
 
 Fräsen: Ablauf wie in Estlcam.
@@ -169,7 +174,13 @@ Das Programm liest eine STEP-Datei ein, erkennt die Drehachse, erzeugt die Werkz
 
 ## Updates
 
-Chiply sucht beim Start auf GitHub nach einer neuen Version und meldet sie im Fenster. Installiert wird erst nach deiner Zustimmung; Projekte und Einstellungen bleiben erhalten. Abschalten: Einstellungen > Aussehen > Updates.
+Chiply sucht beim Start still auf GitHub nach einer neuen Version. Gibt es eine, erscheint links unten ein Feld:
+
+- **Jetzt aktualisieren** lädt den Installer, prüft ihn, installiert und startet Chiply neu. Offene Projekte werden vorher gesichert und danach wieder geöffnet. Solange eine Maschine verbunden ist, wird nicht installiert.
+- **Was ist neu?** zeigt die Änderungen.
+- **Überspringen** meldet diese Version nicht mehr, **Später** schließt nur das Feld. Der Knopf „Update“ in der linken Leiste öffnet es wieder.
+
+Von Hand suchen oder abschalten: Einstellungen > Aussehen > Updates.
 
 ## grblHAL einrichten (Drehmaschine)
 

@@ -1,0 +1,24 @@
+# Versionen
+
+Der Abschnitt zur aktuellen Version erscheint auf GitHub und in Chiply unter „Was ist neu?“.
+
+## 0.8.0 (25.12.2026)
+
+- **Installer:** Chiply wird jetzt mit `Chiply-Setup.exe` installiert, mit Symbol im Startmenü und auf Wunsch am Desktop. Administratorrechte sind nicht nötig.
+- **Updates mit einem Klick:** „Jetzt aktualisieren“ lädt, prüft, installiert und startet Chiply neu. Offene Projekte sind danach wieder offen.
+- „Was ist neu?“ zeigt die Änderungen vor dem Update. Eine Version lässt sich auch überspringen.
+- Statt Build-Nummern gibt es überall normale Versionsnummern. Quelle und Token sind aus den Einstellungen verschwunden.
+
+## 0.7.0 (24.12.2026)
+
+- **Fräsen im Ablauf wie Estlcam:** Werkzeug, Funktion, Tiefe, dann eine oder viele Konturen.
+- Inseln bleiben nur stehen, wenn du sie auswählst.
+- Starttiefe je Bearbeitung, „Einzeln aufteilen“.
+
+## 0.6.0 (24.12.2026)
+
+- Text, V-Carving, SVG, Anordnen, Vorlagen, Anfahrweg.
+
+## 0.5.0 (24.12.2026)
+
+- Fräsen im Aufbau vom Drehen, bessere Fräs- und Drehwege, neue Strategien, Laufweg optimieren.

@@ -1,7 +1,7 @@
 <p align="center"><img src="assets/chiply_icon.png" width="110" alt="Chiply"></p>
 <h1 align="center">Chiply</h1>
 <p align="center">Einfaches CAM-Programm für CNC-Drehmaschinen und CNC-Fräsen<br>
-<b><a href="https://github.com/JakobTraxler/Chiply/releases/latest/download/Chiply.exe">⬇ Chiply.exe für Windows herunterladen</a></b></p>
+<b><a href="https://github.com/JakobTraxler/Chiply/releases/latest/download/Chiply-Setup.exe">⬇ Chiply für Windows herunterladen</a></b></p>
 
 ![Drehen: Schruppen außen](docs/bilder/drehen.png)
 
@@ -45,11 +45,13 @@ Teil laden, Bearbeitungen anklicken, Programm speichern. Chiply erzeugt aus STEP
 
 ## Installieren
 
-1. [Chiply.exe](https://github.com/JakobTraxler/Chiply/releases/latest/download/Chiply.exe) herunterladen und in einen eigenen Ordner legen, z. B. `Dokumente\Chiply`.
-2. Starten. Eine Installation ist nicht nötig. Windows warnt beim ersten Mal, weil die Datei nicht signiert ist: „Weitere Informationen“ > „Trotzdem ausführen“.
+1. [Chiply-Setup.exe](https://github.com/JakobTraxler/Chiply/releases/latest/download/Chiply-Setup.exe) herunterladen und öffnen. Administratorrechte sind nicht nötig.
+2. Windows warnt beim ersten Mal, weil die Datei nicht signiert ist: „Weitere Informationen“ > „Trotzdem ausführen“.
 3. Zum Ausprobieren gibt es fertige Projekte im Ordner [`Testdateien`](Testdateien).
 
-**Updates:** Chiply sucht beim Start nach einer neuen Version und fragt, bevor es sie installiert.
+**Updates:** Chiply sucht beim Start nach einer neuen Version. „Jetzt aktualisieren“ installiert sie und startet Chiply neu. Was sich geändert hat, steht im [Versionsverlauf](CHANGELOG.md).
+
+Wer nichts installieren will, nimmt die einzelne [Chiply.exe](https://github.com/JakobTraxler/Chiply/releases/latest/download/Chiply.exe) und startet sie direkt.
 
 Voraussetzung: Windows 10 oder 11, 64 Bit. Bleibt das Fenster weiß, in Einstellungen > Aussehen den anderen Grafikweg wählen oder die Umgebungsvariable `CHIPLY_GRAFIK` setzen.
 

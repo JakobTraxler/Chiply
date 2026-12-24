@@ -73,7 +73,19 @@ impl Shell {
         cc.egui_ctx.set_theme(egui::ThemePreference::Dark);
         let fraes = crate::fraes::app::App::new(cc);
         let dreh = crate::app::App::new(cc);
-        let arg_fcam = std::env::args().nth(1).map_or(false, |a| a.to_lowercase().ends_with(".fcam") || a.to_lowercase().ends_with(".svg"));
+        let (mut fraes, mut dreh) = (fraes, dreh);
+        // nach einem Update: Projekte von vorher wieder öffnen
+        let mut mill_open = false;
+        for (copy, orig) in crate::app::config_path().map(|d| crate::update::take_open(&d)).unwrap_or_default() {
+            if copy.extension().map_or(false, |e| e == "fcam") {
+                fraes.load_project(copy);
+                mill_open = true;
+            } else {
+                dreh.reopen(copy, orig);
+                mill_open = false;
+            }
+        }
+        let arg_fcam = mill_open || std::env::args().nth(1).map_or(false, |a| a.to_lowercase().ends_with(".fcam") || a.to_lowercase().ends_with(".svg"));
         let page = match std::env::var("SPANCAM_SEITE").or_else(|_| std::env::var("SPANCAM_WS")).unwrap_or_default().as_str() {
             "fraesen" => Page::Fraesen,
             "skizze" => Page::Skizze,
@@ -181,6 +193,12 @@ impl Shell {
                     let light = theme::is_light();
                     if sun_moon(ui, light).on_hover_text(if light { "Zur dunklen Ansicht wechseln" } else { "Zur hellen Ansicht wechseln" }).clicked() {
                         theme::set_light(!light);
+                    }
+                    if let Some(v) = self.dreh.update_version() {
+                        ui.add_space(6.0);
+                        if ui.add(egui::Button::new(RichText::new(format!("Update\n{}", v)).size(12.0).strong().color(theme::ON_ACCENT)).fill(acc).min_size(Vec2::new(66.0, 40.0))).on_hover_text("Neue Version ansehen und installieren").clicked() {
+                            self.dreh.upd_open = !self.dreh.upd_open;
+                        }
                     }
                 });
             });
@@ -293,7 +311,7 @@ impl Shell {
                     self.appearance(ui);
                     ui.add_space(12.0);
                     card(ui, |ui| {
-                        section(ui, "Updates", "Neue Versionen kommen von GitHub. Installiert wird erst, wenn du zustimmst.");
+                        section(ui, "Updates", "Neue Versionen kommen von GitHub. Installiert wird erst, wenn du zustimmst. Übertragen wird nichts über dich oder deine Projekte.");
                         self.dreh.update_settings_ui(ui);
                     });
                 }
@@ -546,6 +564,9 @@ impl eframe::App for Shell {
             self.page = Page::Einstellungen;
             self.set_tab = SetTab::Fraese;
         }
+        if std::mem::take(&mut self.fraes.update_req) {
+            self.dreh.search_updates();
+        }
         // Fräs-Skizze aus dem Fräsen angefordert
         if self.fraes.sketch_req {
             self.fraes.sketch_req = false;
@@ -577,9 +598,8 @@ impl eframe::App for Shell {
             Page::Einstellungen => self.settings_page(ctx),
         }
         let machine = self.dreh.machine_connected() || self.fraes.machine_connected();
-        self.dreh.update_notice(ctx, machine);
         let open: Vec<_> = if self.dreh.update_ready() { [self.dreh.backup_entry(), self.fraes.backup_entry()].into_iter().flatten().collect() } else { Vec::new() };
-        self.dreh.update_window(ctx, machine, &open);
+        self.dreh.update_card(ctx, machine, &open);
         // heller Modus: alle Farben dieses Bildes umrechnen
         theme::apply(ctx);
         if self.frames < 3 {

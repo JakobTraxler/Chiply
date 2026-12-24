@@ -248,9 +248,11 @@ pub struct App {
     meas_ist_l: f64,
     upd: crate::update::UpdateSettings,
     upd_state: crate::update::Shared,
-    upd_open: bool,
-    /// Hinweis auf neue Version bis zum nächsten Start ausgeblendet
-    upd_later: bool,
+    /// Update-Feld neben der Leiste offen (nach „Später“ zu)
+    pub upd_open: bool,
+    /// von Hand gesucht: auch „aktuell“ und Fehler melden, übersprungene Version zeigen
+    upd_manual: bool,
+    upd_notes: bool,
     about_open: bool,
     lib_sel: usize,
     lib_draw: bool,
@@ -294,7 +296,7 @@ fn fmtn(v: f64) -> String {
     crate::sketch::fmt(v)
 }
 
-fn config_path() -> Option<PathBuf> {
+pub fn config_path() -> Option<PathBuf> {
     let base = std::env::var_os("APPDATA").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
     Some(base.join("DrehCAM"))
 }
@@ -443,10 +445,11 @@ impl App {
             meas_ist_d: 0.0,
             meas_soll_l: 0.0,
             meas_ist_l: 0.0,
-            upd: config_path().and_then(|p| std::fs::read_to_string(p.join("update.json")).ok()).and_then(|s| serde_json::from_str::<crate::update::UpdateSettings>(&s).ok()).unwrap_or_default().migrated(),
+            upd: config_path().and_then(|p| std::fs::read_to_string(p.join("update.json")).ok()).and_then(|s| serde_json::from_str::<crate::update::UpdateSettings>(&s).ok()).unwrap_or_default(),
             upd_state: Default::default(),
-            upd_open: false,
-            upd_later: false,
+            upd_open: true,
+            upd_manual: false,
+            upd_notes: false,
             about_open: false,
             lib_sel: 0,
             lib_draw: false,
@@ -483,8 +486,8 @@ impl App {
         }
         app.committed = app.snapshot();
         crate::update::cleanup();
-        if app.upd.auto_check && !app.upd.repo.trim().is_empty() {
-            crate::update::check(app.upd_state.clone(), app.upd.clone());
+        if app.upd.auto_check {
+            crate::update::check(app.upd_state.clone());
         }
         if let Ok(v) = std::env::var("DREHCAM_DEMO") {
             for part in v.split(',') {
@@ -504,7 +507,7 @@ impl App {
                     "s2" => app.setup = 2,
                     "lib" => app.lib_open = true,
                     "toolsketch" => app.edit_tool_in_sketch(1),
-                    "upd" => app.upd_open = true,
+                    "upd" => app.search_updates(),
                     "mach" => app.mach_open = true,
                     "sketch" => app.sk_mode = true,
                     "newsketch" => {
@@ -519,7 +522,11 @@ impl App {
                     "futter" => app.futter_open = true,
                     "toolwin" => app.cu.tool_win = true,
                     "stech" => app.start_stech_rough(false),
-                    "updnote" => *app.upd_state.lock().unwrap() = crate::update::State::Available(crate::update::Release { build: 7, notes: "Beispiel".into(), ..Default::default() }),
+"updnote" | "updload" => {
+                        let rel = crate::update::Release { version: "0.9.0".into(), notes: "**Beispiel** (25.12.2026)\n\n### Fräsen\n- Neue Funktion, mit einer etwas längeren Beschreibung über zwei Zeilen\n- Kleine Verbesserung".into(), url: "x".into(), ..Default::default() };
+                        app.upd_notes = part == "updnote";
+                        app.upd_state = std::sync::Arc::new(std::sync::Mutex::new(if part == "updnote" { crate::update::State::Available(rel) } else { crate::update::State::Downloading(rel, 0.42) }));
+                    }
                     "gew" => {
                         app.sel_op = app.p.ops.iter().position(|o| o.thread.is_some() && o.setup == app.setup);
                         app.dialog = app.sel_op;
@@ -4431,56 +4438,61 @@ impl App {
 
     // ------------------------------------------------------------- Schritt-Dialog
 
-    /// Meldung „Neue Version“ (auf jeder Seite, unten links neben der Leiste)
-    pub fn update_notice(&mut self, ctx: &egui::Context, busy: bool) {
-        use crate::update::State;
-        // Während im Hintergrund gesucht wird, regelmäßig nachsehen
-        let state = self.upd_state.lock().unwrap().clone();
-        if matches!(state, State::Checking) {
-            ctx.request_repaint_after(std::time::Duration::from_millis(500));
-        }
-        let State::Available(rel) = state else { return };
-        if self.upd_later || self.upd_open || busy {
-            return;
-        }
-        egui::Area::new(egui::Id::new("upd_note")).order(egui::Order::Foreground).anchor(egui::Align2::CENTER_BOTTOM, Vec2::new(-90.0, -150.0)).show(ctx, |ui| {
-            egui::Frame::new().fill(Color32::from_rgb(35, 39, 47)).stroke(Stroke::new(1.5f32, crate::theme::accent())).corner_radius(crate::theme::rounding() + 2.0).inner_margin(egui::Margin::symmetric(16, 10)).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Neue Chiply-Version verfügbar").strong().color(Color32::from_rgb(226, 230, 238)));
-                    ui.label(RichText::new(format!("Build {}", rel.build)).color(Color32::from_rgb(150, 157, 170)));
-                    ui.add_space(8.0);
-                    let b = egui::Button::new(RichText::new("Ansehen und installieren").strong().color(crate::theme::ON_ACCENT)).fill(crate::theme::accent());
-                    if ui.add(b).clicked() {
-                        self.upd_open = true;
-                    }
-                    if ui.button("Später").on_hover_text("Bis zum nächsten Start ausblenden. Über „Hilfe › Nach Updates suchen“ geht es jederzeit.").clicked() {
-                        self.upd_later = true;
-                    }
-                });
-            });
-        });
-    }
-
     pub fn machine_connected(&self) -> bool {
         self.sender.snapshot().connected
     }
 
-    /// Neue exe liegt bereit
-    pub fn update_ready(&self) -> bool {
-        matches!(&*self.upd_state.lock().unwrap(), crate::update::State::Ready(_))
+    /// Neue Version, die gemeldet werden soll (für den Knopf in der linken Leiste)
+    pub fn update_version(&self) -> Option<String> {
+        use crate::update::State;
+        match &*self.upd_state.lock().unwrap() {
+            State::Available(r) if self.upd_manual || r.version != self.upd.skipped => Some(r.version.clone()),
+            State::Downloading(r, _) | State::Ready(r, _) => Some(r.version.clone()),
+            _ => None,
+        }
+    }
+
+    /// Von Hand suchen: immer mit Rückmeldung
+    pub fn search_updates(&mut self) {
+        use crate::update::State;
+        self.upd_open = true;
+        self.upd_manual = true;
+        if !matches!(&*self.upd_state.lock().unwrap(), State::Checking | State::Downloading(..) | State::Ready(..)) {
+            crate::update::check(self.upd_state.clone());
+        }
     }
 
     /// Update-Bereich auf der Seite Einstellungen
     pub fn update_settings_ui(&mut self, ui: &mut egui::Ui) {
-        ui.label(format!("Installiert: {}", crate::update::version_text()));
-        let before = self.upd.auto_check;
-        ui.checkbox(&mut self.upd.auto_check, "beim Start automatisch nach Updates suchen");
-        if before != self.upd.auto_check {
+        use crate::update::{self, State};
+        if ui.checkbox(&mut self.upd.auto_check, "Beim Start automatisch nach Updates suchen").changed() {
             self.save_update_settings();
         }
-        if ui.button("Jetzt nach Updates suchen").clicked() {
-            self.upd_open = true;
-            crate::update::check(self.upd_state.clone(), self.upd.clone());
+        ui.add_space(6.0);
+        let state = self.upd_state.lock().unwrap().clone();
+        ui.horizontal(|ui| {
+            if ui.button("Jetzt suchen").clicked() {
+                self.search_updates();
+            }
+            ui.label(match &state {
+                State::Checking => "Suche …".into(),
+                State::UpToDate(_) => format!("Du hast die neueste Version ({}).", update::VERSION),
+                State::Available(r) => format!("Version {} ist da. Du hast {}.", r.version, update::VERSION),
+                State::Downloading(r, _) | State::Ready(r, _) => format!("Version {} wird geladen …", r.version),
+                _ => format!("Installiert: Version {}", update::VERSION),
+            });
+        });
+        if cfg!(windows) && !update::installed() {
+            if let State::UpToDate(r) = &state {
+                if !r.url.is_empty() {
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("Chiply läuft gerade als einzelne Datei. Mit dem Installer bekommst du ein Symbol im Startmenü, und Updates laufen von selbst durch.").color(crate::uikit::MUTED));
+                    if ui.button("Chiply installieren").clicked() {
+                        self.upd_open = true;
+                        update::download(self.upd_state.clone(), r.clone());
+                    }
+                }
+            }
         }
     }
 
@@ -4491,113 +4503,145 @@ impl App {
         }
     }
 
-    /// Update- und Info-Fenster. `machine` = Maschine verbunden (dann kein Neustart), `open_projects` werden vorher gesichert.
-    pub fn update_window(&mut self, ctx: &egui::Context, machine: bool, open_projects: &[(String, Vec<u8>, Option<PathBuf>)]) {
+    /// Nach einem Update: Projekt aus der Sicherungskopie öffnen, Speicherort bleibt der ursprüngliche
+    pub fn reopen(&mut self, copy: PathBuf, original: Option<PathBuf>) {
+        self.open_path(copy);
+        self.proj_path = original;
+        self.status = "Update fertig – dein Projekt ist wieder offen".into();
+    }
+
+    /// Installer liegt bereit und kann starten?
+    pub fn update_ready(&self) -> bool {
+        matches!(&*self.upd_state.lock().unwrap(), crate::update::State::Ready(..))
+    }
+
+    /// Update-Feld neben der linken Leiste und Info-Fenster. `machine` = Maschine verbunden (dann nicht beenden),
+    /// `open_projects` werden vorher gesichert und nach dem Neustart wieder geöffnet.
+    pub fn update_card(&mut self, ctx: &egui::Context, machine: bool, open_projects: &[(String, Vec<u8>, Option<PathBuf>)]) {
+        use crate::uikit::{card, LINE, MUTED, TXT};
         use crate::update::{self, State};
-        let state = self.upd_state.lock().unwrap().clone();
-        if matches!(state, State::Checking | State::Downloading) {
-            ctx.request_repaint_after(std::time::Duration::from_millis(300));
-        }
         if self.about_open {
             let mut open = true;
             egui::Window::new("Über Chiply").open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
                 ui.label(RichText::new("Chiply").strong().size(18.0));
-                ui.label(format!("Version {}", update::version_text()));
+                ui.label(format!("Version {}", update::VERSION));
                 ui.label("CAM für Drehen (grblHAL) und Fräsen (grblHAL / Estlcam)");
             });
-            if !open {
-                self.about_open = false;
-            }
+            self.about_open = open;
         }
-        if !self.upd_open {
-            return;
+        let state = self.upd_state.lock().unwrap().clone();
+        if matches!(state, State::Checking | State::Downloading(..)) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(150));
         }
-        let mut open = true;
-        let before = (self.upd.repo.clone(), self.upd.token.clone(), self.upd.auto_check);
-        let mut restart: Option<std::path::PathBuf> = None;
-        egui::Window::new("Updates").id(egui::Id::new("updwin")).open(&mut open).default_width(420.0).resizable(false).show(ctx, |ui| {
-            ui.label(format!("Installiert: {}", update::version_text()));
-            ui.add_space(4.0);
-            egui::Grid::new("upd").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
-                ui.label("Update-Quelle").on_hover_text("GitHub-Repository im Format besitzer/name. Jede Änderung, die dort hochgeladen wird, baut automatisch eine neue Chiply.exe.");
-                ui.add(egui::TextEdit::singleline(&mut self.upd.repo).hint_text(update::REPO).desired_width(240.0));
-                ui.end_row();
-                ui.label("Token").on_hover_text("Nur bei einem privaten Repository nötig (GitHub: Settings > Developer settings > Fine-grained token, Leserecht auf Contents). Wird nur lokal gespeichert.");
-                ui.add(egui::TextEdit::singleline(&mut self.upd.token).password(true).hint_text("nur bei privatem Repo").desired_width(240.0));
-                ui.end_row();
-                ui.label("");
-                ui.checkbox(&mut self.upd.auto_check, "beim Start nachsehen");
-                ui.end_row();
-            });
-            ui.add_space(6.0);
-            match &state {
-                State::Idle => {}
-                State::Checking => {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label("Suche nach neuer Version…");
-                    });
-                }
-                State::UpToDate(b) => {
-                    ui.label(RichText::new(format!("✔ Aktuell (neuester Build: {})", b)).color(Color32::from_rgb(90, 220, 120)));
-                }
-                State::Available(rel) => {
-                    ui.label(RichText::new(format!("Neue Version: Build {}", rel.build)).strong().color(Color32::from_rgb(90, 220, 120)));
-                    if !rel.notes.trim().is_empty() {
-                        egui::ScrollArea::vertical().max_height(140.0).show(ui, |ui| {
-                            ui.label(RichText::new(rel.notes.trim()).small());
-                        });
+        if let State::Ready(_, setup) = &state {
+            if !machine {
+                let saved = config_path().map_or(false, |d| update::save_open(&d, open_projects).is_ok());
+                let r = if saved { update::run_setup(setup) } else { Err("Dein offenes Projekt ließ sich nicht sichern. Bitte zuerst speichern und dann nochmal suchen.".into()) };
+                match r {
+                    Ok(()) => {
+                        *self.upd_state.lock().unwrap() = State::Idle;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
-                    if ui.button("⬇ Herunterladen und installieren").on_hover_text("Lädt die neue Chiply.exe und ersetzt das Programm. Dein Projekt vorher speichern.").clicked() {
-                        update::download(self.upd_state.clone(), rel.clone(), self.upd.clone());
+                    Err(e) => {
+                        self.upd_manual = true;
+                        *self.upd_state.lock().unwrap() = State::Error(e);
                     }
                 }
-                State::Downloading => {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label("Lade herunter…");
-                    });
-                }
-                State::Ready(p) => {
-                    ui.label("Neue Version ist heruntergeladen. Offene Projekte werden vor dem Neustart als Kopie gesichert.");
-                    if machine {
-                        ui.label(RichText::new("Zuerst die Maschine trennen (Steuerung), dann neu starten.").color(YELLOW));
-                    }
-                    if ui.add_enabled(!machine, egui::Button::new(RichText::new("↻ Jetzt neu starten").strong())).clicked() {
-                        restart = Some(p.clone());
-                    }
-                }
-                State::Error(e) => {
-                    ui.label(RichText::new(format!("⚠ {}", e)).color(YELLOW));
-                }
-            }
-            ui.add_space(4.0);
-            if !matches!(state, State::Checking | State::Downloading) && ui.button("Jetzt nachsehen").clicked() {
-                update::check(self.upd_state.clone(), self.upd.clone());
-            }
-        });
-        if before != (self.upd.repo.clone(), self.upd.token.clone(), self.upd.auto_check) {
-            self.save_update_settings();
-        }
-        if let Some(p) = restart {
-            // Sicherheitskopie der offenen Projekte
-            let mut saved = true;
-            if let Some(dir) = config_path().map(|d| d.join("Vor dem Update")) {
-                let _ = std::fs::create_dir_all(&dir);
-                for (n, data, _) in open_projects {
-                    saved &= std::fs::write(dir.join(n.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_")), data).is_ok();
-                }
-            }
-            if !saved {
-                *self.upd_state.lock().unwrap() = State::Error("Offenes Projekt konnte nicht gesichert werden – bitte zuerst speichern, dann „Jetzt nachsehen“".into());
                 return;
             }
-            match update::install_and_restart(&p) {
-                Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
-                Err(e) => *self.upd_state.lock().unwrap() = State::Error(e),
-            }
         }
-        if !open {
+        // Von selbst meldet sich nur eine neue Version, alles andere nur nach „Suchen“
+        let show = self.upd_open && (self.update_version().is_some() || self.upd_manual && !matches!(state, State::Idle));
+        if !show {
+            return;
+        }
+        let accent = crate::theme::accent();
+        let mut close = false;
+        egui::Area::new(egui::Id::new("upd_card")).order(egui::Order::Foreground).anchor(egui::Align2::LEFT_BOTTOM, Vec2::new(106.0, -150.0)).show(ctx, |ui| {
+            card().stroke(Stroke::new(1.5f32, accent)).inner_margin(14).show(ui, |ui| {
+                ui.set_width(if self.upd_notes { 400.0 } else { 270.0 });
+                let title = |ui: &mut egui::Ui, t: String| ui.label(RichText::new(t).size(15.0).strong().color(TXT));
+                let small = |ui: &mut egui::Ui, t: &str| ui.add(egui::Button::new(RichText::new(t).size(12.5).color(MUTED)).fill(Color32::TRANSPARENT).stroke(Stroke::NONE));
+                match &state {
+                    State::Checking => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("Suche nach Updates …");
+                        });
+                    }
+                    State::UpToDate(_) => {
+                        title(ui, "Chiply ist aktuell".into());
+                        ui.label(format!("Du hast die neueste Version ({}).", update::VERSION));
+                        close = small(ui, "Schließen").clicked();
+                    }
+                    State::Error(e) => {
+                        title(ui, "Update nicht möglich".into());
+                        ui.label(e);
+                        ui.horizontal(|ui| {
+                            if small(ui, "Nochmal versuchen").clicked() {
+                                update::check(self.upd_state.clone());
+                            }
+                            if small(ui, "Zur Webseite").clicked() {
+                                update::open_web(update::RELEASES);
+                            }
+                            close = small(ui, "Schließen").clicked();
+                        });
+                    }
+                    State::Available(rel) | State::Downloading(rel, _) | State::Ready(rel, _) => {
+                        title(ui, format!("Chiply {} ist da", rel.version));
+                        ui.label(RichText::new(format!("Du hast Version {}. Deine Projekte und Einstellungen bleiben erhalten.", update::VERSION)).size(12.5).color(MUTED));
+                        if self.upd_notes {
+                            ui.add_space(4.0);
+                            egui::Frame::new().fill(crate::uikit::BTN).stroke(Stroke::new(1.0f32, LINE)).corner_radius(crate::theme::rounding()).inner_margin(10).show(ui, |ui| {
+                                egui::ScrollArea::vertical().max_height(230.0).auto_shrink([false, true]).show(ui, |ui| {
+                                    for l in update::plain_notes(&rel.notes) {
+                                        let head = !l.starts_with('•');
+                                        let t = RichText::new(l).size(13.0).color(TXT);
+                                        ui.label(if head { t.strong() } else { t });
+                                    }
+                                });
+                            });
+                        }
+                        ui.add_space(8.0);
+                        let w = ui.available_width();
+                        match &state {
+                            State::Downloading(_, p) => {
+                                ui.add(egui::ProgressBar::new(*p).desired_width(w).desired_height(32.0).corner_radius(crate::theme::rounding()).fill(accent.gamma_multiply(0.7)).text(RichText::new(format!("Wird geladen … {:.0} %", p * 100.0)).color(TXT)));
+                                ui.label(RichText::new("Danach startet Chiply neu. Offene Projekte werden wieder geöffnet.").size(12.0).color(MUTED));
+                            }
+                            State::Ready(..) => {
+                                ui.label(RichText::new("Fertig geladen. Trenne zuerst die Maschine (Steuerung), dann wird installiert.").color(YELLOW));
+                            }
+                            _ => {
+                                let direct = !rel.url.is_empty();
+                                let b = egui::Button::new(RichText::new(if direct { "Jetzt aktualisieren" } else { "Zum Download" }).size(14.0).strong().color(crate::theme::ON_ACCENT)).fill(accent);
+                                if ui.add_enabled_ui(!machine || !direct, |ui| ui.add_sized([w, 32.0], b)).inner.on_hover_text("Lädt den Installer von GitHub, prüft ihn und startet Chiply neu").on_disabled_hover_text("Zuerst die Maschine trennen (Steuerung)").clicked() {
+                                    if direct {
+                                        update::download(self.upd_state.clone(), rel.clone());
+                                    } else {
+                                        update::open_web(&rel.page);
+                                    }
+                                }
+                                ui.horizontal(|ui| {
+                                    if small(ui, if self.upd_notes { "Weniger" } else { "Was ist neu?" }).clicked() {
+                                        self.upd_notes = !self.upd_notes;
+                                    }
+                                    if small(ui, "Überspringen").on_hover_text("Diese Version nicht mehr melden. Suchen geht jederzeit in den Einstellungen.").clicked() {
+                                        self.upd.skipped = rel.version.clone();
+                                        self.upd_manual = false;
+                                        self.save_update_settings();
+                                        close = true;
+                                    }
+                                    close |= small(ui, "Später").clicked();
+                                });
+                            }
+                        }
+                    }
+                    State::Idle => {}
+                }
+            });
+        });
+        if close {
             self.upd_open = false;
         }
     }
@@ -6715,10 +6759,7 @@ impl eframe::App for App {
                 });
                 ui.menu_button("Hilfe", |ui| {
                     if ui.button("Nach Updates suchen…").clicked() {
-                        self.upd_open = true;
-                        if !self.upd.repo.trim().is_empty() {
-                            crate::update::check(self.upd_state.clone(), self.upd.clone());
-                        }
+                        self.search_updates();
                         ui.close();
                     }
                     if ui.button("Über Chiply").clicked() {
@@ -6767,10 +6808,6 @@ impl eframe::App for App {
                     }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let upd_avail = matches!(&*self.upd_state.lock().unwrap(), crate::update::State::Available(_) | crate::update::State::Ready(_));
-                    if upd_avail && ui.button(RichText::new("⬆ Update verfügbar").color(Color32::from_rgb(90, 220, 120))).on_hover_text("Neue Version installieren").clicked() {
-                        self.upd_open = true;
-                    }
                     if self.mode == Mode::Cam && !self.sk_mode {
                         ui.spacing_mut().button_padding = Vec2::new(12.0, 5.0);
                         let b = egui::Button::new(RichText::new("CNC-Programm speichern").strong().color(crate::theme::ON_ACCENT)).fill(crate::theme::accent());
