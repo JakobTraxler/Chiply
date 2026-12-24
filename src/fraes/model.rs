@@ -564,7 +564,7 @@ impl Default for ThreadParams {
             angle: 60.0,
             right_hand: true,
             passes: 2,
-            spring_passes: 1,
+            spring_passes: 0,
             correction: 0.0,
             feed_comp: true,
         }
@@ -647,6 +647,16 @@ pub struct Operation {
     /// Fase: Spitze so weit unter die Fasenkante (saubere Kante)
     #[serde(default = "chamfer_extra_default")]
     pub chamfer_extra: f64,
+    /// Tasche adaptiv: seitlicher Eingriff in % vom Werkzeug-Ø
+    #[serde(default = "adapt_default")]
+    pub adapt_pct: f64,
+    /// Löcher/Linien in der Reihenfolge der Auswahl statt auf kurzem Weg
+    #[serde(default)]
+    pub keep_order: bool,
+}
+
+fn adapt_default() -> f64 {
+    20.0
 }
 
 fn chamfer_default() -> f64 {
@@ -677,6 +687,10 @@ pub enum PocketStrategy {
     ZeilenEinseitig,
     /// Wirbelfräsen: konturparallele Bahnen mit kleinen Kreisen – wenig Umschlingung, große Zustellung
     Wirbel,
+    /// durchgehende Spirale von innen nach außen
+    Spirale,
+    /// gleichbleibender Eingriff: wenig seitlich, dafür tief
+    Adaptiv,
 }
 
 impl PocketStrategy {
@@ -686,8 +700,28 @@ impl PocketStrategy {
             PocketStrategy::Zeilen => "Zeilen (Zick-Zack)",
             PocketStrategy::ZeilenEinseitig => "Zeilen einseitig",
             PocketStrategy::Wirbel => "Wirbelfräsen (trochoidal)",
+            PocketStrategy::Spirale => "Spirale",
+            PocketStrategy::Adaptiv => "Adaptiv (gleicher Eingriff)",
         }
     }
+    pub fn help(&self) -> &'static str {
+        match self {
+            PocketStrategy::Konturparallel => "Bahnen parallel zur Kontur, von innen nach außen. Der Allrounder.",
+            PocketStrategy::Spirale => "Wie konturparallel, aber ohne Absatz zwischen den Bahnen: eine durchgehende Spirale nach außen. Gut für runde und offene Taschen.",
+            PocketStrategy::Adaptiv => "Der Eingriff bleibt überall gleich, auch in Ecken. Wenig seitliche Zustellung, dafür tief – schont den Fräser in hartem Material.",
+            PocketStrategy::Wirbel => "Kleine Kreise entlang der Bahn. Für schmale Bereiche und harte Werkstoffe.",
+            PocketStrategy::Zeilen => "Gerade Bahnen hin und her, am Ende einmal an der Kontur entlang. Für große Flächen.",
+            PocketStrategy::ZeilenEinseitig => "Gerade Bahnen immer in dieselbe Richtung (nur Gleichlauf). Schönere Fläche, dauert länger.",
+        }
+    }
+    pub const ALL: [PocketStrategy; 6] = [
+        PocketStrategy::Konturparallel,
+        PocketStrategy::Spirale,
+        PocketStrategy::Adaptiv,
+        PocketStrategy::Zeilen,
+        PocketStrategy::ZeilenEinseitig,
+        PocketStrategy::Wirbel,
+    ];
 }
 
 /// Wie Innenecken geräumt werden
@@ -721,6 +755,8 @@ pub enum Entry {
     #[default]
     Rampe,
     Helix,
+    /// durch ein vorgebohrtes Loch
+    Vorgebohrt,
 }
 
 impl Entry {
@@ -729,6 +765,7 @@ impl Entry {
             Entry::Senkrecht => "senkrecht",
             Entry::Rampe => "Rampe",
             Entry::Helix => "Helix",
+            Entry::Vorgebohrt => "vorgebohrt",
         }
     }
 }
@@ -776,6 +813,8 @@ impl Operation {
             rest_tool: 0,
             chamfer: chamfer_default(),
             chamfer_extra: chamfer_extra_default(),
+            adapt_pct: adapt_default(),
+            keep_order: false,
         }
     }
 }

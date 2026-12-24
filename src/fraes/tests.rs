@@ -149,7 +149,7 @@ fn thread_geometry() {
     assert!((c.r_final - 2.0).abs() < 1e-9); // M10, Fräser 6 -> 5-3
     assert!((c.core_drill - 8.5).abs() < 1e-9);
     let mut em = Em::new(5.0, 1.0);
-    crate::fraes::thread::thread_moves(&mut em, op, tool, P::new(0.0, 0.0), true, &c);
+    crate::fraes::thread::thread_moves(&mut em, op, tool, P::new(0.0, 0.0), true, &c, false);
     // Helix: G3 (Gleichlauf innen, Rechtsgewinde), Z steigt je Umdrehung um 1.5
     let mut zmin = f64::INFINITY;
     let mut last_full: Option<(P3, P3)> = None;
@@ -180,7 +180,7 @@ fn thread_geometry() {
     let mut op2 = op.clone();
     op2.thread.right_hand = false;
     let mut em2 = Em::new(5.0, 1.0);
-    crate::fraes::thread::thread_moves(&mut em2, &op2, tool, P::new(0.0, 0.0), true, &c);
+    crate::fraes::thread::thread_moves(&mut em2, &op2, tool, P::new(0.0, 0.0), true, &c, false);
     let mut prevz = 0.0;
     let mut checked = false;
     for m in &em2.mv {
@@ -1100,7 +1100,7 @@ fn all_mill_examples_load() {
 
 #[test]
 fn pocket_new_strategies_clear_everything() {
-    for strategy in [PocketStrategy::ZeilenEinseitig, PocketStrategy::Wirbel] {
+    for strategy in [PocketStrategy::ZeilenEinseitig, PocketStrategy::Wirbel, PocketStrategy::Spirale, PocketStrategy::Adaptiv] {
         for (corners, finish) in [(false, false), (true, true)] {
             let mut p = pocket_project(strategy, Entry::Helix, corners, finish);
             if strategy == PocketStrategy::Wirbel {
@@ -1463,4 +1463,224 @@ fn estlcam_find_and_numbering() {
     assert_ne!(a, b);
     assert_eq!(std::fs::read_to_string(a).unwrap(), "a");
     let _ = std::fs::remove_dir_all(&t);
+}
+
+// ---------------------------------------------------------------------------
+// Räumen ohne Umwege, Eintauchen, Laufweg
+// ---------------------------------------------------------------------------
+
+/// Eilgänge dürfen nie durch stehendes Material führen; liefert (Abheben, größter Eingriff in Grad beim adaptiven Räumen)
+fn check_rapids(p: &Project, prog: &Program, bb: BBox, tag: &str) -> u32 {
+    let (segs, _) = timed(&prog.moves, P3::new(0.0, 0.0, p.settings.safe_z), p.settings.rapid_feed);
+    let mut hm = HeightMap::with_res(bb, 0.0, -30.0, 400.0);
+    let mut lifts = 0;
+    for s in &segs {
+        if s.rapid {
+            if s.b.z > s.a.z + 1e-6 {
+                lifts += 1;
+            }
+            let r = s.tool.as_ref().map_or(1.0, |t| t.diameter / 2.0) - 2.0 * hm.cell;
+            let n = (s.a.dist(s.b) / 0.5).ceil().max(1.0) as usize;
+            for k in 0..=n {
+                let t = k as f64 / n as f64;
+                let q = P3::new(s.a.x + (s.b.x - s.a.x) * t, s.a.y + (s.b.y - s.a.y) * t, s.a.z + (s.b.z - s.a.z) * t);
+                if q.z >= 0.0 {
+                    continue;
+                }
+                for a in 0..16 {
+                    for f in [0.5, 1.0] {
+                        let c = P::polar(q.xy(), r * f, a as f64 * std::f64::consts::PI / 8.0);
+                        let (i, j) = (((c.x - hm.x0) / hm.cell) as usize, ((c.y - hm.y0) / hm.cell) as usize);
+                        if i < hm.nx && j < hm.ny {
+                            assert!(hm.h[j * hm.nx + i] as f64 <= q.z + 0.05, "{}: Eilgang durch Material bei {:?} (Höhe {})", tag, q, hm.h[j * hm.nx + i]);
+                        }
+                    }
+                }
+            }
+        }
+        hm.done_until = s.t0;
+        hm.advance(std::slice::from_ref(s), s.t0 + s.dur);
+    }
+    lifts
+}
+
+/// Form mit Armen, Schlitz und zwei Inseln
+fn hard_pocket(strategy: PocketStrategy, entry: Entry) -> Project {
+    let l = vec![P::new(0.0, 0.0), P::new(80.0, 0.0), P::new(80.0, 25.0), P::new(45.0, 25.0), P::new(45.0, 34.0), P::new(80.0, 34.0), P::new(80.0, 60.0), P::new(0.0, 60.0), P::new(0.0, 40.0), P::new(20.0, 38.0), P::new(20.0, 22.0), P::new(0.0, 20.0)];
+    let mut contours = vec![Contour { pts: l, closed: true, circle: None, depth: 0, parent: None, from_sketch: false }, circ(64.0, 12.0, 9.0), rect(56.0, 42.0, 10.0, 9.0)];
+    analyze_nesting(&mut contours);
+    let mut o = Operation::new(OpKind::Tasche, 2, vec![0]);
+    o.depth = 4.0;
+    o.stepdown = 2.0;
+    o.strategy = strategy;
+    o.entry = entry;
+    if strategy == PocketStrategy::Wirbel {
+        o.troch_width = 8.0;
+    }
+    Project { contours, ops: vec![o], tools: default_tools(), settings: Settings::default(), source_name: "t".into(), sketch: None, ..Default::default() }
+}
+
+#[test]
+fn pockets_stay_down_and_never_rapid_into_material() {
+    let bb = BBox { min: P::new(-2.0, -2.0), max: P::new(82.0, 62.0) };
+    for st in PocketStrategy::ALL {
+        for en in [Entry::Senkrecht, Entry::Rampe, Entry::Helix] {
+            let p = hard_pocket(st, en);
+            let prog = generate(&p);
+            let tag = format!("{:?}/{:?}", st, en);
+            assert!(prog.errors.is_empty(), "{} {:?}", tag, prog.errors);
+            let lifts = check_rapids(&p, &prog, bb, &tag);
+            println!("{}: {}x abheben", tag, lifts);
+            // Wände, Inseln und vollständig geräumt
+            let region: Vec<Vec<P>> = p.contours.iter().map(|c| c.pts.clone()).collect();
+            let idx = EdgeIndex::new(&region, 1.0);
+            for s in op_segs(&prog, 0) {
+                for k in 0..=4 {
+                    let q = s.a.xy().lerp(s.b.xy(), k as f64 / 4.0);
+                    if s.a.z + (s.b.z - s.a.z) * k as f64 / 4.0 < 0.0 {
+                        assert!(idx.inside(q) && idx.min_dist(q) >= 3.0 - 0.005, "{}: Wand verletzt bei {:?} ({})", tag, q, idx.min_dist(q));
+                    }
+                }
+            }
+            let hm = simulate_all(&p, &prog, bb, -5.0);
+            let reach = offset_region(&region, 3.0, 0.005);
+            let ridx = EdgeIndex::new(&reach, 1.0);
+            let bad = hm_cells(&hm).filter(|(q, h)| (ridx.inside(*q) || ridx.min_dist(*q) < 2.8) && idx.inside(*q) && *h > -3.98).count();
+            assert!(bad == 0, "{}: {} Zellen stehen geblieben", tag, bad);
+        }
+    }
+}
+
+/// hinter einem Haltesteg nicht mehr senkrecht mit vollem Vorschub eintauchen
+#[test]
+fn no_fast_vertical_plunge() {
+    for tri in [false, true] {
+        for en in [Entry::Rampe, Entry::Senkrecht] {
+            let mut p = project();
+            p.ops = vec![Operation::new(OpKind::KonturAussen, 2, vec![0])];
+            p.ops[0].depth = 6.0;
+            p.ops[0].tabs = true;
+            p.ops[0].tab_tri = tri;
+            p.ops[0].entry = en;
+            let t = p.tool(2).unwrap().clone();
+            let prog = generate(&p);
+            let mut pos = P3::new(0.0, 0.0, 5.0);
+            for m in &prog.moves {
+                match m {
+                    Mv::Rapid(q) => pos = *q,
+                    Mv::Feed { to, f } => {
+                        let d = pos.dist(*to);
+                        let vz = (pos.z - to.z) / d.max(1e-9) * f;
+                        assert!(vz <= t.plunge + 1.0, "Eintauchen mit {:.0} mm/min bei {:?}", vz, to);
+                        if en == Entry::Rampe && !tri && pos.z < -0.01 && pos.z - to.z > 0.01 {
+                            assert!(pos.xy().dist(to.xy()) > (pos.z - to.z) * 5.0, "steil hinter dem Steg bei {:?}", to);
+                        }
+                        pos = *to;
+                    }
+                    _ => {}
+                }
+            }
+            // Stege stehen noch, sonst durchgeschnitten
+            let bb = BBox { min: P::new(-8.0, -8.0), max: P::new(108.0, 68.0) };
+            let hm = simulate_all(&p, &prog, bb, -7.0);
+            let ring: Vec<f64> = hm_cells(&hm).filter(|(q, _)| (q.y + 3.0).abs() < 0.3 && q.x > 0.0 && q.x < 100.0).map(|c| c.1).collect();
+            let high = ring.iter().filter(|h| **h > -5.5).count() as f64 / ring.len() as f64;
+            assert!(high > 0.005 && high < 0.25, "Anteil Steg {}", high);
+        }
+    }
+}
+
+#[test]
+fn pocket_uses_predrilled_hole() {
+    let mut p = hard_pocket(PocketStrategy::Konturparallel, Entry::Vorgebohrt);
+    p.contours.push(circ(30.0, 30.0, 6.0));
+    let mut d = Operation::new(OpKind::Bohren, 20, vec![3]);
+    d.depth = 5.0;
+    p.tools.push(Tool { id: 20, kind: ToolKind::Bohrer, diameter: 6.5, angle: 118.0, ..Tool::default() });
+    p.ops.insert(0, d);
+    let prog = generate(&p);
+    assert!(prog.warnings.iter().all(|w| !w.contains("vorgebohrt")), "{:?}", prog.warnings);
+    let first = op_segs(&prog, 1).into_iter().find(|s| s.b.z < -0.1).unwrap();
+    assert!(first.b.xy().dist(P::new(30.0, 30.0)) < 0.01, "{:?}", first.b);
+}
+
+#[test]
+fn hole_order_is_short_and_grouped() {
+    // 3 Lochkreise, auf zwei Bohr-Schritte mit demselben Bohrer verteilt
+    let mut cs = Vec::new();
+    for (x, y) in [(80.0, 80.0), (300.0, 90.0), (180.0, 230.0)] {
+        for i in 0..12 {
+            let q = P::polar(P::new(x, y), 45.0, 2.0 * std::f64::consts::PI * i as f64 / 12.0);
+            cs.push(circ(q.x, q.y, 6.0));
+        }
+    }
+    let way = |p: &Project| -> f64 {
+        let (segs, _, _) = preview(&generate(p).moves, P3::new(0.0, 0.0, 5.0));
+        segs.iter().filter(|s| s.rapid).map(|s| s.a.xy().dist(s.b.xy())).sum()
+    };
+    let mut a = Operation::new(OpKind::Bohren, 3, (0..36).filter(|i| i % 2 == 0).collect());
+    let mut b = Operation::new(OpKind::Bohren, 3, (0..36).filter(|i| i % 2 == 1).collect());
+    a.depth = 4.0;
+    b.depth = 9.0;
+    let mut p = Project { contours: cs, ops: vec![a, b], ..project() };
+    let short = way(&p);
+    p.ops[0].keep_order = true;
+    p.ops[1].keep_order = true;
+    let sel = way(&p);
+    println!("Laufweg optimiert {:.0} mm, Auswahlreihenfolge {:.0} mm", short, sel);
+    assert!(short < 0.75 * sel);
+    p.ops[0].keep_order = false;
+    p.ops[1].keep_order = false;
+    // jedes Loch in der eigenen Tiefe
+    let prog = generate(&p);
+    for (oi, z) in [(0, -4.0), (1, -9.0)] {
+        assert_eq!(op_segs(&prog, oi).iter().filter(|s| (s.b.z - z).abs() < 1e-9).count(), 18);
+    }
+}
+
+#[test]
+fn ops_order_saves_tool_changes() {
+    let mut p = project();
+    // abwechselnd Werkzeug 1 und 3, Außenkontur zuerst
+    let mk = |k, t, c: usize| Operation::new(k, t, vec![c]);
+    p.ops = vec![mk(OpKind::KonturAussen, 2, 0), mk(OpKind::GewindeInnen, 5, 1), mk(OpKind::Tasche, 1, 2), mk(OpKind::Bohren, 3, 1), mk(OpKind::Tasche, 1, 5), mk(OpKind::Bohren, 3, 3)];
+    let o = crate::fraes::laufweg::order_ops(&p);
+    let at = |i: usize| o.iter().position(|x| *x == i).unwrap();
+    assert_eq!(at(0), 5, "Außenkontur zuletzt: {:?}", o);
+    assert!(at(3) < at(1), "Bohren vor Gewinde: {:?}", o);
+    let ops: Vec<Operation> = o.iter().map(|&i| p.ops[i].clone()).collect();
+    assert_eq!(crate::fraes::laufweg::tool_changes(&ops), 4, "{:?}", o);
+}
+
+/// adaptives Räumen: Umschlingung bleibt klein
+#[test]
+fn adaptive_keeps_engagement_low() {
+    let mut p = hard_pocket(PocketStrategy::Adaptiv, Entry::Helix);
+    p.ops[0].stepdown = 4.0;
+    let t0 = std::time::Instant::now();
+    let prog = generate(&p);
+    println!("adaptiv gerechnet in {:?}", t0.elapsed());
+    let mut fr = crate::fraes::raeumen::Frei::new(BBox { min: P::new(0.0, 0.0), max: P::new(80.0, 60.0) }, 3.0, 0.1, 1e7);
+    let (mut big, mut all) = (0.0, 0.0);
+    for s in op_segs(&prog, 0) {
+        if s.a.z > -3.99 || s.b.z > -3.99 {
+            fr.stamp(s.b.xy());
+            continue;
+        }
+        let d = s.a.xy().dist(s.b.xy());
+        let n = (d / 0.5).ceil().max(1.0) as usize;
+        for k in 1..=n {
+            let q = s.a.xy().lerp(s.b.xy(), k as f64 / n as f64);
+            let l = d / n as f64;
+            // neu zerspante Fläche je Weg = seitlicher Eingriff
+            let ae = fr.new_cells(q) as f64 * fr.h * fr.h / l.max(0.25);
+            all += l;
+            if ae > 2.0 * 0.2 * 6.0 {
+                big += l;
+            }
+            fr.stamp(q);
+        }
+    }
+    println!("adaptiv: {:.1}% des Weges über doppeltem Eingriff", 100.0 * big / all);
+    assert!(big / all < 0.05, "{}", big / all);
 }

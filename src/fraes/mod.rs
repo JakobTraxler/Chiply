@@ -6,7 +6,9 @@ pub mod dxf;
 pub mod estlcam;
 pub mod gcode;
 pub mod geom;
+pub mod laufweg;
 pub mod model;
+pub mod raeumen;
 pub mod sender;
 pub mod thread;
 #[cfg(test)]

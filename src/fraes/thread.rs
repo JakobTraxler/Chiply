@@ -159,7 +159,7 @@ pub fn calc(op: &Operation, tool: &Tool, internal: bool) -> ThreadCalc {
         c.radii.push(c.r_final);
     }
     let teeth = tool.teeth.max(1) as f64;
-    c.revolutions = if teeth <= 1.0 { (op.depth / p).ceil() as u32 + 1 } else { 1 };
+    c.revolutions = if teeth <= 1.0 { ((op.depth / p + 0.5) - 1e-9).ceil().max(1.0) as u32 } else { 1 };
     if tool.kind != crate::fraes::model::ToolKind::Gewindefraeser {
         c.warnings.push("Gewählt ist kein Gewindefräser – bitte prüfen.".into());
     }
@@ -170,7 +170,7 @@ pub fn calc(op: &Operation, tool: &Tool, internal: bool) -> ThreadCalc {
 }
 
 /// Erzeugt die Bahnen für ein Gewinde an Position `center`.
-pub fn thread_moves(em: &mut Em, op: &Operation, tool: &Tool, center: P, internal: bool, calc: &ThreadCalc) {
+pub fn thread_moves(em: &mut Em, op: &Operation, tool: &Tool, center: P, internal: bool, calc: &ThreadCalc, cored: bool) {
     let tp = &op.thread;
     let p = tp.pitch.max(0.01);
     let rt = tool.diameter / 2.0;
@@ -202,7 +202,8 @@ pub fn thread_moves(em: &mut Em, op: &Operation, tool: &Tool, center: P, interna
     // Z-Abschnitte: (z_start, Umdrehungen)
     let mut segments: Vec<(f64, u32)> = Vec::new();
     if teeth <= 1 {
-        let n = calc.revolutions.max(1);
+        // nur so weit hinauf, bis der Zahn über der Oberfläche frei ist
+        let n = (((op.z_top - z_bottom) / p + 0.5 - 1e-9).ceil().max(1.0) as u32).min(calc.revolutions.max(1));
         let z_low = z_bottom;
         let z_high = z_bottom + n as f64 * p;
         segments.push((if up { z_low } else { z_high }, n));
@@ -230,6 +231,8 @@ pub fn thread_moves(em: &mut Em, op: &Operation, tool: &Tool, center: P, interna
         }
     }
 
+    // außerhalb des Materials schneller absenken
+    let air = tool.feed.min(3.0 * tool.plunge).max(tool.plunge);
     for (pi, &r) in calc.radii.iter().enumerate() {
         // Vorschub an der Schneide -> Mittelpunktsvorschub
         let f = if tp.feed_comp {
@@ -245,8 +248,15 @@ pub fn thread_moves(em: &mut Em, op: &Operation, tool: &Tool, center: P, interna
             if internal {
                 // Einfahrt: Halbkreis von der Mitte, Radius r/2
                 let dz_lead = sgn * dz_per_len * lead_len(r);
-                em.go_above(center, op.z_top);
-                em.feed(P3::new(center.x, center.y, z0 - dz_lead), tool.plunge);
+                let down = P3::new(center.x, center.y, z0 - dz_lead);
+                if em.pos.xy().dist(center) > 1e-6 || em.pos.z > op.z_top + em.clearance {
+                    em.go_above(center, op.z_top);
+                    if !cored {
+                        em.feed(down, air);
+                    }
+                }
+                // schon in der Mitte des Lochs: ohne Umweg über die Oberfläche zum nächsten Durchgang
+                em.rapid(down);
                 let lc = P::new(center.x + r / 2.0, center.y);
                 em.arc(P3::new(start.x, start.y, z0), lc, ccw, f);
                 // Helix in halben Umdrehungen
@@ -259,7 +269,6 @@ pub fn thread_moves(em: &mut Em, op: &Operation, tool: &Tool, center: P, interna
                 }
                 // Ausfahrt zurück zur Mitte
                 em.arc(P3::new(center.x, center.y, z + dz_lead), lc, ccw, f);
-                em.retract_clear(op.z_top);
             } else {
                 // Außen: tangential auf einer Geraden ein- und ausfahren
                 let tdir = if ccw { 1.0 } else { -1.0 }; // Tangente bei Winkel 0: CCW -> +Y
@@ -267,7 +276,7 @@ pub fn thread_moves(em: &mut Em, op: &Operation, tool: &Tool, center: P, interna
                 let dz_lead = sgn * dz_per_len * l;
                 let s = P::new(start.x, start.y - tdir * l);
                 em.go_above(s, op.z_top);
-                em.feed(P3::new(s.x, s.y, z0 - dz_lead), tool.plunge);
+                em.feed(P3::new(s.x, s.y, z0 - dz_lead), air);
                 em.feed(P3::new(start.x, start.y, z0), f);
                 let mut z = z0;
                 for _ in 0..revs {

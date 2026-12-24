@@ -1,7 +1,9 @@
 //! Werkzeugwege erzeugen.
 
 use crate::fraes::geom::*;
+use crate::fraes::laufweg::{order_items, order_points};
 use crate::fraes::model::*;
+use crate::fraes::raeumen::{adaptive, nachraeumen, nearest_s, nest_order, plan, rotate_to_point, spiral, troch_air, Ctx, Cut, Enter, Step};
 use crate::fraes::thread;
 use std::f64::consts::PI;
 
@@ -45,11 +47,13 @@ pub struct Em {
     pub pos: P3,
     pub safe_z: f64,
     pub clearance: f64,
+    /// Bearbeitung, die gerade erzeugt wird (Index in Project.ops)
+    pub oi: usize,
 }
 
 impl Em {
     pub fn new(safe_z: f64, clearance: f64) -> Self {
-        Em { mv: Vec::new(), pos: P3::new(0.0, 0.0, safe_z), safe_z, clearance }
+        Em { mv: Vec::new(), pos: P3::new(0.0, 0.0, safe_z), safe_z, clearance, oi: 0 }
     }
     pub fn comment(&mut self, s: String) {
         self.mv.push(Mv::Comment(s));
@@ -113,14 +117,14 @@ fn layers(z_top: f64, depth: f64, step: f64) -> Vec<f64> {
 }
 
 /// Geschlossene Schleife mit Bogenlängen-Parametrisierung
-struct LoopWalker<'a> {
-    pts: &'a [P],
-    cum: Vec<f64>,
-    per: f64,
+pub struct LoopWalker<'a> {
+    pub pts: &'a [P],
+    pub cum: Vec<f64>,
+    pub per: f64,
 }
 
 impl<'a> LoopWalker<'a> {
-    fn new(pts: &'a [P]) -> Self {
+    pub fn new(pts: &'a [P]) -> Self {
         let n = pts.len();
         let mut cum = vec![0.0; n + 1];
         for i in 0..n {
@@ -129,7 +133,7 @@ impl<'a> LoopWalker<'a> {
         let per = cum[n];
         LoopWalker { pts, cum, per }
     }
-    fn at(&self, s: f64) -> P {
+    pub fn at(&self, s: f64) -> P {
         let n = self.pts.len();
         let s = s.rem_euclid(self.per);
         // binäre Suche
@@ -222,10 +226,23 @@ impl Tabs {
 }
 
 /// Entlang der Schleife von s0 über `len` fahren; Z linear von z0 nach z1, Haltestege berücksichtigen
-fn walk(em: &mut Em, w: &LoopWalker, s0: f64, len: f64, z0: f64, z1: f64, tabs: &Tabs, f: f64) {
+fn walk(em: &mut Em, w: &LoopWalker, s0: f64, len: f64, z0: f64, z1: f64, tabs: &Tabs, tool: &Tool) {
+    walk_r(em, w, s0, len, z0, z1, tabs, tool, 0.0);
+}
+
+/// wie `walk`; `ramp` (Grad) = nach einem rechteckigen Haltesteg schräg hin und her eintauchen
+#[allow(clippy::too_many_arguments)]
+fn walk_r(em: &mut Em, w: &LoopWalker, s0: f64, len: f64, z0: f64, z1: f64, tabs: &Tabs, tool: &Tool, ramp: f64) {
     if len <= 1e-9 {
         return;
     }
+    // schräg abwärts nie schneller in Z als der Eintauchvorschub
+    let go = |em: &mut Em, p: P3| {
+        let d = p.dist(em.pos);
+        let dz = em.pos.z - p.z;
+        let f = if dz > 1e-9 { tool.feed.min(tool.plunge * d / dz) } else { tool.feed };
+        em.feed(p, f);
+    };
     let s1 = s0 + len;
     let mut bps = w.vertices_between(s0, s1);
     let tab_b = tabs.bounds_between(s0, s1, w.per);
@@ -243,21 +260,51 @@ fn walk(em: &mut Em, w: &LoopWalker, s0: f64, len: f64, z0: f64, z1: f64, tabs: 
         let zb = zbase(s);
         if has_tabs && tabs.tri {
             // dreieckiger Steg: Werkzeug fährt schräg darüber
-            em.feed(P3::new(p.x, p.y, zb.max(tabs.tri_z(s, w.per))), f);
+            go(em, P3::new(p.x, p.y, zb.max(tabs.tri_z(s, w.per))));
         } else if has_tabs {
             let mid_in = tabs.contains((prev_s + s) / 2.0, w.per);
             let z_here = if mid_in { zb.max(tabs.z) } else { zb };
-            // Steg-Grenze: senkrecht hoch/runter
+            // Steg-Grenze: senkrecht hoch
             if mid_in && em.pos.z < tabs.z - 1e-9 {
-                em.feed(P3::new(em.pos.x, em.pos.y, tabs.z), f);
+                em.feed(P3::new(em.pos.x, em.pos.y, tabs.z), tool.feed);
             }
-            em.feed(P3::new(p.x, p.y, z_here), f);
+            go(em, P3::new(p.x, p.y, z_here));
             let next_in = tabs.contains(s + 1e-6, w.per);
             if mid_in && !next_in && zb < tabs.z {
-                em.feed(P3::new(p.x, p.y, zb), f);
+                // hinter dem Steg wieder hinunter: Rampe hin und zurück bis zum nächsten Steg
+                let mut room = w.per;
+                for &(a, _) in &tabs.spans {
+                    let d = (a - s).rem_euclid(w.per);
+                    if d > 1e-6 {
+                        room = room.min(d);
+                    }
+                }
+                if ramp > 0.1 && ramp < 89.0 && room > 0.5 {
+                    let need = (tabs.z - zb) / ramp.to_radians().tan();
+                    let reach = (need / 2.0).min(room);
+                    let trips = (need / (2.0 * reach) - 1e-9).ceil().max(1.0) as usize;
+                    let mut vs = w.vertices_between(s, s + reach);
+                    vs.insert(0, s);
+                    vs.push(s + reach);
+                    let dz = (tabs.z - zb) / (2.0 * trips as f64 * reach);
+                    for t in 0..trips {
+                        let base = 2.0 * t as f64 * reach;
+                        for v in &vs[1..] {
+                            let q = w.at(*v);
+                            go(em, P3::new(q.x, q.y, tabs.z - dz * (base + v - s)));
+                        }
+                        for v in vs.iter().rev().skip(1) {
+                            let q = w.at(*v);
+                            go(em, P3::new(q.x, q.y, tabs.z - dz * (base + 2.0 * reach - (v - s))));
+                        }
+                    }
+                    go(em, P3::new(p.x, p.y, zb));
+                } else {
+                    em.feed(P3::new(p.x, p.y, zb), tool.plunge);
+                }
             }
         } else {
-            em.feed(P3::new(p.x, p.y, zb), f);
+            go(em, P3::new(p.x, p.y, zb));
         }
         prev_s = s;
     }
@@ -277,12 +324,12 @@ fn cut_loop_layers(em: &mut Em, lp: &[P], zs: &[f64], z_start: f64, tool: &Tool,
     for &z in zs {
         if ramp_deg > 0.1 && ramp_deg < 89.0 {
             let len = (zp - z) / ramp_deg.to_radians().tan();
-            walk(em, &w, s, len, zp, z, tabs, tool.feed);
+            walk(em, &w, s, len, zp, z, tabs, tool);
             s += len;
         } else {
             em.feed(P3::new(em.pos.x, em.pos.y, z), tool.plunge);
         }
-        walk(em, &w, s, w.per, z, z, tabs, tool.feed);
+        walk_r(em, &w, s, w.per, z, z, tabs, tool, ramp_deg);
         s += w.per;
         zp = z;
     }
@@ -313,24 +360,6 @@ fn reversed(l: &[P]) -> Vec<P> {
     let mut v = l.to_vec();
     v.reverse();
     v
-}
-
-/// Bogenlänge des Punkts der Schleife, der p am nächsten liegt
-fn nearest_s(w: &LoopWalker, p: P) -> f64 {
-    let n = w.pts.len();
-    let mut best = (f64::INFINITY, 0.0);
-    for i in 0..n {
-        let a = w.pts[i];
-        let b = w.pts[(i + 1) % n];
-        let ab = b.sub(a);
-        let l2 = ab.dot(ab);
-        let t = if l2 > 1e-18 { (p.sub(a).dot(ab) / l2).clamp(0.0, 1.0) } else { 0.0 };
-        let d = a.lerp(b, t).dist(p);
-        if d < best.0 {
-            best = (d, w.cum[i] + t * (w.cum[i + 1] - w.cum[i]));
-        }
-    }
-    best.1
 }
 
 /// Haltestege auf einer Schleife: gleichmäßig verteilt oder an vorgegebenen Stellen (Punkte nahe der Bahn)
@@ -367,39 +396,6 @@ fn make_tabs(op: &Operation, tool: &Tool, w: &LoopWalker, z_bottom: f64, at: &[P
         }
     }
     Tabs { spans, z: z_bottom + op.tab_height, tri: op.tab_tri, centers, flat: r, slope: (op.tab_width / 2.0).max(0.05), zb: z_bottom, marks }
-}
-
-/// Schleife am Punkt der Bahn beginnen lassen, der p am nächsten liegt (Punkt wird eingefügt)
-fn rotate_to_point(l: &[P], p: P) -> Vec<P> {
-    let n = l.len();
-    if n < 2 {
-        return l.to_vec();
-    }
-    let mut best = (f64::INFINITY, 0usize, 0.0);
-    for i in 0..n {
-        let a = l[i];
-        let b = l[(i + 1) % n];
-        let ab = b.sub(a);
-        let l2 = ab.dot(ab);
-        let t = if l2 > 1e-18 { (p.sub(a).dot(ab) / l2).clamp(0.0, 1.0) } else { 0.0 };
-        let d = a.lerp(b, t).dist(p);
-        if d < best.0 {
-            best = (d, i, t);
-        }
-    }
-    let (_, i, t) = best;
-    let q = l[i].lerp(l[(i + 1) % n], t);
-    let mut v = vec![q];
-    for k in 1..=n {
-        let pt = l[(i + k) % n];
-        if pt.dist(*v.last().unwrap()) > 1e-9 {
-            v.push(pt);
-        }
-    }
-    while v.len() > 1 && v.last().unwrap().dist(q) < 1e-9 {
-        v.pop();
-    }
-    v
 }
 
 /// Ecken räumen: an scharfen Ecken der Werkzeugbahn bis an die Konturecke hinein- und zurückfahren.
@@ -465,141 +461,155 @@ fn dogbone(l: &[P], region: &[Vec<P>], wall: f64, style: CornerStyle) -> Vec<P> 
     out
 }
 
-/// Helix-Eintauchen um Mittelpunkt c; endet auf dem Kreis (bei c + (rh, 0)) auf Tiefe z
+/// Kreisförmig (Helix) vom Punkt p0 um c auf Tiefe z, Boden glätten, endet bei p0
 #[allow(clippy::too_many_arguments)]
-fn helix_down(em: &mut Em, c: P, rh: f64, zp: f64, z: f64, ang_deg: f64, ccw: bool, f: f64) {
-    let p0 = P::new(c.x + rh, c.y);
-    em.feed(P3::new(p0.x, p0.y, zp), f);
+fn helix_at(em: &mut Em, c: P, p0: P, zp: f64, z: f64, ang_deg: f64, ccw: bool, f: f64) {
+    let rh = c.dist(p0);
     let dz = (2.0 * PI * rh * ang_deg.to_radians().tan()).max(0.01);
     let turns = ((zp - z) / dz).ceil().clamp(1.0, 500.0) as usize;
     for i in 1..=turns {
-        let zi = zp - (zp - z) * i as f64 / turns as f64;
-        em.arc(P3::new(p0.x, p0.y, zi), c, ccw, f);
+        em.arc(P3::new(p0.x, p0.y, zp - (zp - z) * i as f64 / turns as f64), c, ccw, f);
     }
-    // Boden glätten
     em.arc(P3::new(p0.x, p0.y, z), c, ccw, f);
 }
 
-/// Bahn eines Taschenschritts: geschlossene Schleife oder offene Linie (Zick-Zack)
-enum Cut {
-    Loop(Vec<P>),
-    Line(Vec<P>),
-    /// offene Bahn, zu der nie in der Tiefe verbunden wird (einseitige Zeilen, Restmaterial)
-    Row(Vec<P>),
-}
-
-impl Cut {
-    fn pts(&self) -> &[P] {
-        match self {
-            Cut::Loop(l) | Cut::Line(l) | Cut::Row(l) => l,
-        }
-    }
-    /// Schleife zum Rampen (offene Linie: hin und zurück)
-    fn ramp_loop(&self) -> Vec<P> {
-        match self {
-            Cut::Loop(l) => l.clone(),
-            Cut::Line(l) | Cut::Row(l) => {
-                let mut v = l.clone();
-                if l.len() > 2 {
-                    v.extend(l[1..l.len() - 1].iter().rev());
-                }
-                v
-            }
-        }
-    }
-}
-
-/// Rampe entlang der Bahn von zp nach z; endet am Bahnanfang
-fn ramp_on(em: &mut Em, cut: &Cut, zp: f64, z: f64, ang_deg: f64, tool: &Tool) {
-    let rl = cut.ramp_loop();
-    let w = LoopWalker::new(&rl);
-    if ang_deg <= 0.1 || ang_deg >= 89.0 || w.per < 0.05 {
-        em.feed(P3::new(rl[0].x, rl[0].y, z), tool.plunge);
+/// Rampe hin und her auf dem Anfang einer offenen Bahn; endet am Bahnanfang auf Tiefe z
+fn ramp_line(em: &mut Em, l: &[P], zp: f64, z: f64, ang_deg: f64, tool: &Tool) {
+    let total: f64 = l.windows(2).map(|w| w[0].dist(w[1])).sum();
+    let len = (zp - z) / ang_deg.to_radians().tan();
+    if total < 0.1 || len / total > 400.0 {
+        em.feed(P3::new(l[0].x, l[0].y, z), tool.plunge);
         return;
     }
-    let len = (zp - z) / ang_deg.to_radians().tan();
-    walk(em, &w, 0.0, len, zp, z, &Tabs::none(), tool.feed);
-    let back = (w.per - len.rem_euclid(w.per)).rem_euclid(w.per);
-    walk(em, &w, len, back, z, z, &Tabs::none(), tool.feed);
-}
-
-fn bbox_center(pts: &[P]) -> P {
-    let mut bb = BBox::empty();
-    for p in pts {
-        bb.add(*p);
+    let reach = (len / 2.0).min(total);
+    // Stück der Bahn bis `reach`
+    let mut piece = vec![l[0]];
+    let mut s = 0.0;
+    for w in l.windows(2) {
+        let d = w[0].dist(w[1]);
+        if s + d >= reach - 1e-9 {
+            piece.push(w[0].lerp(w[1], ((reach - s) / d.max(1e-12)).min(1.0)));
+            break;
+        }
+        s += d;
+        piece.push(w[1]);
     }
-    P::new((bb.min.x + bb.max.x) / 2.0, (bb.min.y + bb.max.y) / 2.0)
+    let trips = (len / (2.0 * reach) - 1e-9).ceil().max(1.0) as usize;
+    let dz = (zp - z) / (2.0 * trips as f64 * reach);
+    let mut run = 0.0;
+    for _ in 0..trips {
+        for w in piece.windows(2) {
+            run += w[0].dist(w[1]);
+            em.feed(P3::new(w[1].x, w[1].y, (zp - dz * run).max(z)), tool.feed);
+        }
+        for w in piece.windows(2).rev() {
+            run += w[0].dist(w[1]);
+            em.feed(P3::new(w[0].x, w[0].y, (zp - dz * run).max(z)), tool.feed);
+        }
+    }
+    em.feed(P3::new(l[0].x, l[0].y, z), tool.feed);
 }
 
-/// Taschenbahnen Ebene für Ebene abfahren, mit Eintauchstrategie
+/// Vorschub beim Absenken in schon freiem Bereich
+fn air_down(tool: &Tool) -> f64 {
+    tool.feed.min(3.0 * tool.plunge).max(tool.plunge)
+}
+
+/// Vorschub auf der Rückseite der Wirbel (in der Luft)
+fn troch_back(tool: &Tool, rapid: f64) -> f64 {
+    let f = (tool.feed * 2.0).min(rapid.max(tool.feed));
+    if tool.max_feed > 0.0 { f.min(tool.max_feed).max(tool.feed) } else { f }
+}
+
+/// Wirbelbahn auf Tiefe z ab dem zweiten Punkt fahren, Rückseiten schneller
+fn troch_run(em: &mut Em, pts: &[P], z: f64, tool: &Tool, fast: f64) {
+    for (j, q) in pts.iter().enumerate().skip(1) {
+        em.feed(P3::new(q.x, q.y, z), if troch_air(j) { fast } else { tool.feed });
+    }
+}
+
+/// Geplante Ebene auf allen Tiefen abfahren
 #[allow(clippy::too_many_arguments)]
-fn run_layers(em: &mut Em, op: &Operation, tool: &Tool, seq: &[Cut], zs: &[f64], safe_link: &dyn Fn(P, P) -> bool, helix_fits: &dyn Fn(P, f64) -> bool) {
+fn run_plan(em: &mut Em, op: &Operation, tool: &Tool, steps: &[Step], zs: &[f64], safe_link: &dyn Fn(P, P) -> bool, rapid: f64) {
+    let ang = op.ramp_angle.clamp(0.5, 89.0);
     let mut zp = op.z_top;
-    for &z in zs {
-        let mut first = true;
-        for cut in seq {
-            let path = cut.pts();
-            if path.is_empty() {
-                continue;
-            }
-            let start = path[0];
-            let is_row = matches!(cut, Cut::Row(_));
-            let linked = !first && !is_row && em.pos.z <= z + 1e-9 && safe_link(em.pos.xy(), start);
-            if linked {
-                em.feed(P3::new(start.x, start.y, z), tool.feed);
-            } else {
-                // über bereits geräumter Ebene positionieren
-                if first && (zp - op.z_top).abs() < 1e-9 {
-                    em.go_above(start, op.z_top);
-                } else if !first && safe_link(em.pos.xy(), start) {
-                    // kurz abheben: über der vorigen Ebene ist innerhalb der Tasche alles frei
-                    let zh = (zp + 0.5).min(op.z_top + 0.5);
-                    em.rapid(P3::new(em.pos.x, em.pos.y, zh.max(em.pos.z)));
-                    em.rapid(P3::new(start.x, start.y, em.pos.z));
+    for (li, &z) in zs.iter().enumerate() {
+        for (si, st) in steps.iter().enumerate() {
+            // über schon geräumter Ebene zur Stelle q
+            let over = |em: &mut Em, q: P| {
+                if li == 0 && si == 0 {
+                    em.go_above(q, op.z_top);
+                } else if safe_link(em.pos.xy(), q) {
+                    let zh = (zp + 0.5).max(em.pos.z);
+                    em.rapid(P3::new(em.pos.x, em.pos.y, zh));
+                    em.rapid(P3::new(q.x, q.y, zh));
                 } else {
                     em.retract_clear(op.z_top);
-                    em.go_above_z(start, zp + 0.5);
+                    em.go_above_z(q, zp + 0.5);
                 }
-                em.feed(P3::new(start.x, start.y, zp), tool.plunge);
-                if zp - z > 1e-9 {
-                    let mut done = false;
-                    if op.entry == Entry::Helix && op.ramp_angle > 0.1 {
-                        let rh = (op.helix_pct.clamp(10.0, 95.0) / 100.0 * tool.diameter) / 2.0;
-                        let mut cands = vec![start];
-                        if path.len() >= 2 {
-                            cands.push(path[0].lerp(path[1], 0.5));
+            };
+            match st {
+                Step::Enter { start, how } => {
+                    let feed_to = |em: &mut Em, q: P, z: f64, f: f64| em.feed(P3::new(q.x, q.y, z), f);
+                    match how {
+                        Enter::Helix(c, rh) => {
+                            let p0 = P::new(c.x + rh, c.y);
+                            over(em, p0);
+                            feed_to(em, p0, zp, tool.plunge);
+                            helix_at(em, *c, p0, zp, z, ang, op.climb, tool.feed);
+                            if c.dist(*start) > 1e-9 {
+                                feed_to(em, *c, z, tool.feed);
+                            }
+                            feed_to(em, *start, z, tool.feed);
                         }
-                        cands.push(bbox_center(path));
-                        for c in cands {
-                            if helix_fits(c, rh) && (c.dist(start) < 1e-9 || safe_link(c, start)) {
-                                if c.dist(start) > 1e-9 {
-                                    em.feed(P3::new(c.x, c.y, zp), tool.feed);
-                                }
-                                helix_down(em, c, rh, zp, z, op.ramp_angle, op.climb, tool.feed);
-                                em.feed(P3::new(start.x, start.y, z), tool.feed);
-                                done = true;
-                                break;
+                        Enter::Wirbel(c) => {
+                            over(em, *start);
+                            feed_to(em, *start, zp, tool.plunge);
+                            helix_at(em, *c, *start, zp, z, ang, op.climb, tool.feed);
+                        }
+                        Enter::RampLoop(l) => {
+                            let w = LoopWalker::new(l);
+                            let len = (zp - z) / ang.to_radians().tan();
+                            let s0 = -len;
+                            let q = w.at(s0);
+                            over(em, q);
+                            feed_to(em, q, zp, tool.plunge);
+                            if w.per < 0.05 || len / w.per > 400.0 {
+                                feed_to(em, *start, z, tool.plunge);
+                            } else {
+                                walk(em, &w, s0, len, zp, z, &Tabs::none(), tool);
+                            }
+                        }
+                        Enter::RampLine(l) => {
+                            over(em, *start);
+                            feed_to(em, *start, zp, tool.plunge);
+                            ramp_line(em, l, zp, z, ang, tool);
+                        }
+                        Enter::Senkrecht => {
+                            over(em, *start);
+                            feed_to(em, *start, zp, tool.plunge);
+                            feed_to(em, *start, z, tool.plunge);
+                        }
+                        Enter::Loch(d, w) => {
+                            over(em, *d);
+                            feed_to(em, *d, z, air_down(tool));
+                            for q in w {
+                                feed_to(em, *q, z, tool.feed);
                             }
                         }
                     }
-                    if !done {
-                        let ang = if op.entry == Entry::Senkrecht { 0.0 } else { op.ramp_angle };
-                        ramp_on(em, cut, zp, z, ang, tool);
-                    }
                 }
-            }
-            match cut {
-                Cut::Loop(l) => {
-                    let w = LoopWalker::new(l);
-                    walk(em, &w, 0.0, w.per, z, z, &Tabs::none(), tool.feed);
+                Step::Hop(q) => {
+                    over(em, *q);
+                    em.feed(P3::new(q.x, q.y, z), air_down(tool));
                 }
-                Cut::Line(l) | Cut::Row(l) => {
-                    for q in &l[1..] {
+                Step::Go(l) => {
+                    for q in l {
                         em.feed(P3::new(q.x, q.y, z), tool.feed);
                     }
                 }
+                Step::Troch(l) => troch_run(em, l, z, tool, troch_back(tool, rapid)),
             }
-            first = false;
         }
         zp = z;
     }
@@ -734,7 +744,7 @@ fn troch_points(path: &[P], closed: bool, rho: f64, step: f64, climb: bool) -> V
 
 /// Wirbelfräsen entlang einer Mittellinie in Ebenen, Eintauchen per Helix auf dem ersten Kreis
 #[allow(clippy::too_many_arguments)]
-fn troch_path(em: &mut Em, path: &[P], closed: bool, zs: &[f64], op: &Operation, tool: &Tool, rho: f64, step: f64) {
+fn troch_path(em: &mut Em, path: &[P], closed: bool, zs: &[f64], op: &Operation, tool: &Tool, rho: f64, step: f64, rapid: f64) {
     let pts = troch_points(path, closed, rho, step, op.climb);
     if pts.is_empty() {
         return;
@@ -768,9 +778,7 @@ fn troch_path(em: &mut Em, path: &[P], closed: bool, zs: &[f64], op: &Operation,
         } else {
             em.feed(P3::new(p0.x, p0.y, z), tool.plunge);
         }
-        for q in &pts[1..] {
-            em.feed(P3::new(q.x, q.y, z), tool.feed);
-        }
+        troch_run(em, &pts, z, tool, troch_back(tool, rapid));
         zp = z;
     }
     em.retract_safe();
@@ -906,7 +914,7 @@ fn op_contour(em: &mut Em, p: &Project, op: &Operation, tool: &Tool, warn: &mut 
         let maxd = 2.0 * (fa + rho) + 0.5;
         for l in &rough {
             if troch {
-                troch_path(em, l, true, &troch_zs, op, tool, rho, op.troch_step.clamp(1.0, 100.0) / 100.0 * tool.diameter);
+                troch_path(em, l, true, &troch_zs, op, tool, rho, op.troch_step.clamp(1.0, 100.0) / 100.0 * tool.diameter, p.settings.rapid_feed);
             } else {
                 let w = LoopWalker::new(l);
                 let tabs = make_tabs(op, tool, &w, z_bottom, &tab_pts, maxd);
@@ -936,8 +944,10 @@ fn op_on_line(em: &mut Em, p: &Project, op: &Operation, tool: &Tool, warn: &mut 
     let troch_zs = layers(op.z_top, op.depth, if op.stepdown > 0.0 { op.stepdown } else { tool.flute_len_eff().max(0.1) });
     let items: Vec<&Contour> = op.contours.iter().filter_map(|&i| p.contours.get(i)).collect();
     let refp = op.start_pt.unwrap_or(em.pos.xy());
-    let items = order_nearest(items, refp, |c| c.pts[0]);
-    for c in items {
+    let ends: Vec<(P, P)> = items.iter().map(|c| if c.closed { (c.pts[0], c.pts[0]) } else { (c.pts[0], *c.pts.last().unwrap()) }).collect();
+    let order = if op.keep_order { (0..items.len()).map(|i| (i, false)).collect() } else { order_items(&ends, true, refp) };
+    for (ii, _) in order {
+        let c = items[ii];
         let refp = op.start_pt.unwrap_or(em.pos.xy());
         if c.closed {
             let mut l = c.pts.clone();
@@ -946,7 +956,7 @@ fn op_on_line(em: &mut Em, p: &Project, op: &Operation, tool: &Tool, warn: &mut 
             }
             let l = rotate_to_point(&l, refp);
             if troch {
-                troch_path(em, &l, true, &troch_zs, op, tool, (tw - tool.diameter) / 2.0, op.troch_step.clamp(1.0, 100.0) / 100.0 * tool.diameter);
+                troch_path(em, &l, true, &troch_zs, op, tool, (tw - tool.diameter) / 2.0, op.troch_step.clamp(1.0, 100.0) / 100.0 * tool.diameter, p.settings.rapid_feed);
             } else {
                 cut_loop_layers(em, &l, &zs, op.z_top, tool, 0.0, &Tabs::none());
             }
@@ -957,7 +967,7 @@ fn op_on_line(em: &mut Em, p: &Project, op: &Operation, tool: &Tool, warn: &mut 
                 path.reverse();
             }
             if troch {
-                troch_path(em, &path, false, &troch_zs, op, tool, (tw - tool.diameter) / 2.0, op.troch_step.clamp(1.0, 100.0) / 100.0 * tool.diameter);
+                troch_path(em, &path, false, &troch_zs, op, tool, (tw - tool.diameter) / 2.0, op.troch_step.clamp(1.0, 100.0) / 100.0 * tool.diameter, p.settings.rapid_feed);
             } else {
                 em.go_above(path[0], op.z_top);
                 for &z in &zs {
@@ -1016,7 +1026,7 @@ fn op_pocket(em: &mut Em, p: &Project, op: &Operation, tool: &Tool, warn: &mut V
         let oriented = orient_region(&region);
         let idx = EdgeIndex::new(&oriented, r.max(0.5));
         let safe_link = |a: P, b: P| -> bool {
-            let n = ((a.dist(b) / 0.3).ceil() as usize).max(1);
+            let n = ((a.dist(b) / 0.3f64.min(r * 0.4)).ceil() as usize).max(1);
             (0..=n).all(|i| {
                 let q = a.lerp(b, i as f64 / n as f64);
                 idx.inside(q) && idx.clear_of(q, d0 - 1e-3)
@@ -1024,6 +1034,42 @@ fn op_pocket(em: &mut Em, p: &Project, op: &Operation, tool: &Tool, warn: &mut V
         };
         let helix_fits = |q: P, rh: f64| idx.inside(q) && idx.clear_of(q, d0 + rh - 1e-3);
         let dir = |l: Vec<P>| if op.climb { l } else { reversed(&l) };
+        let oi = em.oi;
+        // vorgebohrt: Startpunkt der Bearbeitung oder ein früher gebohrtes Loch in der Tasche
+        let drill = if op.entry == Entry::Vorgebohrt {
+            let ok = |q: P| idx.inside(q) && idx.clear_of(q, d0 - 1e-3);
+            let hole = op.start_pt.filter(|q| ok(*q)).or_else(|| {
+                p.ops[..oi.min(p.ops.len())]
+                    .iter()
+                    .filter(|o| o.enabled && o.kind == OpKind::Bohren && o.depth + 1e-6 >= op.depth && p.tool(o.tool_id).map_or(false, |t| t.diameter + 0.05 >= tool.diameter))
+                    .flat_map(|o| o.contours.iter())
+                    .filter_map(|&i| p.contours.get(i).map(|c| c.center()))
+                    .find(|q| ok(*q))
+            });
+            if hole.is_none() {
+                warn.push(format!("{}: kein vorgebohrtes Loch in der Tasche gefunden (Startpunkt setzen oder vorher bohren) – taucht mit Helix ein", op.name));
+            }
+            hole
+        } else {
+            None
+        };
+        let helix_on = matches!(op.entry, Entry::Helix | Entry::Vorgebohrt) && op.ramp_angle > 0.1;
+        let mk = |pre: Option<&dyn Fn(P) -> bool>, seq: Vec<Cut>, depth: f64| -> Vec<Step> {
+            let cx = Ctx {
+                bb: BBox::of(&c.pts),
+                r,
+                stepover,
+                safe: &safe_link,
+                helix_fits: &helix_fits,
+                helix: helix_on.then_some(op.helix_pct.clamp(10.0, 95.0) / 100.0 * r),
+                ramp: op.entry != Entry::Senkrecht && op.ramp_angle > 0.1 && op.ramp_angle < 89.0,
+                drill,
+                pre,
+                s_per_mm: 60.0 / tool.feed.max(1.0),
+                hop_s: (depth + 0.5) / air_down(tool).max(1.0) * 60.0 + 0.5,
+            };
+            plan(seq, &cx)
+        };
         let mut seq: Vec<Cut> = Vec::new();
         let mut cur = em.pos.xy();
         // Restmaterial: nur dort fräsen, wo ein größeres Werkzeug nicht hinkam
@@ -1106,12 +1152,17 @@ fn op_pocket(em: &mut Em, p: &Project, op: &Operation, tool: &Tool, warn: &mut V
             // im Restmaterial unten ist es frei (großes Werkzeug war schon da): senkrecht eintauchen
             let mut op2 = op.clone();
             op2.entry = Entry::Senkrecht;
-            run_layers(em, &op2, tool, &seq, &zs, &safe_link, &helix_fits);
+            let big_was = |q: P| match &cidx {
+                None => false,
+                Some(ci) => ci.inside(q) || ci.min_dist(q) <= rb,
+            };
+            let steps = mk(Some(&big_was), seq, op.depth / zs.len() as f64);
+            run_plan(em, &op2, tool, &steps, &zs, &safe_link, p.settings.rapid_feed);
             em.retract_safe();
             continue;
         }
         match op.strategy {
-            PocketStrategy::Konturparallel => {
+            PocketStrategy::Konturparallel | PocketStrategy::Spirale => {
                 // Bahnen von innen nach außen sammeln
                 let mut levels: Vec<Vec<Vec<P>>> = Vec::new();
                 let mut k = 0;
@@ -1131,23 +1182,34 @@ fn op_pocket(em: &mut Em, p: &Project, op: &Operation, tool: &Tool, warn: &mut V
                 if op.corners {
                     levels[0] = levels[0].iter().map(|l| dogbone(l, &region, d0, op.corner_style)).collect();
                 }
-                // Reihenfolge: tiefste Ebene zuerst
-                for lev in levels.into_iter().rev() {
-                    let lev: Vec<Vec<P>> = lev.into_iter().map(dir).collect();
-                    let ordered = order_nearest(lev, cur, |l| {
-                        let mut best = l[0];
-                        for q in l {
-                            if q.dist(cur) < best.dist(cur) {
-                                best = *q;
-                            }
-                        }
-                        best
-                    });
-                    for l in ordered {
-                        let l = rotate_to_nearest(&l, cur);
-                        cur = l[0];
-                        seq.push(Cut::Loop(l));
+                // von innen nach außen, Arm für Arm
+                let levels: Vec<Vec<Vec<P>>> = levels.into_iter().map(|lev| lev.into_iter().map(dir).collect()).collect();
+                let order = nest_order(levels, cur);
+                if op.strategy == PocketStrategy::Spirale {
+                    seq = spiral(order, stepover, &safe_link);
+                } else {
+                    seq.extend(order.into_iter().map(|(l, _)| Cut::Loop(l)));
+                }
+            }
+            PocketStrategy::Adaptiv => {
+                let bnd = offset_region(&region, d0, tol);
+                if bnd.is_empty() {
+                    warn.push(format!("{}: Werkzeug Ø{} zu groß für Tasche ({})", op.name, fmt_num(tool.diameter), c.describe()));
+                    continue;
+                }
+                let ae = (tool.diameter * op.adapt_pct.clamp(3.0, 60.0) / 100.0).max(0.02);
+                let rh = op.helix_pct.clamp(10.0, 95.0) / 100.0 * r;
+                // etwas Luft zur Wand für die Sehnen der Bahn, die Wandbahn am Schluss nimmt den Rest mit
+                let inside = |q: P| idx.inside(q) && idx.clear_of(q, d0 + 0.01);
+                let room = |q: P, m: f64| idx.inside(q) && idx.clear_of(q, d0 + m);
+                for (fresh, l) in adaptive(&bnd, BBox::of(&c.pts), r, ae, rh, op.climb, drill, &inside, &room) {
+                    if l.len() > 1 {
+                        seq.push(if fresh { Cut::Line(l) } else { Cut::Row(l) });
                     }
+                }
+                let bnd: Vec<Vec<P>> = bnd.into_iter().map(dir).map(|l| if op.corners { dogbone(&l, &region, d0, op.corner_style) } else { l }).collect();
+                for l in order_nearest(bnd, cur, |l| l[0]) {
+                    seq.push(Cut::Loop(l));
                 }
             }
             PocketStrategy::ZeilenEinseitig => {
@@ -1203,7 +1265,7 @@ fn op_pocket(em: &mut Em, p: &Project, op: &Operation, tool: &Tool, warn: &mut V
                         if let Some(last) = pts.last() {
                             cur = *last;
                         }
-                        seq.push(Cut::Line(pts));
+                        seq.push(Cut::Troch(pts, l[0]));
                     }
                 }
                 // Wand am Ende jeder Ebene glatt nachfahren
@@ -1235,8 +1297,18 @@ fn op_pocket(em: &mut Em, p: &Project, op: &Operation, tool: &Tool, warn: &mut V
                 }
             }
         }
-        let zs_used = if op.strategy == PocketStrategy::Wirbel && op.stepdown <= 0.0 { layers(op.z_top, op.depth, tool.flute_len_eff().max(0.1)) } else { zs.clone() };
-        run_layers(em, op, tool, &seq, &zs_used, &safe_link, &helix_fits);
+        // was die Bahnen stehen lassen (große Überlappung, schmale Arme), noch nachräumen
+        if !seq.is_empty() && (op.strategy == PocketStrategy::Wirbel || op.stepover_pct > 50.0) && op.strategy != PocketStrategy::Adaptiv {
+            nachraeumen(&mut seq, BBox::of(&c.pts), r, stepover, &|off| offset_region(&region, d0 + off, tol).into_iter().map(dir).collect());
+        }
+        let zs_used = match op.strategy {
+            PocketStrategy::Wirbel if op.stepdown <= 0.0 => layers(op.z_top, op.depth, tool.flute_len_eff().max(0.1)),
+            // wenig seitliche Zustellung, dafür tief – aber nicht tiefer als 1,5 × Ø
+            PocketStrategy::Adaptiv if op.stepdown <= 0.0 => layers(op.z_top, op.depth, tool.flute_len_eff().min(1.5 * tool.diameter).max(0.1)),
+            _ => zs.clone(),
+        };
+        let steps = mk(None, seq, op.depth / zs_used.len() as f64);
+        run_plan(em, op, tool, &steps, &zs_used, &safe_link, p.settings.rapid_feed);
         em.retract_safe();
         // Schlichtbahn an Wand und Inseln in voller Tiefe
         if fa > 0.0 {
@@ -1320,7 +1392,9 @@ fn op_circle_pocket(em: &mut Em, p: &Project, op: &Operation, tool: &Tool, warn:
     let ang = if op.entry == Entry::Senkrecht { 0.0 } else { op.ramp_angle.max(0.5) };
     let ccw = op.climb;
     let items: Vec<&Contour> = op.contours.iter().filter_map(|&i| p.contours.get(i)).collect();
-    let items = order_nearest(items, em.pos.xy(), |c| c.center());
+    let pts: Vec<P> = items.iter().map(|c| c.center()).collect();
+    let order = if op.keep_order { (0..pts.len()).collect() } else { order_points(&pts, em.pos.xy()) };
+    let items: Vec<&Contour> = order.into_iter().map(|i| items[i]).collect();
     for c in items {
         let Some((cc, rad)) = c.circle else {
             warn.push(format!("{}: Kreistasche nur für Kreise – „{}“ übersprungen (Tasche verwenden)", op.name, c.describe()));
@@ -1402,22 +1476,31 @@ fn op_circle_pocket(em: &mut Em, p: &Project, op: &Operation, tool: &Tool, warn:
     }
 }
 
-fn op_drill(em: &mut Em, p: &Project, op: &Operation, tool: &Tool, warn: &mut Vec<String>) {
-    let z_bottom = op.z_top - op.depth;
-    let za = op.z_top + p.settings.clearance;
-    let mut pts: Vec<P> = Vec::new();
-    for &ci in &op.contours {
-        if let Some(c) = p.contours.get(ci) {
+/// Bohrungen einer oder mehrerer aufeinanderfolgender Bearbeitungen mit demselben Bohrer, in kurzer Reihenfolge
+fn op_drill(em: &mut Em, p: &Project, ops: &[(usize, Operation, Tool)], warn: &mut Vec<String>) {
+    let mut holes: Vec<(P, usize)> = Vec::new();
+    for (k, (_, op, tool)) in ops.iter().enumerate() {
+        for c in op.contours.iter().filter_map(|&ci| p.contours.get(ci)) {
             if let Some((_, r)) = c.circle {
                 if tool.diameter > 2.0 * r + 0.05 {
                     warn.push(format!("{}: Bohrer Ø{} größer als Kreis Ø{:.2}", op.name, fmt_num(tool.diameter), 2.0 * r));
                 }
             }
-            pts.push(c.center());
+            holes.push((c.center(), k));
         }
     }
-    let pts = order_nearest(pts, em.pos.xy(), |q| *q);
-    for q in pts {
+    let pts: Vec<P> = holes.iter().map(|h| h.0).collect();
+    let order: Vec<usize> = if ops.iter().any(|o| o.1.keep_order) { (0..pts.len()).collect() } else { order_points(&pts, em.pos.xy()) };
+    let mut last = 0;
+    for i in order {
+        let (q, k) = holes[i];
+        let (oi, op, tool) = &ops[k];
+        if k != last {
+            em.mv.push(Mv::OpStart(*oi));
+            last = k;
+        }
+        let z_bottom = op.z_top - op.depth;
+        let za = op.z_top + p.settings.clearance;
         em.go_above(q, op.z_top);
         if op.peck > 0.0 {
             let mut z = op.z_top;
@@ -1472,8 +1555,15 @@ fn op_thread(em: &mut Em, p: &Project, op: &Operation, tool: &Tool, warn: &mut V
             centers.push(c.center());
         }
     }
-    let centers = order_nearest(centers, em.pos.xy(), |q| *q);
-    for c in centers {
+    // Kernloch in diesem Programm schon gebohrt? Dann im Loch mit Eilgang hinunter
+    let cored = internal
+        && op.contours.iter().all(|ci| {
+            p.ops[..em.oi.min(p.ops.len())]
+                .iter()
+                .any(|o| o.enabled && matches!(o.kind, OpKind::Bohren | OpKind::Kreistasche | OpKind::KonturInnen | OpKind::Tasche) && o.contours.contains(ci) && o.z_top - o.depth <= op.z_top - op.depth + 1e-6)
+        });
+    let order = if op.keep_order { (0..centers.len()).collect() } else { order_points(&centers, em.pos.xy()) };
+    for c in order.into_iter().map(|i| centers[i]) {
         em.comment(format!(
             "{} {} {}  Tiefe {}",
             if internal { "Innengewinde" } else { "Außengewinde" },
@@ -1481,7 +1571,7 @@ fn op_thread(em: &mut Em, p: &Project, op: &Operation, tool: &Tool, warn: &mut V
             if op.thread.right_hand { "rechts" } else { "links" },
             fmt_num(op.depth)
         ));
-        thread::thread_moves(em, op, tool, c, internal, &calc);
+        thread::thread_moves(em, op, tool, c, internal, &calc, cored);
         em.retract_safe();
     }
 }
@@ -1493,8 +1583,10 @@ pub fn generate(p: &Project) -> Program {
     let mut errors = Vec::new();
     let mut cur_tool: Option<u32> = None;
     let mut cur_rpm: f64 = -1.0;
+    // Bohr-Schritte, die schon mit einem früheren zusammen gebohrt wurden
+    let mut merged: Vec<usize> = Vec::new();
     for (oi, op) in p.ops.iter().enumerate() {
-        if !op.enabled {
+        if !op.enabled || merged.contains(&oi) {
             continue;
         }
         if p.tools.iter().filter(|t| t.id == op.tool_id).count() > 1 && !warnings.iter().any(|w: &String| w.contains(&format!("T{} ist doppelt", op.tool_id))) {
@@ -1525,13 +1617,32 @@ pub fn generate(p: &Project) -> Program {
         }
         em.mv.push(Mv::OpStart(oi));
         em.comment(format!("--- {} ({}) mit {} ---", op.name, op.kind.label(), tool.label()));
+        let tool0 = tool;
+        em.oi = oi;
         let (op_l, tool_l) = apply_limits(op, tool, &mut warnings);
         let (op, tool) = (&op_l, &tool_l);
         match op.kind {
             OpKind::KonturAussen | OpKind::KonturInnen => op_contour(&mut em, p, op, tool, &mut warnings),
             OpKind::AufLinie => op_on_line(&mut em, p, op, tool, &mut warnings),
             OpKind::Tasche => op_pocket(&mut em, p, op, tool, &mut warnings),
-            OpKind::Bohren => op_drill(&mut em, p, op, tool, &mut warnings),
+            OpKind::Bohren => {
+                // gleich danach folgende Bohr-Schritte mit demselben Bohrer gemeinsam ordnen
+                let mut group = vec![(oi, op.clone(), tool.clone())];
+                if !op.keep_order {
+                    for (oj, o) in p.ops.iter().enumerate().skip(oi + 1) {
+                        if !o.enabled {
+                            continue;
+                        }
+                        if o.kind != OpKind::Bohren || o.tool_id != op.tool_id || o.keep_order || o.contours.is_empty() || o.depth <= 0.0 {
+                            break;
+                        }
+                        let (o2, t2) = apply_limits(o, tool0, &mut warnings);
+                        group.push((oj, o2, t2));
+                        merged.push(oj);
+                    }
+                }
+                op_drill(&mut em, p, &group, &mut warnings)
+            }
             OpKind::GewindeInnen | OpKind::GewindeAussen => {
                 op_thread(&mut em, p, op, tool, &mut warnings, &mut errors)
             }
@@ -1915,7 +2026,7 @@ impl HeightMap {
                     self.h[k] = z;
                     self.sd[k] = sdv;
                     self.dirty = true;
-                } else if (z - self.h[k]).abs() <= LVL_TOL {
+                } else if (z - self.h[k]).abs() <= LVL_TOL * 1.01 {
                     if z < self.h[k] {
                         self.h[k] = z;
                         self.dirty = true;
