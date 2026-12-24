@@ -1432,6 +1432,66 @@ pub fn relief_din(kind: ReliefKind, d: f64, p: f64) -> (f64, f64, f64, f64) {
     }
 }
 
+/// Schruppen außen mit dem Drehmeißel: Richtung der Schnitte
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum RoughDir {
+    /// parallel zur Achse
+    #[default]
+    Laengs,
+    /// von außen zur Mitte, Scheibe für Scheibe
+    Plan,
+    /// in gleichmäßigem Abstand die Kontur entlang
+    Kontur,
+}
+
+impl RoughDir {
+    pub const ALL: [RoughDir; 3] = [RoughDir::Laengs, RoughDir::Plan, RoughDir::Kontur];
+    pub fn label(&self) -> &'static str {
+        match self {
+            RoughDir::Laengs => "Längs",
+            RoughDir::Plan => "Plan (quer)",
+            RoughDir::Kontur => "Konturparallel",
+        }
+    }
+    pub fn hint(&self) -> &'static str {
+        match self {
+            RoughDir::Laengs => "Schnitte parallel zur Achse. Der Normalfall, für Wellen und Stangenmaterial.",
+            RoughDir::Plan => "Schnitte von außen zur Mitte. Für kurze, dicke Teile mit großem Durchmesserunterschied. Räumt von der Stirn bis zur ersten Schulter; was dahinter tiefer liegt, bleibt für einen weiteren Schritt.",
+            RoughDir::Kontur => "Mehrere Bahnen in gleichem Abstand zur Kontur. Für Guss- und Schmiedeteile oder schon vorgedrehte Teile, bei denen überall ähnlich viel Aufmaß steht.",
+        }
+    }
+}
+
+/// Schruppen mit dem Stechmeißel
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum StechStrategy {
+    /// überlappende Einstiche von rechts nach links
+    #[default]
+    Ueberlappend,
+    /// volle Einstiche mit schmalen Stegen dazwischen, die danach wegkommen
+    Stege,
+    /// einstechen und dann seitlich längs drehen
+    Stechdrehen,
+}
+
+impl StechStrategy {
+    pub const ALL: [StechStrategy; 3] = [StechStrategy::Stege, StechStrategy::Ueberlappend, StechStrategy::Stechdrehen];
+    pub fn label(&self) -> &'static str {
+        match self {
+            StechStrategy::Ueberlappend => "Überlappend",
+            StechStrategy::Stege => "Mit Stegen",
+            StechStrategy::Stechdrehen => "Stechdrehen",
+        }
+    }
+    pub fn hint(&self) -> &'static str {
+        match self {
+            StechStrategy::Ueberlappend => "Ein Einstich neben dem anderen, jeder überdeckt den vorigen ein Stück.",
+            StechStrategy::Stege => "Volle Einstiche mit schmalen Stegen dazwischen, danach werden die Stege weggestochen. Die Schneide wird gleichmäßig belastet – gut, wenn tiefer als breit.",
+            StechStrategy::Stechdrehen => "Einstechen und dann seitlich fahren, Schicht für Schicht. Gut für breite, flache Bereiche. Nur mit Platte und Halter, die für Längsdrehen freigegeben sind!",
+        }
+    }
+}
+
 fn half_mm() -> f64 {
     0.5
 }
@@ -1478,6 +1538,12 @@ pub struct LOp {
     /// Schruppen mit dem Stechmeißel: größte seitliche Spanhöhe beim Abfahren der Stufen (mm)
     #[serde(default = "half_mm")]
     pub stech_side: f64,
+    /// Schruppen mit dem Stechmeißel: Vorgehen
+    #[serde(default)]
+    pub stech_strategy: StechStrategy,
+    /// Schruppen mit dem Drehmeißel: Richtung der Schnitte
+    #[serde(default)]
+    pub rough_dir: RoughDir,
     /// danach anhalten (z. B. zum Messen)
     #[serde(default)]
     pub pause_after: bool,
@@ -1627,6 +1693,8 @@ impl LOp {
             contour_pass: true,
             stech_step: 0.0,
             stech_side: 0.5,
+            stech_strategy: StechStrategy::Stege,
+            rough_dir: RoughDir::Laengs,
             css: kind == LOpKind::Plandrehen,
             pause_after: false,
             finish_faces: true,
@@ -2631,9 +2699,11 @@ fn outer_turn(
     z_top: Option<f64>,
     safe_r: f64,
     rest0: Option<&RestR>,
+    p_bore: f64,
 ) {
     let rn = tool.nose_r.max(0.0);
     let allow = op.allowance.max(0.0);
+    let dir = if rough && op.kind == LOpKind::SchruppenAussen { op.rough_dir } else { RoughDir::Laengs };
     let grown = offset_region(region, -(rn + allow), 0.002);
     if grown.is_empty() {
         return;
@@ -2690,7 +2760,7 @@ fn outer_turn(
         let o = tool.outline();
         let a = o.iter().map(|q| q.x).fold(0.0, f64::min);
         let b = o.iter().map(|q| q.x).fold(0.0, f64::max);
-        (a + off.x, b + off.x)
+        (a - off.x, b - off.x)
     };
     // Schneidenmitte-Höhe, auf der man von z1 nach z2 fahren kann (Platte reicht ox0..ox1 um die Spitze)
     let clear_y = |remain: &RestR, z1: f64, z2: f64| -> f64 { (remain.max_in(z1.min(z2) + ox0 - 0.5, z1.max(z2) + ox1 + 0.5) + 1.0).min(safe) };
@@ -2699,7 +2769,64 @@ fn outer_turn(
             em.rapid(P::new(em.pos.x, y - off.y));
         }
     };
-    if rough {
+    // Planschruppen: nur bis hierher ist geräumt
+    let mut z_plan = f64::NEG_INFINITY;
+    if rough && dir == RoughDir::Plan {
+        // Scheibe für Scheibe von der Stirn nach links, jeweils von außen bis auf die Kontur.
+        // Nach innen nur so weit wie der größte Ø rechts davon (sonst stünde rechts noch Material).
+        if !fwd {
+            warnings.push(format!("{}: Planschruppen braucht einen rechten Drehmeißel", op.name));
+            return;
+        }
+        let mut lim = vec![f64::NEG_INFINITY; env_f.zs.len()];
+        let mut m = f64::NEG_INFINITY;
+        for k in 0..env_f.zs.len() {
+            if env_f.rs[k].is_finite() {
+                m = m.max(env_f.rs[k]);
+            }
+            lim[k] = m;
+        }
+        let end = lim.iter().position(|r| *r >= top - 0.02).unwrap_or(lim.len());
+        let z_last = if end == 0 { z_hi } else { env_f.zs[end - 1] };
+        z_plan = z_last;
+        let z_first = (face_allow + rn).max(z_hi);
+        let span = z_first - z_last;
+        let n = (span / doc - 1e-6).ceil().max(1.0) as usize;
+        em.note_passes(n, span / n as f64, span);
+        let hold = if p_bore > 0.0 { p_bore - 0.5 + rn } else { rn * 0.0 };
+        for k in 1..=n {
+            let z = z_first - span * k as f64 / n as f64;
+            // größter Ø von der Stirn bis hierher
+            let i = env_f.zs.partition_point(|x| *x > z + 1e-9).min(env_f.zs.len() - 1);
+            let mut r = lim[i].max(hold);
+            if z > z_hi - 1e-6 {
+                r = hold;
+            }
+            let have = remain.max_in(z, z + span / n as f64);
+            if have < r + 0.02 {
+                continue;
+            }
+            let zc = em.pos.x + off.x;
+            let y = clear_y(&remain, zc, z).max(r + 0.5);
+            lift(em, y);
+            // erst waagrecht hinüber, dann hinunter
+            em.rapid(P::new(tip(P::new(z, y)).x, em.pos.y));
+            em.rapid(tip(P::new(z, (have + 0.5).min(y))));
+            em.feed(tip(P::new(z, r)), f);
+            em.feed(tip(P::new(z + 0.3, r + 0.3)), f);
+            for i in remain.idx(z).max(0) as usize..remain.r.len() {
+                remain.r[i] = remain.r[i].min(r.max(0.0));
+            }
+        }
+        if end == 0 {
+            warnings.push(format!("{}: der größte Ø liegt gleich an der Stirn – Planschruppen bringt hier nichts, „Längs“ nehmen", op.name));
+            em.rapid(P::new(clear_z.max(em.pos.x), em.pos.y));
+            return;
+        }
+        if end < lim.len() && env_f.rs[end..].iter().any(|r| r.is_finite() && *r < top - 0.1) {
+            warnings.push(format!("{}: hinter der Schulter bei Z{} bleibt Material stehen – dort mit einem weiteren Schritt schruppen", op.name, fmt_n((z_last * 10.0).round() / 10.0)));
+        }
+    } else if rough && dir == RoughDir::Laengs {
         let mut min_r = f64::INFINITY;
         if fwd {
             min_r = min_r.min(env_f.rs.iter().copied().filter(|r| r.is_finite()).fold(f64::INFINITY, f64::min));
@@ -2793,6 +2920,26 @@ fn outer_turn(
             let dsign = if dir_fwd { -1.0 } else { 1.0 };
             let z_end = if i1 + 1 < env.zs.len() { cross_z(env, i1 + 1, c) } else { env.zs[i1] };
             let zc_now = em.pos.x + off.x;
+            // wo steht auf dieser Höhe noch etwas? (nach vorherigen Schritten, bei Stufen)
+            let (zl, zr) = if dir_fwd && i0 == 0 { (z_end, zs_start) } else { (z_end.min(env.zs[i0]), z_end.max(env.zs[i0])) };
+            let (ka, kb) = (remain.idx(zl).max(0), remain.idx(zr).min(remain.r.len() as isize - 1));
+            let hot = (ka..=kb).rev().find(|k| remain.r[*k as usize] > c + 0.02).map(|k| remain.z0 + k as f64 * remain.dz);
+            let Some(z_hot) = hot else { continue };
+            if dir_fwd && i0 == 0 && z_hot + 1.5 < zs_start && z_hot + 1.0 > z_end {
+                // davor ist schon frei: erst knapp vor dem Material ansetzen
+                let za = z_hot + 1.0;
+                let y = clear_y(&remain, zc_now, za).max(c + 0.5);
+                lift(em, y);
+                em.rapid(tip(P::new(za, y)));
+                em.rapid(tip(P::new(za, c + 0.5)));
+                em.feed(tip(P::new(za, c)), f);
+                em.feed(tip(P::new(z_end, c)), f);
+                em.feed(tip(P::new(z_end + 0.5, c + 0.5)), f);
+                remain.cut(P::new(za, c), P::new(z_end, c));
+                let zc = em.pos.x + off.x;
+                lift(em, clear_y(&remain, zc, zc).max(c + 0.5));
+                continue;
+            }
             if dir_fwd && i0 == 0 {
                 // offen zur Stirnseite: waagrecht anfahren
                 if em.pos.y < tip(P::new(0.0, c + 0.5)).y - 1e-9 || em.pos.x < tip(P::new(zs_start, 0.0)).x - 1e-9 {
@@ -2843,6 +2990,9 @@ fn outer_turn(
     if !rough || op.contour_pass {
         if fwd {
             let mut path: Vec<P> = env_f.path();
+            if z_plan.is_finite() {
+                path = path.into_iter().take_while(|q| q.x >= z_plan - 1e-6).collect();
+            }
             if !rough && !op.finish_faces {
                 path = keep_off_faces(&path, -1.0, 0.3, false);
             }
@@ -2919,13 +3069,14 @@ fn outer_turn(
                     }
                 }
             }
-            if !rough && op.fin_max > 0.05 && path.len() >= 2 && op.fin_strategy == FinStrategy::Konturparallel {
+            let par = if dir == RoughDir::Kontur { doc } else if !rough && op.fin_strategy == FinStrategy::Konturparallel { op.fin_max } else { 0.0 };
+            if par > 0.05 && path.len() >= 2 {
                 let thick = path.iter().filter(|q| q.x <= z_hi + 1e-9 && !excluded(q.x)).map(|q| remain.max_in(q.x - 0.02, q.x + 0.02) - q.y).fold(0.0, f64::max);
-                if thick <= op.fin_max + 0.05 {
+                if thick <= par + 0.05 {
                     em.note_passes(1, thick, thick);
                 }
-                if thick > op.fin_max + 0.05 {
-                    let n = (thick / op.fin_max).ceil() as usize;
+                if thick > par + 0.05 {
+                    let n = (thick / par).ceil() as usize;
                     em.note_passes(n, thick / n as f64, thick);
                     let step = thick / n as f64;
                     for k in (1..n).rev() {
@@ -3018,7 +3169,7 @@ fn outer_turn(
             }
             }
         }
-        if rev {
+        if rev && !z_plan.is_finite() {
             // Bereiche, die vorwärts nicht erreicht wurden (bzw. alles bei linkem Meißel)
             let n = env_r.zs.len();
             let need: Vec<bool> = (0..n)
@@ -3163,6 +3314,11 @@ impl RestR {
         let dz = 0.1;
         let n = (((zmax - zmin) / dz).ceil() as usize + 1).min(200_000);
         RestR { z0: zmin, dz, r: vec![r; n] }
+    }
+    /// feinere Kopie (Werte vorsichtig nach oben)
+    fn fine(&self, dz: f64) -> RestR {
+        let n = (self.r.len() as f64 * self.dz / dz) as usize;
+        RestR { z0: self.z0, dz, r: (0..n).map(|i| self.max_in(self.z0 + i as f64 * dz - 0.6 * self.dz, self.z0 + i as f64 * dz + 0.6 * self.dz)).collect() }
     }
     fn idx(&self, z: f64) -> isize {
         ((z - self.z0) / self.dz).round() as isize
@@ -3519,8 +3675,12 @@ pub fn generate(p: &LProject, setup: u8) -> LProgram {
                 // Schruppen beginnt beim noch vorhandenen Material, nicht am Rohteil-Ø
                 let mat_r = rest.max_in(z_lim, face_allow + 1.0).min(stock_r);
                 let mut o2 = op.clone();
+                if rough && op.rough_dir == RoughDir::Kontur {
+                    // die letzte Bahn liegt auf dem Aufmaß
+                    o2.contour_pass = true;
+                }
                 o2.excl_m = op.exclude.iter().map(|(a, b)| (p.to_machine(setup, *a), p.to_machine(setup, *b))).collect();
-                outer_turn(&mut em, &region, tool, &o2, rough, doc, f, mat_r, face_allow, z_lim, clear_z, &mut warnings, None, mat_r, Some(&rest));
+                outer_turn(&mut em, &region, tool, &o2, rough, doc, f, mat_r, face_allow, z_lim, clear_z, &mut warnings, None, mat_r, Some(&rest), p.stock.bore / 2.0);
             }
             LOpKind::SchruppenInnen | LOpKind::SchlichtenInnen => {
                 if hole_r <= 0.0 {
@@ -3978,6 +4138,12 @@ pub fn generate(p: &LProject, setup: u8) -> LProgram {
                     em.rapid(P::new(clear_z.max(z_start), clear_r));
                 }
                 let starts = t.starts.max(1);
+                // zwischen den Durchgängen reicht ein kleiner Abstand über dem, was dort steht
+                let hop_r = if internal {
+                    (r_minor_int - back.min(r_minor_int * 0.5).min(1.5)).max(clear_r)
+                } else {
+                    (rest.max_in(z_start.min(zb) - tool.width - 1.0, z_start.max(zb) + tool.width + 1.0).min(stock_r) + 0.8).max(r_major + tap * (zb - z_start).abs() + 1.0).min(clear_r)
+                };
                 for g in 0..starts {
                     // mehrgängig: Start je Gang um eine Teilung versetzt (Index-Impuls bleibt gleich)
                     let z_g = z_start - dir * t.pitch * g as f64;
@@ -3990,11 +4156,11 @@ pub fn generate(p: &LProject, setup: u8) -> LProgram {
                         let r = if internal { r_minor_int + d } else { r_major - d };
                         let (r_s, r_e) = (r + r_tap(zs), r + r_tap(zb));
                         em.comment(format!("Gewinde Durchgang {} / {}  Tiefe {:.3}", i + 1, depths.len(), d));
-                        em.rapid(P::new(zs, clear_r));
+                        em.rapid(P::new(zs, if i == 0 { clear_r } else { hop_r }));
                         em.rapid(P::new(zs, r_s));
                         em.mv.push(LMv::Thread(P::new(zb, r_e), lead));
                         em.pos = P::new(zb, r_e);
-                        em.rapid(P::new(zb, clear_r));
+                        em.rapid(P::new(zb, if i + 1 == depths.len() { clear_r } else { hop_r }));
                     }
                 }
                 em.rapid(P::new(z_start, clear_r));
@@ -4030,10 +4196,10 @@ pub fn generate(p: &LProject, setup: u8) -> LProgram {
                         let top = Some(g_hi + rn + 0.5);
                         let mut o_r = op.clone();
                         o_r.contour_pass = false;
-                        outer_turn(&mut em, &region, tool, &o_r, true, doc, f, r_s, face_allow, lim, clear_z, &mut warnings, top, sr, None);
+                        outer_turn(&mut em, &region, tool, &o_r, true, doc, f, r_s, face_allow, lim, clear_z, &mut warnings, top, sr, None, p.stock.bore / 2.0);
                         let mut o_f = op.clone();
                         o_f.allowance = 0.0;
-                        outer_turn(&mut em, &region, tool, &o_f, false, doc, f, r_s, face_allow, lim, clear_z, &mut warnings, top, sr, None);
+                        outer_turn(&mut em, &region, tool, &o_f, false, doc, f, r_s, face_allow, lim, clear_z, &mut warnings, top, sr, None, p.stock.bore / 2.0);
                     }
                     LToolKind::Stech if !rl.internal => {
                         let w = tool.width.max(0.1);
@@ -4144,6 +4310,9 @@ pub fn generate(p: &LProject, setup: u8) -> LProgram {
                 em.rapid(P::new(zp, stock_r + 1.0));
                 em.rapid(P::new(clear_z, stock_r + 1.0));
             }
+        }
+        if tool.kind == LToolKind::Stech && op.kind != LOpKind::Abstechen {
+            stech_tighten(&mut em.mv, follow_start.0, follow_start.1, &rest, tool.width.max(0.1));
         }
         if follow {
             if m.css_g96 {
@@ -4553,6 +4722,94 @@ pub fn cut_line(t: &LTool, path: &[P]) -> Vec<P> {
 }
 
 
+/// Wege des Stechmeißels straffen: beim Versetzen nur knapp über das Material, das dort noch steht,
+/// bis kurz davor im Eilgang, und Einstiche weglassen, wo nichts mehr zu holen ist.
+fn stech_tighten(mv: &mut Vec<LMv>, start: usize, pos0: P, rest: &RestR, w: f64) {
+    let mut mat = rest.fine(0.02);
+    let tail: Vec<LMv> = mv.drain(start..).collect();
+    let mut pos = pos0;
+    let mut run: Vec<P> = Vec::new();
+    let mut notes: Vec<LMv> = Vec::new();
+    let put = |mv: &mut Vec<LMv>, pos: &mut P, q: P| {
+        if q.dist(*pos) > 1e-9 {
+            mv.push(LMv::Rapid(q));
+            *pos = q;
+        }
+    };
+    // weggelassener Einstich: Grund und Vorschub (falls danach doch von dort weitergefahren wird)
+    let mut low: Option<(P, f64)> = None;
+    let mut todo: std::collections::VecDeque<LMv> = tail.into();
+    while let Some(m) = todo.pop_front() {
+        match m {
+            LMv::Rapid(q) => {
+                if let Some((l, _)) = low.take() {
+                    run.push(l);
+                }
+                run.push(q)
+            }
+            LMv::Comment(_) if !run.is_empty() => notes.push(m),
+            LMv::Feed(q, f) => {
+                let forced = low.is_some();
+                let (q, f) = if let Some((l, lf)) = low.take() {
+                    todo.push_front(LMv::Feed(q, f));
+                    (l, lf)
+                } else {
+                    (q, f)
+                };
+                if let Some(&b) = run.last() {
+                    let down = (q.x - b.x).abs() < 1e-9 && q.y < b.y;
+                    let local = mat.max_in(b.x - 0.15, b.x + w + 0.15);
+                    let under = mat.max_in(b.x + 0.03, b.x + w - 0.03);
+                    if down && !forced && under - q.y < 0.02 {
+                        // hier steht nichts mehr
+                        low = Some((q, f));
+                        continue;
+                    }
+                    let yb = if down { b.y.min((local + 0.3).max(q.y)) } else { b.y };
+                    let orig = run.iter().map(|q| q.y).fold(pos.y, f64::max);
+                    if (b.x - pos.x).abs() > 1e-9 {
+                        let (z1, z2) = (b.x.min(pos.x), b.x.max(pos.x));
+                        let h = (mat.max_in(z1 - 0.3, z2 + w + 0.3) + 0.5).min(orig).max(pos.y).max(yb);
+                        let x = pos.x;
+                        put(mv, &mut pos, P::new(x, h));
+                        put(mv, &mut pos, P::new(b.x, h));
+                    }
+                    put(mv, &mut pos, P::new(b.x, yb));
+                    run.clear();
+                    mv.append(&mut notes);
+                }
+                let n = ((q.x - pos.x).abs() / 0.02).ceil().max(1.0) as usize;
+                for k in 0..=n {
+                    let c = pos.lerp(q, k as f64 / n as f64);
+                    mat.cut(P::new(c.x + 0.02, c.y), P::new(c.x + w - 0.02, c.y));
+                }
+                mv.push(LMv::Feed(q, f));
+                pos = q;
+            }
+            other => {
+                if let Some((l, _)) = low.take() {
+                    run.push(l);
+                }
+                for q in run.drain(..) {
+                    put(mv, &mut pos, q);
+                }
+                mv.append(&mut notes);
+                if let LMv::Thread(q, _) = &other {
+                    pos = *q;
+                }
+                mv.push(other);
+            }
+        }
+    }
+    if let Some((l, _)) = low {
+        run.push(l);
+    }
+    for q in run {
+        put(mv, &mut pos, q);
+    }
+    mv.append(&mut notes);
+}
+
 /// Größter Wert in jedem Fenster [i, i+w] (Raster)
 fn slide_max(v: &[f64], w: usize) -> Vec<f64> {
     let mut q: std::collections::VecDeque<usize> = Default::default();
@@ -4641,35 +4898,102 @@ fn stech_rough(em: &mut LEm, region: &[Vec<P>], tool: &LTool, op: &LOp, rest: &R
         deepest = deepest.max(top - b);
         true
     };
-    let step = if op.stech_step > 0.0 { op.stech_step.min(w * 0.95) } else { w * 0.75 };
-    let k_step = ((step / dz).floor() as usize).max(1);
-    let mut i = last;
-    loop {
-        plunge(em, &mut mat, i);
-        if i == 0 {
-            break;
-        }
-        i = i.saturating_sub(k_step);
-    }
-    // Wo seitlich noch zu viel steht (Schultern, steile Flanken): dort zusätzlich einstechen
     let side = op.stech_side.clamp(0.1, 5.0);
-    let mut guard = 0;
-    while guard < 400 {
-        guard += 1;
-        let top = slide_max(&mat, cells.saturating_sub(1));
-        // dort stechen, wo die Schneide am meisten Material wegnimmt
-        let mut worst = (0.0f64, usize::MAX);
-        for i in 0..=last {
-            if top[i] - floor[i] > side + 1e-6 {
-                let v: f64 = mat[i..(i + cells).min(n - 1)].iter().step_by(3).map(|m| (m - floor[i]).max(0.0)).sum();
-                if v > worst.0 {
-                    worst = (v, i);
+    let auto = if op.stech_strategy == StechStrategy::Stege { w * 1.7 } else { w * 0.75 };
+    let step = match op.stech_strategy {
+        // Steg höchstens 80 % der Plattenbreite, sonst bleibt neben ihm etwas stehen
+        StechStrategy::Stege if op.stech_step > 0.0 => op.stech_step.clamp(w * 1.1, w * 1.8),
+        _ if op.stech_step > 0.0 => op.stech_step.min(w * 0.95),
+        _ => auto,
+    };
+    let k_step = ((step / dz).floor() as usize).max(1);
+    // im Bereich [a, b] so lange dazustechen, bis seitlich höchstens `side` steht (Schultern, steile Flanken, Stege)
+    let fill = |em: &mut LEm, mat: &mut Vec<f64>, plunge: &mut dyn FnMut(&mut LEm, &mut Vec<f64>, usize) -> bool, a: usize, b: usize| {
+        for _ in 0..400 {
+            let hi = (b + cells).min(n - 1);
+            let top = slide_max(&mat[a..hi.max(a + 1)], cells);
+            // dort stechen, wo die Schneide am meisten Material wegnimmt
+            let mut worst = (0.0f64, usize::MAX);
+            for i in a..=b.min(a + top.len() - 1) {
+                if top[i - a] - floor[i] > side + 1e-6 {
+                    let v: f64 = mat[i..(i + cells).min(n - 1)].iter().step_by(3).map(|m| (m - floor[i]).max(0.0)).sum();
+                    if v > worst.0 {
+                        worst = (v, i);
+                    }
                 }
             }
+            if worst.1 == usize::MAX || !plunge(em, mat, worst.1) {
+                break;
+            }
         }
-        if worst.1 == usize::MAX || !plunge(em, &mut mat, worst.1) {
-            break;
+    };
+    if op.stech_strategy == StechStrategy::Stechdrehen {
+        // Schicht für Schicht: einstechen, dann seitlich bis zur Flanke, nächste Schicht zurück
+        let ap = if op.stech_step > 0.0 { op.stech_step } else { tool.doc.max(0.1) }.min(w * 0.5).max(0.1);
+        // Bereiche einer Schicht: (linke Ecke von, bis)
+        let spans = |c: f64, a: usize, b: usize, mat: &Vec<f64>| -> Vec<(usize, usize)> {
+            let mut v = Vec::new();
+            let mut i = a;
+            while i <= b {
+                if floor[i] > c + 1e-9 {
+                    i += 1;
+                    continue;
+                }
+                let i0 = i;
+                while i <= b && floor[i] <= c + 1e-9 {
+                    i += 1;
+                }
+                let hi = (i - 1 + cells).min(n - 1);
+                if mat[i0..hi].iter().any(|m| *m > c + 0.02) {
+                    v.push((i0, i - 1));
+                }
+            }
+            v
+        };
+        let top0 = mat.iter().copied().fold(0.0, f64::max);
+        let low = floor[..=last].iter().copied().fold(f64::INFINITY, f64::min);
+        let layers = (((top0 - low) / ap) - 1e-6).ceil().max(1.0) as usize;
+        let ap = (top0 - low) / layers as f64;
+        // Tiefe zuerst: einen Bereich ganz fertig, dann den nächsten (Reihenfolge von rechts nach links)
+        let mut stack: Vec<(usize, usize, usize)> = spans(top0 - ap, 0, last, &mat).into_iter().map(|(a, b)| (1, a, b)).collect();
+        let mut left = true;
+        while let Some((k, a, b)) = stack.pop() {
+            let c = top0 - ap * k as f64;
+            let (from, to) = if left { (b, a) } else { (a, b) };
+            em.rapid(P::new(em.pos.x, safe));
+            em.rapid(P::new(zat(from), safe));
+            em.feed(P::new(zat(from), c), f * 0.7);
+            em.feed(P::new(zat(to), c), f);
+            // kurz von der Flanke weg, damit die Schneide nicht reibt
+            let off = if to > from { -0.1 } else { 0.1 };
+            if a != b {
+                em.feed(P::new(zat(to) + off, c + 0.1), f);
+            }
+            em.rapid(P::new(em.pos.x, safe));
+            for m in mat[a..(b + cells).min(n - 1)].iter_mut() {
+                *m = m.min(c);
+            }
+            count += 1;
+            deepest = deepest.max(ap);
+            left = !left;
+            if k < layers {
+                stack.extend(spans(c - ap, a, b, &mat).into_iter().map(|(a, b)| (k + 1, a, b)));
+            }
         }
+    } else {
+        // Einstich für Einstich nach links; was dazwischen stehen bleibt, gleich mitnehmen
+        let mut i = last;
+        let mut prev = last;
+        loop {
+            plunge(em, &mut mat, i);
+            fill(em, &mut mat, &mut plunge, i, prev);
+            if i == 0 {
+                break;
+            }
+            prev = i;
+            i = i.saturating_sub(k_step);
+        }
+        fill(em, &mut mat, &mut plunge, 0, last);
     }
     if count == 0 {
         warnings.push(format!("{}: kein Material mehr zum Einstechen vorhanden", op.name));

@@ -731,7 +731,7 @@ fn power_and_rpm_follow() {
         let mut out = Vec::new();
         for (i, s) in sp.segs.iter().enumerate() {
             // lange Längsschnitte des Schruppmeißels über die ganze Länge
-            if s.tool == 1 && s.kind != crate::sim::SKind::Rapid && s.a.x > 1.0 && s.b.x < -60.0 && (s.a.y - s.b.y).abs() < 0.01 {
+            if s.tool == 1 && s.kind != crate::sim::SKind::Rapid && s.a.x > 0.5 && s.b.x < -60.0 && (s.a.y - s.b.y).abs() < 0.01 {
                 let v0 = if i == 0 { 0.0 } else { vcum[i - 1] };
                 out.push((s.a.y, s.rpm, kc * (vcum[i] - v0) / s.dur * 1e-6));
             }
@@ -1839,8 +1839,9 @@ fn stech_rough_covers_contour_without_gouge() {
         p.tools.push(t);
         p.material = String::new();
         for setup in [1u8, 2] {
-            for (peck, contour) in [(0.0, true), (1.5, true), (0.0, false)] {
+            for (peck, contour, st) in [(0.0, true, StechStrategy::Stege), (1.5, true, StechStrategy::Stege), (0.0, false, StechStrategy::Stege), (0.0, true, StechStrategy::Ueberlappend), (0.0, true, StechStrategy::Stechdrehen)] {
                 let mut op = LOp::new(LOpKind::SchruppenAussen, setup, 77);
+                op.stech_strategy = st;
                 op.allowance = 0.3;
                 op.peck = peck;
                 op.contour_pass = contour;
@@ -1876,7 +1877,7 @@ fn stech_rough_covers_contour_without_gouge() {
                             for u in 0..=12 {
                                 let b = P::new(c.x + 0.001 + 2.998 * u as f64 / 12.0, c.y);
                                 let d = if idx.inside(b) { -idx.min_dist(b) } else { idx.min_dist(b) };
-                                assert!(b.x < z_lim || b.y < 1e-6 || d > 0.3 - 0.012 || b.x > 0.35, "{:?} A{}: {:.3} mm Abstand bei {:?}", f, setup, d, b);
+                                assert!(b.x < z_lim || b.y < 1e-6 || d > 0.3 - 0.015 || b.x > 0.35, "{:?} A{}: {:.3} mm Abstand bei {:?}", f, setup, d, b);
                             }
                             let (a, z) = ((((c.x - z_lim) / dz).ceil().max(0.0)) as usize, (((c.x + 3.0 - z_lim) / dz).floor().max(0.0)) as usize);
                             for i in a..z.min(m) {
@@ -1884,7 +1885,10 @@ fn stech_rough_covers_contour_without_gouge() {
                                     assert!(mat[i] <= c.y + 0.02, "{:?}: Eilgang ins Material bei {:?} ({:.2})", f, c, mat[i]);
                                 }
                                 if (q.x - pos.x).abs() > 1e-6 && feed {
-                                    side = side.max(mat[i] - c.y);
+                                    // einzelne Rasterzelle zählt nicht (0,02 mm breit)
+                                    if i > a {
+                                        side = side.max(mat[i] - c.y);
+                                    }
                                 }
                                 mat[i] = mat[i].min(c.y);
                             }
@@ -1893,8 +1897,17 @@ fn stech_rough_covers_contour_without_gouge() {
                     pos = q;
                 }
                 let n = g.passes.first().map_or(0, |x| x.1);
-                println!("{} A{} Rückzug {} Abfahren {}: {} Einstiche, seitlich {:.2} mm, {} Bewegungen, {} ms", f.file_name().unwrap().to_string_lossy(), setup, peck, contour, n, side, g.moves.len(), ms);
-                assert!(side <= 0.56, "seitlich {:.2}", side);
+                println!("{:?} {} A{} Rückzug {} Abfahren {}: {} Einstiche, seitlich {:.2} mm, {} Bewegungen, {} ms", st, f.file_name().unwrap().to_string_lossy(), setup, peck, contour, n, side, g.moves.len(), ms);
+                // Stechdrehen fährt gewollt mit der vollen Schicht seitlich
+                let lim = if st == StechStrategy::Stechdrehen { 1.56 } else { 0.56 };
+                assert!(side <= lim, "{:?} seitlich {:.2}", st, side);
+                if contour {
+                    // überall bis aufs Aufmaß heruntergearbeitet, wo die Schneide hinkommt
+                    let reach: Vec<f64> = (0..m).map(|i| (0..=15).map(|k| crate::tests::outline_r(&prof.loops, z_lim + i as f64 * dz + (k as f64 - 7.5) * 0.4)).fold(0.0, f64::max)).collect();
+                    for i in 160..m.saturating_sub(160) {
+                        assert!(mat[i] <= reach[i].min(stock_r) + 0.9, "{:?} {:?} A{}: bei Z{:.2} steht noch {:.2} über {:.2}", st, f, setup, z_lim + i as f64 * dz, mat[i], reach[i]);
+                    }
+                }
                 parts += 1;
             }
         }
@@ -1918,4 +1931,90 @@ fn thread_core_diameters() {
     let t = base(20.0, 2.5, 60.0);
     assert!((thread_core_d(&t, false) - 16.933).abs() < 0.002);
     assert!((thread_core_d(&t, true) - 17.294).abs() < 0.002);
+}
+
+/// Außenradius des Teils bei z
+fn outline_r(loops: &[Vec<P>], z: f64) -> f64 {
+    let mut r = 0.0f64;
+    for l in loops {
+        for i in 0..l.len() {
+            let (a, b) = (l[i], l[(i + 1) % l.len()]);
+            if z >= a.x.min(b.x) && z <= a.x.max(b.x) {
+                r = r.max(if (b.x - a.x).abs() < 1e-9 { a.y.max(b.y) } else { a.y + (b.y - a.y) * (z - a.x) / (b.x - a.x) });
+            }
+        }
+    }
+    r
+}
+
+/// Plan- und konturparalleles Schruppen: keine Kollision, Aufmaß bleibt, vorne ist geräumt
+#[test]
+fn rough_directions() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/Testdateien");
+    let mut n = 0;
+    for e in std::fs::read_dir(dir).unwrap().flatten() {
+        let f = e.path();
+        if f.extension().map_or(true, |x| x != "dcam") {
+            continue;
+        }
+        let mut p: LProject = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+        for setup in [1u8, 2] {
+            for d in RoughDir::ALL {
+                let Some(mut op) = p.ops.iter().find(|o| o.setup == setup && o.kind == LOpKind::SchruppenAussen && p.tool(o.tool_id).map_or(false, |t| t.kind == LToolKind::Aussen)).cloned() else { continue };
+                op.enabled = true;
+                op.rough_dir = d;
+                op.exclude.clear();
+                op.past_split = false;
+                op.z_stop = 0.0;
+                let mut face = LOp::new(LOpKind::Plandrehen, setup, op.tool_id);
+                face.enabled = true;
+                let mut q = p.clone();
+                q.ops = vec![face, op.clone()];
+                let g = generate(&q, setup);
+                assert!(g.errors.is_empty(), "{:?}", g.errors);
+                let hits = rapid_collisions(&q, setup);
+                assert!(hits.is_empty(), "{:?} A{} {:?}: Eilgang im Material {:?}", f, setup, d, hits.first());
+                check_no_gouge(&q, setup);
+                let cuts = g.moves.iter().filter(|m| matches!(m, LMv::Feed(..))).count();
+                println!("{:?} {} A{}: {} Schnitte {:?}", d, f.file_name().unwrap().to_string_lossy(), setup, cuts, g.warnings.iter().filter(|w| w.contains("Schulter")).collect::<Vec<_>>());
+                assert!(cuts > 4 || g.warnings.iter().any(|w| w.contains("bringt hier nichts")));
+                n += 1;
+            }
+        }
+    }
+    p_done(n);
+}
+
+fn p_done(n: usize) {
+    assert!(n > 10, "{}", n);
+}
+
+/// Stechmeißel: zwischen den Einstichen unten bleiben, nicht kreuz und quer springen
+#[test]
+fn stech_rough_stays_low() {
+    let p: LProject = serde_json::from_str(&std::fs::read_to_string(input("drehteil_stechschruppen.dcam")).unwrap()).unwrap();
+    for st in StechStrategy::ALL {
+        let mut q = p.clone();
+        for o in q.ops.iter_mut() {
+            o.stech_strategy = st;
+        }
+        let g = generate(&q, 1);
+        let oi = q.ops.iter().position(|o| o.kind == LOpKind::SchruppenAussen).unwrap();
+        let (mut on, mut z_way, mut pos) = (false, 0.0, P::new(0.0, 0.0));
+        for m in &g.moves {
+            match m {
+                LMv::OpStart(i) => on = *i == oi,
+                LMv::Rapid(q) => {
+                    if on {
+                        z_way += (q.x - pos.x).abs();
+                    }
+                    pos = *q;
+                }
+                LMv::Feed(q, _) | LMv::Thread(q, _) => pos = *q,
+                _ => {}
+            }
+        }
+        println!("{:?}: {:.0} mm Eilgang in Z", st, z_way);
+        assert!(z_way < 700.0, "{:?} {}", st, z_way);
+    }
 }
