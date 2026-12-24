@@ -7,11 +7,14 @@ use crate::fraes::geom::*;
 use crate::fraes::model::*;
 use crate::fraes::sender::{self, Cmd, Sender};
 use crate::fraes::thread;
-use crate::icons::{big_button, paint, Icon};
+use crate::icons::{paint, Icon};
 use egui::{Color32, Pos2, Rect, RichText, Sense, Shape, Stroke, Vec2};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
+
+#[path = "ui.rs"]
+mod ui;
 
 #[derive(PartialEq, Clone, Copy)]
 enum Mode {
@@ -225,6 +228,8 @@ pub struct App {
     dirty_check: bool,
     /// Wunsch an das Hauptprogramm: Fräs-Skizze öffnen
     pub sketch_req: bool,
+    /// schwebende Felder (Aufbau wie beim Drehen)
+    mu: ui::MillUi,
 }
 
 fn config_path() -> Option<PathBuf> {
@@ -341,6 +346,7 @@ impl App {
             redo: Vec::new(),
             committed: String::new(),
             dirty_check: true,
+            mu: Default::default(),
             sketch_req: false,
         };
         // im gemeinsamen Programm: nur Fräs-Projekte hier öffnen
@@ -366,6 +372,15 @@ impl App {
                     x if x.starts_with("tsel") => app.sel_tool = x[4..].parse::<usize>().unwrap_or(0).min(app.project.tools.len().saturating_sub(1)),
                     "settings" => app.settings_open = true,
                     "zero" => app.zero_open = true,
+                    "adv" => app.mu.adv = true,
+                    x if x.starts_with("op=") => {
+                        app.sel_op = x[3..].parse().ok();
+                    }
+                    x if x.starts_with("fun=") => {
+                        if let Some(k) = OpKind::ALL.iter().find(|k| k.label() == &x[4..]) {
+                            app.start_kind(*k);
+                        }
+                    }
                     "estlcam" => app.est_req = true,
                     x if x.starts_with("zpos=") => {
                         app.project.zero.pos = match &x[5..] {
@@ -755,6 +770,13 @@ impl App {
             .or(self.project.tools.first())
             .map(|t| t.id)
             .unwrap_or(1);
+        // passende Größe: Bohrer nach dem Loch, Fräser kleiner als das Loch
+        let hole = contours.iter().filter_map(|&i| self.project.contours[i].circle.map(|c| 2.0 * c.1)).fold(f64::INFINITY, f64::min);
+        let tool_id = match kind {
+            OpKind::Bohren if hole.is_finite() => self.project.tools.iter().filter(|t| t.kind == ToolKind::Bohrer && t.diameter <= hole + 0.05).max_by(|a, b| a.diameter.partial_cmp(&b.diameter).unwrap()).map_or(tool_id, |t| t.id),
+            OpKind::Kreistasche | OpKind::KonturInnen | OpKind::Tasche if hole.is_finite() && self.project.tool(tool_id).map_or(false, |t| t.diameter >= hole) => self.project.tools.iter().filter(|t| t.kind.is_endmill() && t.diameter < hole).max_by(|a, b| a.diameter.partial_cmp(&b.diameter).unwrap()).map_or(tool_id, |t| t.id),
+            _ => tool_id,
+        };
         let mut op = Operation::new(kind, tool_id, contours.clone());
         // Kontur-Art passend vorschlagen
         if matches!(kind, OpKind::KonturAussen) {
@@ -771,8 +793,15 @@ impl App {
             }
             op.name = format!("{} {}", kind.label(), op.thread.standard);
         }
-        self.project.ops.push(op);
-        self.sel_op = Some(self.project.ops.len() - 1);
+        // Außenkonturen bleiben am Schluss, damit das Teil bis dahin fest ist
+        let mut at = self.project.ops.len();
+        if kind != OpKind::KonturAussen {
+            while at > 0 && self.project.ops[at - 1].kind == OpKind::KonturAussen {
+                at -= 1;
+            }
+        }
+        self.project.ops.insert(at, op);
+        self.sel_op = Some(at);
         self.tab = RightTab::Bearbeitung;
     }
 
@@ -1188,7 +1217,12 @@ impl App {
                 }
             }
             if bb.is_valid() {
-                self.view.fit(bb, rect);
+                let fr = if self.sim_on { rect } else { Self::free_rect(rect, bb) };
+                self.view.fit(bb, fr);
+                if !self.view.d3 {
+                    let d = fr.center() - rect.center();
+                    self.view.c = P::new(self.view.c.x - d.x as f64 / self.view.s, self.view.c.y + d.y as f64 / self.view.s);
+                }
             } else {
                 self.view.fitted = true;
             }
@@ -1226,14 +1260,18 @@ impl App {
                     let wb = self.view.to_world(rect, b);
                     let (x0, x1) = (wa.x.min(wb.x), wa.x.max(wb.x));
                     let (y0, y1) = (wa.y.min(wb.y), wa.y.max(wb.y));
-                    if !shift {
-                        self.sel.clear();
-                    }
-                    for (i, c) in self.project.contours.iter().enumerate() {
+                    let ids: Vec<usize> = self.project.contours.iter().enumerate().filter(|(_, c)| {
                         let b = c.bbox();
-                        if b.min.x >= x0 && b.max.x <= x1 && b.min.y >= y0 && b.max.y <= y1 {
-                            self.sel.insert(i);
+                        b.min.x >= x0 && b.max.x <= x1 && b.min.y >= y0 && b.max.y <= y1
+                    }).map(|x| x.0).collect();
+                    if self.mu.pick.is_some() && !self.sim_on {
+                        self.pick_contours(&ids);
+                    } else {
+                        if !shift {
+                            self.sel.clear();
+                            self.sel_op = None;
                         }
+                        self.sel.extend(ids);
                     }
                 }
             }
@@ -1308,7 +1346,26 @@ impl App {
                             }
                         }
                     }
+                    // im Inneren eines Kreises geklickt: das Loch ist gemeint
+                    let kind = self.mu.pick.map(|p| p.kind);
+                    if best.map_or(true, |b| kind.map_or(false, |k| !ui::fits(k, &self.project.contours[b.0]))) {
+                        let mut inner: Option<(usize, f64)> = None;
+                        for (i, c) in self.project.contours.iter().enumerate() {
+                            if c.circle.is_none() && kind.is_none() || kind.map_or(false, |k| !ui::fits(k, c)) || !c.closed || !point_in_poly(w, &c.pts) {
+                                continue;
+                            }
+                            let a = area(&c.pts).abs();
+                            if inner.map_or(true, |b| a < b.1) {
+                                inner = Some((i, a));
+                            }
+                        }
+                        if let Some((i, _)) = inner {
+                            best = Some((i, 0.0));
+                        }
+                    }
                     match best {
+                        Some((i, _)) if self.mu.pick.is_some() && !self.sim_on => self.pick_contours(&[i]),
+                        None if self.mu.pick.is_some() && !self.sim_on => {}
                         Some((i, _)) => {
                             if shift {
                                 if !self.sel.remove(&i) {
@@ -1318,14 +1375,13 @@ impl App {
                                 self.sel.clear();
                                 self.sel.insert(i);
                                 // Bearbeitung zu dieser Kontur anzeigen
-                                if let Some(oi) = self.op_of_contour(i) {
-                                    self.sel_op = Some(oi);
-                                }
+                                self.sel_op = self.op_of_contour(i);
                             }
                         }
                         None => {
                             if !shift {
                                 self.sel.clear();
+                                self.sel_op = None;
                             }
                         }
                     }
@@ -1475,222 +1531,23 @@ impl App {
             }
             ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
         }
-        if let Some(pos) = resp.hover_pos() {
-            if !v.d3 {
-                let w = v.to_world(rect, pos);
-                painter.text(rect.right_bottom() + Vec2::new(-8.0, -6.0), egui::Align2::RIGHT_BOTTOM, {
-                    let (zp, _) = self.project.zero_xyz();
-                    format!("X {:.2}  Y {:.2}", w.x - zp.x, w.y - zp.y)
-                }, egui::FontId::monospace(12.0), Color32::GRAY);
-            }
-        }
+        let cursor = resp.hover_pos().map(|pos| v.to_world(rect, pos));
         if self.project.contours.is_empty() {
-            painter.text(rect.center(), egui::Align2::CENTER_CENTER, "DXF-Datei hier hineinziehen\noder links „DXF öffnen“", egui::FontId::proportional(20.0), Color32::from_gray(120));
+            painter.text(rect.center(), egui::Align2::CENTER_CENTER, "DXF-Datei hier hineinziehen\noder unten links „Laden“", egui::FontId::proportional(20.0), Color32::from_gray(120));
         }
-        let hint = if v.d3 { "3D: Links drehen · Rechts/Mitte verschieben · Rad zoomen" } else { "Klick wählen · Shift/Strg+Klick mehrere · Rahmen ziehen · Rechts/Mitte verschieben · Rad zoomen · F einpassen" };
-        painter.text(rect.left_top() + Vec2::new(8.0, 6.0), egui::Align2::LEFT_TOP, hint, egui::FontId::proportional(11.5), Color32::from_gray(140));
+        let hint = if v.d3 {
+            "Links drehen · rechts verschieben · Rad zoomen"
+        } else if self.mu.pick.is_some() || self.project.contours.is_empty() {
+            ""
+        } else {
+            "Klick wählt · Strg+Klick mehrere · Rahmen aufziehen · rechts verschieben · Rad zoomt"
+        };
+        let x = if self.sim_on { 8.0 } else { 118.0 };
+        painter.text(rect.left_top() + Vec2::new(x, 14.0), egui::Align2::LEFT_TOP, hint, egui::FontId::proportional(12.0), Color32::from_gray(150));
+        self.mu.cursor = cursor;
     }
 
     // ------------------------------------------------------------------ CAM-Panels
-
-    /// Ribbon wie beim Drehen: große Knöpfe mit Symbolen, in Gruppen
-    fn ribbon(&mut self, ui: &mut egui::Ui) {
-        let group = |ui: &mut egui::Ui, title: &str, add: &mut dyn FnMut(&mut egui::Ui)| {
-            egui::Frame::new().stroke(Stroke::new(1.0f32, Color32::from_rgb(52, 56, 64))).corner_radius(6.0).inner_margin(egui::Margin::symmetric(4, 2)).show(ui, |ui| {
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
-                    let row = ui.horizontal(|ui| add(ui)).response.rect;
-                    ui.add_sized([row.width(), 13.0], egui::Label::new(RichText::new(title).size(10.5).color(Color32::from_gray(135))));
-                });
-            });
-        };
-        let neutral = Color32::from_rgb(200, 210, 225);
-        let has_sel = !self.sel.is_empty();
-        let mut add: Option<OpKind> = None;
-        ui.add_space(2.0);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            group(ui, "Zeichnung", &mut |ui| {
-                if big_button(ui, Icon::Dxf, "DXF öffnen", neutral, true, false).on_hover_text("DXF-Zeichnung laden (oder ins Fenster ziehen). Maße in mm, der Nullpunkt der Zeichnung ist der Werkstücknullpunkt.").clicked() {
-                    self.open_dxf_dialog();
-                }
-                if big_button(ui, Icon::Sketch, "Skizze", Color32::from_rgb(255, 200, 90), true, false).on_hover_text("Frästeil selbst zeichnen – dieselbe Skizze wie beim Drehen: Linien, Bögen, Kreise, Rechtecke, Bemaßung, Beziehungen. Erneut klicken bearbeitet die vorhandene Skizze.").clicked() {
-                    self.sketch_req = true;
-                }
-                if big_button(ui, Icon::Circle, "Kreis", neutral, true, false).on_hover_text("Kreis per Koordinaten einfügen – z. B. für Bohrungen oder Gewinde").clicked() {
-                    self.dialog = Some(Dialog::Kreis { x: 0.0, y: 0.0, d: 10.0 });
-                }
-                if big_button(ui, Icon::Rect, "Rechteck", neutral, true, false).on_hover_text("Rechteck per Koordinaten einfügen – z. B. Außenkontur einer Platte").clicked() {
-                    self.dialog = Some(Dialog::Rechteck { x: 0.0, y: 0.0, w: 50.0, h: 30.0 });
-                }
-            });
-            let n = self.project.contours.len();
-            group(ui, "Auswahl", &mut |ui| {
-                if big_button(ui, Icon::SelAll, "Alle", neutral, n > 0, false).on_hover_text("Alle Konturen wählen (Strg+A). Esc hebt die Auswahl auf.").clicked() {
-                    self.sel = (0..n).collect();
-                }
-                if big_button(ui, Icon::SameCircles, "Gleiche Kreise", neutral, has_sel, false).on_hover_text("Alle Kreise mit dem gleichen Durchmesser wie die gewählten dazunehmen – praktisch für Bohrbilder").clicked() {
-                    let dias: Vec<f64> = self.sel.iter().filter_map(|&i| self.project.contours[i].circle.map(|c| c.1)).collect();
-                    for (i, c) in self.project.contours.iter().enumerate() {
-                        if let Some((_, r)) = c.circle {
-                            if dias.iter().any(|d| (d - r).abs() < 0.005) {
-                                self.sel.insert(i);
-                            }
-                        }
-                    }
-                }
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    if ui.add_enabled(n > 0, egui::Button::new("Innere").min_size(Vec2::new(62.0, 18.0))).on_hover_text("Alle Konturen, die in einer anderen liegen (Löcher, Taschen)").clicked() {
-                        self.sel = self.project.contours.iter().enumerate().filter(|(_, c)| c.depth % 2 == 1).map(|(i, _)| i).collect();
-                    }
-                    if ui.add_enabled(n > 0, egui::Button::new("Äußere").min_size(Vec2::new(62.0, 18.0))).on_hover_text("Alle äußeren geschlossenen Konturen").clicked() {
-                        self.sel = self.project.contours.iter().enumerate().filter(|(_, c)| c.closed && c.depth % 2 == 0).map(|(i, _)| i).collect();
-                    }
-                    if ui.add_enabled(has_sel, egui::Button::new("Keine").min_size(Vec2::new(62.0, 18.0))).clicked() {
-                        self.sel.clear();
-                    }
-                });
-            });
-            group(ui, "Fräsen", &mut |ui| {
-                for k in [OpKind::KonturAussen, OpKind::KonturInnen, OpKind::Tasche, OpKind::AufLinie, OpKind::Fase] {
-                    if big_button(ui, op_icon(k), short_label(k), c32(k.color()), has_sel, false).on_hover_text(format!("{}\n\n{}", k.help(), if has_sel { "" } else { "Zuerst Konturen in der Zeichnung anklicken." })).clicked() {
-                        add = Some(k);
-                    }
-                }
-            });
-            group(ui, "Bohren / Gewinde", &mut |ui| {
-                for k in [OpKind::Bohren, OpKind::Kreistasche, OpKind::GewindeInnen, OpKind::GewindeAussen] {
-                    if big_button(ui, op_icon(k), short_label(k), c32(k.color()), has_sel, false).on_hover_text(format!("{}\n\n{}", k.help(), if has_sel { "" } else { "Zuerst Kreise in der Zeichnung anklicken." })).clicked() {
-                        add = Some(k);
-                    }
-                }
-            });
-            group(ui, "Ansicht", &mut |ui| {
-                if big_button(ui, Icon::Cube, "3D", neutral, true, self.view.d3).on_hover_text("Gedrehte 3D-Ansicht – mit der linken Maustaste drehen").clicked() {
-                    self.view.d3 = !self.view.d3;
-                }
-                if big_button(ui, Icon::Width, "Fräserbreite", neutral, true, self.show_width).on_hover_text("Bahnen in voller Fräserbreite zeigen").clicked() {
-                    self.show_width = !self.show_width;
-                }
-                if big_button(ui, Icon::Zero, "Nullpunkt", neutral, true, self.zero_open).on_hover_text(format!("Werkstück-Nullpunkt X0 Y0 Z0 setzen – jetzt: {}{}", self.project.zero.pos.label(), if self.project.zero.bottom { ", Z0 unten" } else { ", Z0 oben" })).clicked() {
-                    self.zero_open = !self.zero_open;
-                }
-            });
-            let has = !self.project.ops.is_empty();
-            group(ui, "Programm", &mut |ui| {
-                if big_button(ui, Icon::GCode, "G-Code speichern", neutral, has, false).on_hover_text("G-Code-Datei schreiben – für grblHAL oder das Estlcam-Steuerprogramm (⚙ Einstellungen)").clicked() {
-                    self.export_gcode();
-                }
-                if big_button(ui, Icon::Machine, "An Maschine", neutral, has, false).on_hover_text("Programm in den eingebauten grblHAL-Sender laden (Reiter Steuerung)").clicked() {
-                    self.send_to_machine();
-                }
-            });
-        });
-        ui.add_space(2.0);
-        if let Some(k) = add {
-            self.add_op(k);
-        }
-    }
-
-    /// Linke Seite: Projekt und Bearbeitungsbaum wie beim Drehen
-    fn left_panel(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(4.0);
-        let name = if self.project.source_name.is_empty() { "Neues Frästeil".to_string() } else { self.project.source_name.clone() };
-        ui.horizontal(|ui| {
-            let (r, _) = ui.allocate_exact_size(Vec2::new(22.0, 18.0), Sense::hover());
-            paint(ui.painter(), r, Icon::Pocket, ORANGE);
-            ui.label(RichText::new(name).strong().size(15.0));
-        });
-        let n = self.project.contours.len();
-        ui.label(RichText::new(format!("{} Konturen · {} gewählt", n, self.sel.len())).small().color(Color32::GRAY));
-        if self.sel.len() == 1 {
-            let c = &self.project.contours[*self.sel.iter().next().unwrap()];
-            ui.label(RichText::new(c.describe()).small().color(ORANGE));
-        }
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Bearbeitungen").strong());
-            if let Some(p) = &self.prog {
-                let t = p.time_min;
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(RichText::new(format!("{}:{:02} min", t.floor() as i64, ((t - t.floor()) * 60.0).round() as i64)).small().color(Color32::GRAY)).on_hover_text("Geschätzte Laufzeit");
-                });
-            }
-        });
-        if self.project.ops.len() > 1 {
-            if ui.small_button("Reihenfolge automatisch").on_hover_text("Wie Estlcam: Gravuren → Bohrungen → Gewinde innen → Taschen → Innenkonturen → Außengewinde → Außenkonturen (zuletzt, damit das Teil bis zum Schluss fest ist). Innerhalb einer Gruppe nach Werkzeug sortiert.").clicked() {
-                self.auto_order();
-            }
-        }
-        ui.separator();
-        let mut action: Option<(usize, i32)> = None; // (index, -1 hoch, +1 runter, 0 löschen)
-        let mut select: Option<usize> = None;
-        let tools = self.project.tools.clone();
-        for (i, op) in self.project.ops.iter_mut().enumerate() {
-            let selected = self.sel_op == Some(i);
-            let fr = egui::Frame::new()
-                .fill(if selected { Color32::from_rgb(28, 60, 90) } else { Color32::TRANSPARENT })
-                .corner_radius(4.0)
-                .inner_margin(egui::Margin::symmetric(2, 1));
-            fr.show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut op.enabled, "").on_hover_text("Bearbeitung ein/aus");
-                    let (r, _) = ui.allocate_exact_size(Vec2::new(26.0, 20.0), Sense::hover());
-                    paint(ui.painter(), r, op_icon(op.kind), if op.enabled { c32(op.kind.color()) } else { Color32::GRAY });
-                    let tn = tools.iter().find(|t| t.id == op.tool_id).map(|t| format!("T{} Ø{}", t.id, fmt_mm(t.diameter))).unwrap_or_else(|| format!("T{} fehlt", op.tool_id));
-                    let txt = RichText::new(format!("{}  ·  {}", op.name, tn)).color(if op.enabled { ui.visuals().text_color() } else { Color32::GRAY });
-                    let resp = ui.add(egui::Label::new(txt).sense(Sense::click()).truncate());
-                    if resp.clicked() {
-                        select = Some(i);
-                    }
-                    resp.on_hover_text(format!("{} · {} Kontur(en) · Tiefe {} mm", op.kind.label(), op.contours.len(), fmt_mm(op.depth)));
-                    if selected {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("✖").on_hover_text("Löschen (Entf)").clicked() {
-                                action = Some((i, 0));
-                            }
-                            if ui.small_button("⏷").on_hover_text("Nach unten").clicked() {
-                                action = Some((i, 1));
-                            }
-                            if ui.small_button("⏶").on_hover_text("Nach oben").clicked() {
-                                action = Some((i, -1));
-                            }
-                        });
-                    }
-                });
-            });
-        }
-        if let Some(i) = select {
-            self.sel_op = Some(i);
-            self.sel = self.project.ops[i].contours.iter().copied().collect();
-            self.tab = RightTab::Bearbeitung;
-        }
-        if let Some((i, a)) = action {
-            self.op_action(i, a);
-        }
-        if self.project.ops.is_empty() {
-            ui.label(RichText::new(if n == 0 { "DXF öffnen oder Kreis/Rechteck einfügen, dann Konturen anklicken und oben eine Bearbeitung wählen." } else { "Konturen anklicken, dann oben eine Bearbeitung wählen." }).italics().small().color(Color32::GRAY));
-        }
-        // Fehler und Hinweise
-        if let Some(p) = &self.prog {
-            ui.add_space(8.0);
-            for e in &p.errors {
-                ui.label(RichText::new(format!("⛔ {}", e)).color(Color32::from_rgb(255, 90, 90)));
-            }
-            if !p.warnings.is_empty() {
-                let h = ui.add(egui::Label::new(RichText::new(format!("{} ⚠ {} Hinweise", if self.show_msgs { "▾" } else { "▸" }, p.warnings.len())).color(Color32::from_rgb(240, 200, 80))).sense(Sense::click()));
-                if h.clicked() {
-                    self.show_msgs = !self.show_msgs;
-                }
-                if self.show_msgs {
-                    for w in &p.warnings {
-                        ui.label(RichText::new(format!("• {}", w)).small().color(Color32::from_rgb(240, 200, 80)));
-                    }
-                }
-            }
-        }
-    }
 
     /// Skizze aus dem Skizzen-Editor übernehmen: ihre Konturen ersetzen die bisherigen Skizzen-Konturen,
     /// Bearbeitungen behalten ihre Konturen (gleiche Lage und Größe werden wiedererkannt)
@@ -1876,35 +1733,6 @@ impl App {
         ui.label(RichText::new(format!("Nullpunkt liegt in der Zeichnung bei X {:.2} Y {:.2}{}. Alle Koordinaten im G-Code, in der Simulation und unten rechts beziehen sich darauf.", o.x, o.y, if dz > 0.0 { format!(", Z0 {} mm unter der Oberkante", fmt_mm(dz)) } else { String::new() })).small().color(Color32::GRAY));
     }
 
-    /// Bearbeitungen in Estlcam-Reihenfolge bringen (stabil, innerhalb einer Gruppe nach Werkzeug)
-    fn auto_order(&mut self) {
-        let rank = |k: OpKind| match k {
-            OpKind::AufLinie => 0,
-            OpKind::Bohren => 1,
-            OpKind::GewindeInnen => 2,
-            OpKind::Tasche => 3,
-            OpKind::KonturInnen => 4,
-            OpKind::Kreistasche => 3,
-            OpKind::Fase => 5,
-            OpKind::GewindeAussen => 5,
-            OpKind::KonturAussen => 6,
-        };
-        let sel = self.sel_op.map(|i| i.min(self.project.ops.len().saturating_sub(1)));
-        let mut idx: Vec<usize> = (0..self.project.ops.len()).collect();
-        // Werkzeug-Reihenfolge = erstes Auftreten in der Liste
-        let first_use = |id: u32, ops: &[Operation]| ops.iter().position(|o| o.tool_id == id).unwrap_or(usize::MAX);
-        let ops = self.project.ops.clone();
-        idx.sort_by_key(|&i| (rank(ops[i].kind), first_use(ops[i].tool_id, &ops), i));
-        self.project.ops = idx.iter().map(|&i| ops[i].clone()).collect();
-        self.sel_op = sel.and_then(|s| idx.iter().position(|&i| i == s));
-        self.status = "Reihenfolge wie Estlcam sortiert".into();
-    }
-
-    fn right_panel(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(4.0);
-        egui::ScrollArea::vertical().id_salt("right").show(ui, |ui| self.op_editor(ui));
-    }
-
     fn op_editor(&mut self, ui: &mut egui::Ui) {
         let Some(oi) = self.sel_op.filter(|&i| i < self.project.ops.len()) else {
             ui.label(RichText::new("Keine Bearbeitung gewählt").strong().size(15.0));
@@ -2000,10 +1828,9 @@ impl App {
                 if op.kind == OpKind::Tasche {
                     ui.label("Räumstrategie");
                     egui::ComboBox::from_id_salt("pstrat").selected_text(op.strategy.label()).width(190.0).show_ui(ui, |ui| {
-                        ui.selectable_value(&mut op.strategy, PocketStrategy::Konturparallel, PocketStrategy::Konturparallel.label()).on_hover_text("Bahnen parallel zur Kontur, von innen nach außen – gleichmäßiger Eingriff, immer Gleich- oder Gegenlauf");
-                        ui.selectable_value(&mut op.strategy, PocketStrategy::Zeilen, PocketStrategy::Zeilen.label()).on_hover_text("Zick-Zack-Zeilen unter einem Winkel (Räumwinkel wie in Estlcam), am Ende einmal an der Kontur entlang – schnell bei großen, einfachen Taschen");
-                        ui.selectable_value(&mut op.strategy, PocketStrategy::ZeilenEinseitig, PocketStrategy::ZeilenEinseitig.label()).on_hover_text("Alle Zeilen in derselben Richtung (nur Gleich- bzw. Gegenlauf), dazwischen kurz abheben – gleichmäßigere Oberfläche am Boden, etwas langsamer");
-                        ui.selectable_value(&mut op.strategy, PocketStrategy::Wirbel, PocketStrategy::Wirbel.label()).on_hover_text("Wirbelfräsen in der Tasche: konturparallele Bahnen aus kleinen Kreisen. Wenig Umschlingung, dafür große Zustellung (ganze Schneidenlänge) – für Alu, Stahl und tiefe Taschen.");
+                        for st in PocketStrategy::ALL {
+                            ui.selectable_value(&mut op.strategy, st, st.label()).on_hover_text(st.help());
+                        }
                     });
                     ui.end_row();
                     if matches!(op.strategy, PocketStrategy::Zeilen | PocketStrategy::ZeilenEinseitig) {
@@ -2017,8 +1844,10 @@ impl App {
                         }
                         ui.end_row();
                         num(ui, "Vorschub je Kreis", &mut op.troch_step, 0.5, 1.0..=100.0, " % Ø");
+                    } else if op.strategy == PocketStrategy::Adaptiv {
+                        num(ui, "Eingriff seitlich", &mut op.adapt_pct, 0.5, 3.0..=60.0, " % Ø");
                     } else {
-                        num(ui, "Bahnüberlappung", &mut op.stepover_pct, 1.0, 5.0..=95.0, " % Ø");
+                        num(ui, "Bahnabstand", &mut op.stepover_pct, 1.0, 5.0..=95.0, " % Ø");
                     }
                     ui.label("Restmaterial");
                     let cur = if op.rest_tool == 0 { "aus".to_string() } else { tools.iter().find(|t| t.id == op.rest_tool).map(|t| format!("nach {}", t.label())).unwrap_or(format!("nach T{} (fehlt)", op.rest_tool)) };
@@ -2043,10 +1872,13 @@ impl App {
                         if matches!(op.kind, OpKind::Tasche | OpKind::Kreistasche) {
                             ui.radio_value(&mut op.entry, Entry::Helix, "Helix");
                         }
+                        if op.kind == OpKind::Tasche {
+                            ui.radio_value(&mut op.entry, Entry::Vorgebohrt, "vorgebohrt").on_hover_text(Entry::Vorgebohrt.help());
+                        }
                     });
                     ui.end_row();
                 }
-                if !matches!(op.kind, OpKind::Tasche | OpKind::Kreistasche) && op.entry == Entry::Helix {
+                if !matches!(op.kind, OpKind::Tasche | OpKind::Kreistasche) && matches!(op.entry, Entry::Helix | Entry::Vorgebohrt) {
                     op.entry = Entry::Rampe;
                 }
                 if op.kind == OpKind::Kreistasche && op.entry == Entry::Rampe {
@@ -2223,6 +2055,9 @@ impl App {
             }
         }
         let _ = tool_changed;
+        if op.contours.len() > 1 {
+            ui.checkbox(&mut op.keep_order, "Reihenfolge wie angeklickt").on_hover_text("Sonst fährt Chiply die Löcher und Linien auf kurzem Weg an");
+        }
         if pick {
             self.pick_start = true;
             self.view.d3 = false;
@@ -3179,7 +3014,15 @@ impl eframe::App for App {
                     ui.add_space(6.0);
                     let has = !self.project.ops.is_empty();
                     let b = egui::Button::new(RichText::new("▶ Mit Estlcam CNC fräsen").strong().color(crate::theme::ON_ACCENT)).fill(crate::theme::accent());
-                    if ui.add_enabled(has, b).on_hover_text("Speichert das Programm im Estlcam-Format und öffnet es in der Estlcam-Steuerung (Estlcam12_CNC). Es fährt nichts von selbst los.").clicked() {
+                    let resp = ui.add_enabled(has, b);
+                    ui.add_space(2.0);
+                    if ui.add_enabled(has, egui::Button::new("An Maschine")).on_hover_text("Programm in den eingebauten grblHAL-Sender laden (Reiter Steuerung)").clicked() {
+                        self.send_to_machine();
+                    }
+                    if ui.add_enabled(has, egui::Button::new("G-Code speichern")).on_hover_text("G-Code-Datei schreiben – für grblHAL oder das Estlcam-Steuerprogramm").clicked() {
+                        self.export_gcode();
+                    }
+                    if resp.on_hover_text("Speichert das Programm im Estlcam-Format und öffnet es in der Estlcam-Steuerung (Estlcam12_CNC). Es fährt nichts von selbst los.").clicked() {
                         self.est_req = true;
                     }
                 });
@@ -3193,9 +3036,6 @@ impl eframe::App for App {
             ui.label(RichText::new(&self.status).small());
         });
 
-        if self.mode == Mode::Cam && !self.sim_on {
-            egui::TopBottomPanel::top("ribbon").show(ctx, |ui| self.ribbon(ui));
-        }
         match self.mode {
             Mode::Cam => {
                 if self.sim_on {
@@ -3206,12 +3046,16 @@ impl eframe::App for App {
                     });
                     egui::SidePanel::right("simcode").resizable(true).default_width(300.0).show(ctx, |ui| self.sim_code(ui));
                 } else {
-                    egui::SidePanel::left("left").resizable(true).default_width(290.0).show(ctx, |ui| {
-                        egui::ScrollArea::vertical().id_salt("leftscroll").show(ui, |ui| self.left_panel(ui));
-                    });
-                    egui::SidePanel::right("right").resizable(true).default_width(330.0).show(ctx, |ui| self.right_panel(ui));
+                    egui::TopBottomPanel::bottom("mseq").frame(egui::Frame::new().fill(Color32::from_rgb(27, 30, 36)).inner_margin(egui::Margin::symmetric(12, 5))).show(ctx, |ui| self.sequence_bar(ui));
                 }
-                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| self.cam_canvas(ui));
+                let r = egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+                    let r = ui.max_rect();
+                    self.cam_canvas(ui);
+                    r
+                });
+                if !self.sim_on {
+                    self.overlays(ctx, r.inner);
+                }
             }
             Mode::Maschine => {
                 egui::SidePanel::left("mleft").resizable(true).default_width(300.0).show(ctx, |ui| {
@@ -3329,9 +3173,9 @@ impl eframe::App for App {
 
 const HELP: &str = "ABLAUF\n\
 1. DXF laden (Datei > DXF öffnen oder ins Fenster ziehen). Maßeinheit mm, Zeichnungsnullpunkt = Werkstücknullpunkt.\n\
-2. Konturen anklicken (Shift/Strg für mehrere, Rahmen ziehen).\n\
-3. Links eine Bearbeitung wählen. Rechts Werkzeug, Tiefe usw. einstellen.\n\
-4. Reihenfolge links mit ▲▼ festlegen. „G-Code speichern“ oder „An Maschine“.\n\n\
+2. Links eine Funktion wählen, z. B. Bohren.\n\
+3. Konturen anklicken oder mit einem Rahmen aufziehen – alles gehört zur selben Bearbeitung. Rechts Werkzeug, Tiefe usw. einstellen.\n\
+4. Reihenfolge unten durch Ziehen festlegen oder „Laufweg optimieren“ drücken. „G-Code speichern“ oder „An Maschine“.\n\n\
 Z-NULL: Z = 0 ist die Werkstückoberfläche, Tiefen werden positiv eingegeben.\n\n\
 GEWINDE: Kreis der Bohrung (bzw. des Zapfens) wählen, dann „Gewinde innen/außen“. Das Programm schlägt anhand des Kreises die Größe vor. Innengewinde brauchen ein vorgebohrtes Kernloch (Ø wird angezeigt). Einzahn-Fräser fahren eine durchgehende Helix, Mehrzahn-Fräser je Abschnitt eine Umdrehung. Bei Passungsproblemen „Korrektur“ in kleinen Schritten (0,02 mm) erhöhen.\n\n\
 MASCHINE: grblHAL-Controller per USB verbinden. Nullpunkt setzen (X0/Y0/Z0), Programm starten. Bei M6 hält das Programm an, damit du das Werkzeug wechseln und Z neu nullen kannst.";

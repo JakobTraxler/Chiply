@@ -50,7 +50,6 @@ pub struct Shell {
     page: Page,
     tool_tab: ToolTab,
     set_tab: SetTab,
-    nav_small: bool,
     dreh: crate::app::App,
     fraes: crate::fraes::app::App,
     was_sketch: bool,
@@ -63,20 +62,6 @@ pub struct Shell {
     frames: u32,
     logo: Option<egui::TextureHandle>,
     gfx_restart: bool,
-}
-
-fn nav_file() -> Option<PathBuf> {
-    crate::backup::config_dirs().into_iter().find(|(n, _)| *n == "SpanCAM").map(|(_, p)| p.join("leiste.txt"))
-}
-
-/// Leiste schmal/breit merken
-fn save_nav(small: bool) {
-    if let Some(f) = nav_file() {
-        if let Some(d) = f.parent() {
-            let _ = std::fs::create_dir_all(d);
-        }
-        let _ = std::fs::write(f, if small { "schmal" } else { "breit" });
-    }
 }
 
 impl Shell {
@@ -115,7 +100,7 @@ impl Shell {
             .and_then(|(_, p)| std::fs::read_to_string(p.join("sicherung.txt")).ok())
             .and_then(|s| s.lines().find_map(|l| l.strip_prefix("projektordner=").map(|v| PathBuf::from(v.trim()))))
             .filter(|p| !p.as_os_str().is_empty());
-        Shell { page, tool_tab, set_tab, nav_small: std::fs::read_to_string(nav_file().unwrap_or_default()).map_or(true, |t| t.trim() != "breit"), dreh, fraes, was_sketch: false, bk_dir, bk_msg: None, bk_inspect: None, bk_to_orig: false, bk_restart: false, frames: 0, logo: None, gfx_restart: false }
+        Shell { page, tool_tab, set_tab, dreh, fraes, was_sketch: false, bk_dir, bk_msg: None, bk_inspect: None, bk_to_orig: false, bk_restart: false, frames: 0, logo: None, gfx_restart: false }
     }
 
     fn save_bk_dir(&self) {
@@ -148,8 +133,8 @@ impl Shell {
     // -------------------------------------------------------------- linke Leiste
 
     fn nav(&mut self, ctx: &egui::Context) {
-        let w = if self.nav_small { 68.0 } else { 212.0 };
-        egui::SidePanel::left("nav").exact_width(w).resizable(false).frame(egui::Frame::new().fill(NAV_BG).inner_margin(egui::Margin::symmetric(10, 12))).show(ctx, |ui| {
+        let w = 96.0;
+        egui::SidePanel::left("nav").exact_width(w).resizable(false).frame(egui::Frame::new().fill(NAV_BG).inner_margin(egui::Margin::symmetric(6, 12))).show(ctx, |ui| {
             let acc = theme::accent();
             // Logo: Maulwurf + „Chip“ und blaues „ly“
             let tex = self.logo.get_or_insert_with(|| {
@@ -157,72 +142,47 @@ impl Shell {
                 ctx.load_texture("chiply_logo", img, egui::TextureOptions::LINEAR)
             });
             let tid = tex.id();
-            ui.horizontal(|ui| {
+            ui.vertical_centered(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
                 let (r, _) = ui.allocate_exact_size(Vec2::new(40.0, 40.0), Sense::hover());
                 theme::protect(r);
                 ui.painter_at(r).image(tid, r, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
-                if !self.nav_small {
-                    ui.vertical(|ui| {
-                        ui.add_space(1.0);
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 0.0;
-                            ui.label(RichText::new("Chip").strong().size(19.0).color(TEXT));
-                            ui.label(RichText::new("ly").strong().size(19.0).color(LOGO_BLUE));
-                        });
-                        ui.label(RichText::new("Drehen & Fräsen").size(11.0).color(MUTED));
-                    });
-                }
+                let f = egui::FontId::proportional(15.0);
+                let w = |t: &str| ui.painter().layout_no_wrap(t.to_string(), f.clone(), TEXT).size().x;
+                let (a, b) = (w("Chip"), w("ly"));
+                let (r, _) = ui.allocate_exact_size(Vec2::new(a + b, 20.0), Sense::hover());
+                ui.painter().text(r.left_center(), egui::Align2::LEFT_CENTER, "Chip", f.clone(), TEXT);
+                ui.painter().text(r.left_center() + Vec2::new(a, 0.0), egui::Align2::LEFT_CENTER, "ly", f, LOGO_BLUE);
             });
-            ui.add_space(18.0);
+            ui.add_space(10.0);
             let sketch_kind = if self.dreh.in_sketch() { Some(self.dreh.sketch_kind()) } else { None };
-            let items: [(Option<&str>, Page, Icon, &str, &str); 5] = [
-                (Some("ARBEITEN"), Page::Skizze, Icon::Sketch, "Skizze", "Profil, Frästeil oder Werkzeugform zeichnen – danach „In CAM übernehmen“ oder als DXF speichern"),
-                (None, Page::Drehen, Icon::Rough, "Drehen CAM", "Drehteile: Aufspannungen, Drehen, Stechen, Gewinde, Simulation, G-Code für grblHAL"),
-                (None, Page::Fraesen, Icon::Pocket, "Fräsen CAM", "Frästeile: Konturen, Taschen, Bohrungen, Gravur – G-Code für grblHAL oder Estlcam"),
-                (Some("VERWALTEN"), Page::Werkzeuge, Icon::Tools, "Werkzeugliste", "Drehwerkzeuge mit Wendeschneidplatten (ISO) und Fräswerkzeuge"),
-                (None, Page::Einstellungen, Icon::Gear, "Einstellungen", "Aussehen, Drehmaschine, Fräse, Sicherung"),
+            let items: [(bool, Page, Icon, &str, &str); 5] = [
+                (false, Page::Skizze, Icon::Sketch, "Skizze", "Profil, Frästeil oder Werkzeugform zeichnen – danach „In CAM übernehmen“ oder als DXF speichern"),
+                (false, Page::Drehen, Icon::Rough, "Drehen", "Drehteile: Aufspannungen, Drehen, Stechen, Gewinde, Simulation, G-Code für grblHAL"),
+                (false, Page::Fraesen, Icon::Pocket, "Fräsen", "Frästeile: Konturen, Taschen, Bohrungen, Gravur – G-Code für grblHAL oder Estlcam"),
+                (true, Page::Werkzeuge, Icon::Tools, "Werkzeuge", "Drehwerkzeuge mit Wendeschneidplatten (ISO) und Fräswerkzeuge"),
+                (false, Page::Einstellungen, Icon::Gear, "Einstellungen", "Aussehen, Drehmaschine, Fräse, Sicherung"),
             ];
             for (group, page, icon, label, tip) in items {
-                if let Some(g) = group {
-                    if !self.nav_small {
-                        ui.add_space(6.0);
-                        ui.label(RichText::new(g).size(10.5).strong().color(MUTED.gamma_multiply(0.8)));
-                        ui.add_space(2.0);
-                    } else {
-                        ui.add_space(8.0);
-                    }
+                if group {
+                    ui.add_space(12.0);
                 }
                 let sel = self.page == page;
                 let sub = if page == Page::Skizze { sketch_kind } else { None };
-                if nav_item(ui, icon, label, sub, sel, self.nav_small, acc).on_hover_text(tip).clicked() {
+                if nav_item(ui, icon, label, sub, sel, acc).on_hover_text(tip).clicked() {
                     self.goto(page);
                 }
                 ui.add_space(3.0);
             }
             // unten: Hell/Dunkel und Leiste einklappen
             ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
+                ui.vertical_centered(|ui| {
+                    ui.label(RichText::new(format!("Version {}", env!("CARGO_PKG_VERSION"))).size(10.5).color(MUTED));
                     let light = theme::is_light();
-                    if sun_moon(ui, light).on_hover_text(if light { "Dunkle Ansicht" } else { "Helle Ansicht" }).clicked() {
+                    if sun_moon(ui, light).on_hover_text(if light { "Zur dunklen Ansicht wechseln" } else { "Zur hellen Ansicht wechseln" }).clicked() {
                         theme::set_light(!light);
                     }
-                    if !self.nav_small {
-                        let txt = "«";
-                        if pill_button(ui, txt, false, acc).on_hover_text("Leiste einklappen").clicked() {
-                            self.nav_small = true;
-                            save_nav(true);
-                        }
-                    }
                 });
-                if self.nav_small {
-                    if pill_button(ui, "»", false, acc).on_hover_text("Leiste ausklappen").clicked() {
-                        self.nav_small = false;
-                        save_nav(false);
-                    }
-                } else {
-                    ui.label(RichText::new(format!("Version {}", env!("CARGO_PKG_VERSION"))).size(10.5).color(MUTED));
-                }
             });
         });
     }
@@ -682,29 +642,24 @@ fn card_full(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
         });
 }
 
-fn nav_item(ui: &mut egui::Ui, icon: Icon, label: &str, sub: Option<&str>, sel: bool, small: bool, acc: Color32) -> egui::Response {
-    let h = if sub.is_some() && !small { 50.0 } else { 40.0 };
+fn nav_item(ui: &mut egui::Ui, icon: Icon, label: &str, sub: Option<&str>, sel: bool, acc: Color32) -> egui::Response {
+    let h = 58.0;
     let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), h), Sense::click());
     let rr = theme::rounding() + 2.0;
     if sel {
         ui.painter().rect_filled(r, rr, theme::accent_soft());
-        let bar = egui::Rect::from_min_size(r.left_top() + Vec2::new(0.0, 9.0), Vec2::new(3.0, h - 18.0));
+        let bar = egui::Rect::from_min_size(r.left_top() + Vec2::new(0.0, 12.0), Vec2::new(3.0, h - 24.0));
         ui.painter().rect_filled(bar, 2.0, acc);
     } else if resp.hovered() {
         ui.painter().rect_filled(r, rr, Color32::from_rgb(32, 35, 42));
     }
     let col = if sel { acc } else if resp.hovered() { TEXT } else { Color32::from_rgb(175, 181, 192) };
-    let ix = if small { r.center().x - 13.0 } else { r.left() + 12.0 };
-    let ir = egui::Rect::from_min_size(egui::pos2(ix, r.top() + 11.0), Vec2::new(26.0, 19.0));
+    let ir = egui::Rect::from_center_size(egui::pos2(r.center().x, r.top() + 21.0), Vec2::new(28.0, 21.0));
     icons::paint(ui.painter(), ir, icon, col);
-    if !small {
-        let tc = if sel { TEXT } else { col };
-        ui.painter().text(egui::pos2(r.left() + 48.0, r.top() + 20.5), egui::Align2::LEFT_CENTER, label, egui::FontId::proportional(14.5), tc);
-        if let Some(s) = sub {
-            ui.painter().text(egui::pos2(r.left() + 48.0, r.top() + 37.0), egui::Align2::LEFT_CENTER, format!("● {} offen", s), egui::FontId::proportional(11.0), acc);
-        }
-    } else if sub.is_some() {
-        ui.painter().circle_filled(r.right_top() + Vec2::new(-10.0, 10.0), 4.0, acc);
+    ui.painter().text(egui::pos2(r.center().x, r.bottom() - 7.0), egui::Align2::CENTER_BOTTOM, label, egui::FontId::proportional(12.0), if sel { TEXT } else { col });
+    if sub.is_some() {
+        // offene Skizze
+        ui.painter().circle_filled(r.right_top() + Vec2::new(-12.0, 11.0), 4.0, acc);
     }
     resp
 }
@@ -796,10 +751,11 @@ fn logo(p: &egui::Painter, r: egui::Rect, col: Color32) {
 
 /// Knopf Hell/Dunkel: Sonne bzw. Mond
 fn sun_moon(ui: &mut egui::Ui, light: bool) -> egui::Response {
-    let (r, resp) = ui.allocate_exact_size(Vec2::new(40.0, 32.0), Sense::click());
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(66.0, 48.0), Sense::click());
     let fill = if resp.hovered() { Color32::from_rgb(44, 48, 57) } else { CARD };
     ui.painter().rect(r, theme::rounding() + 4.0, fill, Stroke::new(1.0f32, CARD_LINE), egui::StrokeKind::Inside);
-    let c = r.center();
+    let c = egui::pos2(r.center().x, r.top() + 16.0);
+    ui.painter().text(egui::pos2(r.center().x, r.bottom() - 5.0), egui::Align2::CENTER_BOTTOM, if light { "Dunkel" } else { "Hell" }, egui::FontId::proportional(11.5), Color32::from_rgb(175, 181, 192));
     let col = Color32::from_rgb(200, 205, 214);
     if light {
         // Mond (zum Umschalten auf dunkel)

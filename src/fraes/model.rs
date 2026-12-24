@@ -704,6 +704,17 @@ impl PocketStrategy {
             PocketStrategy::Adaptiv => "Adaptiv (gleicher Eingriff)",
         }
     }
+    /// kurzer Name für schmale Felder
+    pub fn short(&self) -> &'static str {
+        match self {
+            PocketStrategy::Konturparallel => "Konturparallel",
+            PocketStrategy::Zeilen => "Zickzack",
+            PocketStrategy::ZeilenEinseitig => "Einseitig",
+            PocketStrategy::Wirbel => "Wirbelfräsen",
+            PocketStrategy::Spirale => "Spirale",
+            PocketStrategy::Adaptiv => "Adaptiv",
+        }
+    }
     pub fn help(&self) -> &'static str {
         match self {
             PocketStrategy::Konturparallel => "Bahnen parallel zur Kontur, von innen nach außen. Der Allrounder.",
@@ -766,6 +777,14 @@ impl Entry {
             Entry::Rampe => "Rampe",
             Entry::Helix => "Helix",
             Entry::Vorgebohrt => "vorgebohrt",
+        }
+    }
+    pub fn help(&self) -> &'static str {
+        match self {
+            Entry::Senkrecht => "Gerade nach unten mit dem Eintauchvorschub. Nur mit Fräsern, die über die Mitte schneiden.",
+            Entry::Rampe => "Schräg entlang der Bahn nach unten, danach bleibt der Fräser unten.",
+            Entry::Helix => "Im Kreis nach unten (Schraubenlinie). Schont den Fräser; wo kein Platz ist, wird eine Rampe gefahren.",
+            Entry::Vorgebohrt => "In ein vorhandenes Loch eintauchen: vorher in der Tasche bohren (mindestens so groß wie der Fräser) oder mit „Start“ die Stelle setzen.",
         }
     }
 }

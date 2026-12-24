@@ -1,0 +1,112 @@
+//! Gemeinsame Bausteine der schwebenden Felder (Drehen und Fräsen gleich).
+
+use crate::icons::Icon;
+use crate::theme;
+use egui::{Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
+
+pub const CARD: Color32 = Color32::from_rgb(35, 39, 47);
+pub const LINE: Color32 = Color32::from_rgb(48, 53, 63);
+pub const BTN: Color32 = Color32::from_rgb(27, 30, 36);
+pub const HOVER: Color32 = Color32::from_rgb(44, 48, 57);
+pub const TXT: Color32 = Color32::from_rgb(226, 230, 238);
+pub const MUTED: Color32 = Color32::from_rgb(150, 157, 170);
+
+pub fn card() -> egui::Frame {
+    egui::Frame::new()
+        .fill(CARD)
+        .stroke(Stroke::new(1.0f32, LINE))
+        .corner_radius(theme::rounding() + 2.0)
+        .inner_margin(egui::Margin::same(8))
+        .shadow(egui::Shadow { offset: [0, 4], blur: 14, spread: 0, color: Color32::from_black_alpha(70) })
+}
+
+/// Knopf mit Symbol und Text darunter
+pub fn fbtn(ui: &mut Ui, icon: Icon, label: &str, sel: bool, enabled: bool, size: Vec2) -> egui::Response {
+    let (r, resp) = ui.allocate_exact_size(size, if enabled { Sense::click() } else { Sense::hover() });
+    let p = ui.painter();
+    let (bg, fg, line) = if sel {
+        (theme::accent(), theme::ON_ACCENT, theme::accent())
+    } else if enabled && resp.hovered() {
+        (HOVER, TXT, theme::accent())
+    } else {
+        (BTN, if enabled { TXT } else { Color32::from_gray(95) }, LINE)
+    };
+    p.rect(r, theme::rounding(), bg, Stroke::new(1.0f32, line), egui::StrokeKind::Inside);
+    if label.is_empty() {
+        crate::icons::paint(p, Rect::from_center_size(r.center(), Vec2::new(24.0, 19.0)), icon, fg);
+    } else {
+        let ih = (size.y - 26.0).clamp(14.0, 24.0);
+        crate::icons::paint(p, Rect::from_center_size(Pos2::new(r.center().x, r.top() + 5.0 + ih / 2.0), Vec2::new(ih * 1.25, ih)), icon, fg);
+        p.text(Pos2::new(r.center().x, r.bottom() - 4.0), Align2::CENTER_BOTTOM, label, FontId::proportional(11.5), fg);
+    }
+    resp
+}
+
+/// Zahlenfeld fester Breite
+pub fn fld(ui: &mut Ui, w: egui::DragValue<'_>, hot: bool, tip: &str) -> egui::Response {
+    ui.scope(|ui| {
+        let v = ui.visuals_mut();
+        let line = if hot { Stroke::new(1.5f32, theme::accent()) } else { Stroke::new(1.0f32, LINE) };
+        v.widgets.inactive.bg_stroke = line;
+        v.widgets.inactive.weak_bg_fill = BTN;
+        v.widgets.hovered.weak_bg_fill = BTN;
+        v.widgets.hovered.bg_stroke = Stroke::new(1.5f32, theme::accent());
+        ui.add_sized([98.0, 25.0], w.update_while_editing(false))
+    })
+    .inner
+    .on_hover_text(tip)
+}
+
+pub fn lab(ui: &mut Ui, t: &str, tip: &str) {
+    ui.label(RichText::new(t).size(12.5).color(MUTED)).on_hover_text(tip);
+}
+
+/// Zahlenfeld, bei dem 0 als Wort erscheint („auto“, „ganz“, „aus“)
+pub fn dv0<'a>(v: &'a mut f64, zero: &'static str, unit: &'static str) -> egui::DragValue<'a> {
+    egui::DragValue::new(v)
+        .custom_formatter(move |n, d| if n <= 0.0 { zero.to_string() } else { format!("{}{}", egui::emath::format_with_decimals_in_range(n, d).replace('.', ","), unit) })
+        .custom_parser(|t| {
+            let t = t.trim().replace(',', ".");
+            let num: String = t.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+            if num.is_empty() {
+                Some(0.0)
+            } else {
+                num.parse().ok()
+            }
+        })
+        .max_decimals(3)
+}
+
+pub fn komma(v: f64, d: usize) -> String {
+    format!("{:.*}", d, v).replace('.', ",")
+}
+
+
+/// kleiner Knopf mit Symbol und Namen darunter (untere Leiste)
+pub fn sbtn(ui: &mut Ui, icon: Icon, label: &str, sel: bool, enabled: bool) -> egui::Response {
+    let w = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(10.5), TXT).size().x + 10.0;
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(w.max(42.0), 42.0), if enabled { Sense::click() } else { Sense::hover() });
+    let p = ui.painter();
+    let (bg, fg, line) = if sel {
+        (theme::accent(), theme::ON_ACCENT, theme::accent())
+    } else if enabled && resp.hovered() {
+        (HOVER, TXT, theme::accent())
+    } else {
+        (BTN, if enabled { TXT } else { Color32::from_gray(95) }, LINE)
+    };
+    p.rect(r, theme::rounding(), bg, Stroke::new(1.0f32, line), egui::StrokeKind::Inside);
+    crate::icons::paint(p, Rect::from_center_size(Pos2::new(r.center().x, r.top() + 14.0), Vec2::new(21.0, 17.0)), icon, fg);
+    p.text(Pos2::new(r.center().x, r.bottom() - 4.0), Align2::CENTER_BOTTOM, label, FontId::proportional(10.5), fg);
+    resp
+}
+
+/// Zahlenfeld mit deutschem Komma
+pub fn dvk<'a>(v: &'a mut f64) -> egui::DragValue<'a> {
+    egui::DragValue::new(v)
+        .custom_formatter(|n, d| egui::emath::format_with_decimals_in_range(n, d).replace('.', ","))
+        .custom_parser(|t| {
+            let t = t.trim().replace(',', ".").replace('−', "-");
+            let num: String = t.chars().take_while(|c| c.is_ascii_digit() || *c == '.' || *c == '-').collect();
+            num.parse().ok()
+        })
+}

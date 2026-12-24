@@ -4443,7 +4443,7 @@ impl App {
         if self.upd_later || self.upd_open || busy {
             return;
         }
-        egui::Area::new(egui::Id::new("upd_note")).order(egui::Order::Foreground).anchor(egui::Align2::CENTER_TOP, Vec2::new(0.0, 38.0)).show(ctx, |ui| {
+        egui::Area::new(egui::Id::new("upd_note")).order(egui::Order::Foreground).anchor(egui::Align2::CENTER_BOTTOM, Vec2::new(-90.0, -150.0)).show(ctx, |ui| {
             egui::Frame::new().fill(Color32::from_rgb(35, 39, 47)).stroke(Stroke::new(1.5f32, crate::theme::accent())).corner_radius(crate::theme::rounding() + 2.0).inner_margin(egui::Margin::symmetric(16, 10)).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Neue Chiply-Version verfügbar").strong().color(Color32::from_rgb(226, 230, 238)));

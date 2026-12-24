@@ -11,7 +11,8 @@ Teil laden, Bearbeitungen anklicken, Programm speichern. Chiply erzeugt aus STEP
 
 - **STEP laden:** Drehachse und Halbprofil werden erkannt. Auch DXF oder eine eigene bemaßte Skizze.
 - **Bearbeitungen:** Plandrehen, Schruppen und Schlichten außen/innen, Einstechen, Abstechen, Bohren, Gewinde außen/innen, Freistiche nach DIN 76.
-- **Schruppen mit dem Stechmeißel:** sticht die ganze Kontur bis aufs Aufmaß und fährt danach die Stufen ab.
+- **Schruppen** längs, plan oder konturparallel. Wo schon frei ist, wird nicht noch einmal gefahren.
+- **Schruppen mit dem Stechmeißel:** überlappend, mit Stegen oder als Stechdrehen, danach werden die Stufen abgefahren.
 - **Zustellung und Durchgänge** rechnen sich gegenseitig um.
 - **Zwei Aufspannungen**, Dreibackenfutter in der Zeichnung, Ausspannung per Ziehen.
 - **Werkzeuge maßstäblich** nach ISO-Bezeichnung (z. B. CNMG 120408) mit Schnittwerten je Werkstoff.
@@ -25,14 +26,17 @@ Teil laden, Bearbeitungen anklicken, Programm speichern. Chiply erzeugt aus STEP
 
 ## Fräsen
 
-- Konturen außen/innen mit Haltestegen, Taschen mit Inseln, Restecken räumen, Gravuren und Schriften, Fasen
-- Bohren, Kreistaschen, Gewindefräsen
-- 2D- und 3D-Ansicht, Simulation
-- Übergabe an Estlcam CNC mit einem Knopf (noch in Erprobung)
+![Fräsen: Tasche mit Inseln](docs/bilder/fraesen.png)
+
+- **Gleicher Aufbau wie beim Drehen:** links die Funktionen, oben rechts die Werkzeuge, unten rechts die Eigenschaften.
+- **Erst die Funktion, dann die Konturen:** z. B. „Bohren“ wählen und alle Löcher mit einem Rahmen aufziehen. Tiefe und Werte gelten für alle.
+- **Taschen** konturparallel, als Spirale, adaptiv (gleichbleibender Eingriff), im Zickzack, einseitig oder mit Wirbelfräsen. Inseln bleiben stehen, Restecken räumt ein kleinerer Fräser.
+- **Eintauchen** mit Helix, Rampe, senkrecht oder in ein vorgebohrtes Loch.
+- **Laufweg optimieren:** wenig Werkzeugwechsel, kurze Wege.
+- Ausschnitte mit Haltestegen, Bohren, Kreistaschen, Gewindefräsen, Gravuren, Fasen.
+- 2D- und 3D-Ansicht, Simulation, Übergabe an Estlcam CNC mit einem Knopf (noch in Erprobung).
 
 ![Fräsen in 3D](docs/bilder/fraesen_3d.png)
-
-Die Fräsen-Seite bekommt als Nächstes dieselbe neue Oberfläche wie das Drehen.
 
 ## Installieren
 

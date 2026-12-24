@@ -2,6 +2,33 @@
 
 CAM-Programm für die eigene CNC-Drehmaschine (grblHAL) und Fräse (grblHAL oder Estlcam als Sender).
 
+## Neu in Version 0.5 (24.12.2026)
+
+**Fräsen – Bedienung**
+
+* **Aufbau wie beim Drehen:** links die Funktionen, oben rechts die Werkzeuge, unten rechts die Eigenschaften, unten links Laden/Zeichnen/Kopieren, ganz unten die Reihenfolge.
+* **Mehrere Löcher auf einmal:** links „Bohren“ wählen, dann die Löcher anklicken oder mit einem Rahmen aufziehen. Alles gehört zu einer Bearbeitung. Nochmal klicken nimmt ein Loch wieder weg, „Gleich große dazu“ holt alle mit demselben Durchmesser. Fertig mit **Esc**. Später ändern: Bearbeitung wählen › „Auswahl ändern“.
+* Umgekehrt geht es auch: zuerst Konturen wählen (Strg+Klick oder Rahmen), dann die Funktion.
+* **Laufweg optimieren** (unten rechts): ordnet die Bearbeitungen mit wenig Werkzeugwechseln und kurzen Wegen. Bohren bleibt vor Gewinde, eine Tasche vor dem, was auf ihrem Grund liegt, Außenkonturen kommen zuletzt. Löcher und Linien innerhalb eines Schritts werden immer auf kurzem Weg angefahren, auch über mehrere Bohr-Schritte mit demselben Bohrer. Wer die Reihenfolge selbst bestimmen will: „Erweitert“ › „Reihenfolge wie angeklickt“.
+
+**Fräsen – Wege**
+
+* **Taschen:** Es wird nur einmal je Ebene ins volle Material eingetaucht. Danach bleibt der Fräser unten oder hebt kurz ab und senkt sich dort ab, wo schon frei ist.
+* **Neue Strategien:** *Spirale* (durchgehend nach außen, ohne Absatz) und *Adaptiv* (seitlich höchstens so viel Eingriff wie eingestellt, dafür tief; Vorgabe 20 % und höchstens 1,5 × Ø tief). Bei schwachen Maschinen die Zustellung kleiner wählen.
+* **Eintauchen „vorgebohrt“:** nimmt ein früher gebohrtes Loch in der Tasche oder die mit „Start“ gesetzte Stelle.
+* **Haltestege:** Hinter dem Steg taucht der Fräser schräg ein statt senkrecht.
+* **Wirbelfräsen:** Eintauchen auf dem ersten Kreis, Rückseiten der Kreise mit doppeltem Vorschub.
+* **Gewindefräsen:** keine Leerschnitte mehr als Vorgabe, zwischen den Durchgängen bleibt der Fräser im Loch.
+
+**Drehen**
+
+* **Stechmeißel** (Schruppen und Einstechen): hebt nur knapp über das Material, das dort noch steht, arbeitet der Reihe nach und lässt Stiche aus, wo nichts mehr zu holen ist.
+* **Vorgehen beim Schruppen mit dem Stechstahl:** *Mit Stegen* (volle Einstiche, Stege dazwischen gleich danach weg), *Überlappend* oder *Stechdrehen* (einstechen und seitlich fahren – nur mit Platte und Halter, die dafür freigegeben sind).
+* **Richtung beim Schruppen außen:** *Längs*, *Plan (quer)* für kurze, dicke Teile, *Konturparallel* für Guss- und Schmiedeteile.
+* Längsschruppen beginnt dort, wo noch Material steht.
+
+**Leiste:** Die Namen stehen jetzt immer bei den Symbolen.
+
 ## Neu in Chiply V4 (22.12.2026)
 
 * **Schruppen mit dem Stechmeißel:** Schruppen › Stechstahl. Sticht überlappend die ganze Kontur bis aufs Aufmaß und fährt danach die Stufen ab (seitlich höchstens „Seitlich max.“, voreingestellt 0,5 mm). Danach mit einem Drehmeißel schlichten. Beispiel: `Testdateien/drehteil_stechschruppen.dcam`.
@@ -117,7 +144,7 @@ Das Programm liest eine STEP-Datei ein, erkennt die Drehachse, erzeugt die Werkz
 
 ## Updates
 
-Chiply sucht beim Start auf GitHub nach einer neuen Version und meldet sie oben im Fenster. Installiert wird erst nach deiner Zustimmung; Projekte und Einstellungen bleiben erhalten. Abschalten: Einstellungen > Aussehen > Updates.
+Chiply sucht beim Start auf GitHub nach einer neuen Version und meldet sie im Fenster. Installiert wird erst nach deiner Zustimmung; Projekte und Einstellungen bleiben erhalten. Abschalten: Einstellungen > Aussehen > Updates.
 
 ## grblHAL einrichten (Drehmaschine)
 

@@ -1,0 +1,1093 @@
+//! Bedienoberfläche „Fräsen“: gleicher Aufbau wie beim Drehen – links die Funktionen, oben rechts die
+//! Werkzeuge, unten rechts die Eigenschaften, unten die Reihenfolge, dazwischen die Zeichnung.
+//! Arbeitsweise wie in Estlcam: erst die Funktion wählen, dann Konturen anklicken oder aufziehen.
+
+use super::*;
+use crate::fraes::laufweg;
+use crate::theme;
+use crate::uikit::*;
+use egui::{Align2, Area, FontId, Id, Order, Ui};
+
+/// Gruppe mit mehreren Funktionen (klappt neben der Spalte auf)
+#[derive(PartialEq, Clone, Copy, Debug)]
+pub(super) enum Fly {
+    Ausschnitt,
+    Loch,
+    Gewinde,
+}
+
+/// Funktion ist aktiv: Klicks in der Zeichnung nehmen Konturen dazu oder weg
+#[derive(PartialEq, Clone, Copy, Debug)]
+pub(super) struct Pick {
+    pub kind: OpKind,
+    /// Bearbeitung, zu der die Klicks gehören (None = der erste Klick legt sie an)
+    pub op: Option<usize>,
+}
+
+pub(super) struct MillUi {
+    fly: Option<Fly>,
+    pub pick: Option<Pick>,
+    clip: Option<Operation>,
+    act_tool: Option<u32>,
+    table_open: bool,
+    pub tool_win: bool,
+    pub adv: bool,
+    msg_open: bool,
+    pub tools_dirty: bool,
+    pub cursor: Option<P>,
+    /// zuletzt optimierter Laufweg (Text)
+    way: Option<String>,
+}
+
+impl Default for MillUi {
+    fn default() -> Self {
+        MillUi { fly: None, pick: None, clip: None, act_tool: None, table_open: true, tool_win: false, adv: false, msg_open: false, tools_dirty: false, cursor: None, way: None }
+    }
+}
+
+/// passt die Kontur zu dieser Bearbeitung?
+pub(super) fn fits(k: OpKind, c: &Contour) -> bool {
+    match k {
+        OpKind::Bohren | OpKind::Kreistasche | OpKind::GewindeInnen | OpKind::GewindeAussen => c.circle.is_some(),
+        OpKind::AufLinie => true,
+        _ => c.closed,
+    }
+}
+
+fn what(k: OpKind, n: usize) -> String {
+    let (one, many) = match k {
+        OpKind::Bohren | OpKind::Kreistasche | OpKind::GewindeInnen => ("Loch", "Löcher"),
+        OpKind::GewindeAussen => ("Zapfen", "Zapfen"),
+        OpKind::AufLinie => ("Linie", "Linien"),
+        _ => ("Kontur", "Konturen"),
+    };
+    format!("{} {}", n, if n == 1 { one } else { many })
+}
+
+impl App {
+    /// Freie Fläche zwischen den Feldern (für „Einpassen“): links neben oder unter der Werkzeugtabelle,
+    /// je nachdem, wo das Teil größer dargestellt wird
+    pub(super) fn free_rect(rect: Rect, bb: BBox) -> Rect {
+        if rect.width() < 760.0 || rect.height() < 420.0 {
+            return rect;
+        }
+        let a = Rect::from_min_max(rect.min + Vec2::new(112.0, 60.0), rect.max - Vec2::new(636.0, 70.0));
+        let b = Rect::from_min_max(rect.min + Vec2::new(112.0, 280.0), rect.max - Vec2::new(436.0, 70.0));
+        let scale = |r: Rect| (r.width() as f64 / (bb.max.x - bb.min.x).max(1.0)).min(r.height() as f64 / (bb.max.y - bb.min.y).max(1.0));
+        if a.width() > 100.0 && (b.width() < 100.0 || b.height() < 100.0 || scale(a) >= scale(b)) {
+            a
+        } else {
+            b
+        }
+    }
+
+    pub(super) fn overlays(&mut self, ctx: &egui::Context, rect: Rect) {
+        self.functions(ctx, rect);
+        self.tool_table(ctx, rect);
+        self.properties(ctx, rect);
+        self.edit_card(ctx, rect);
+        self.pick_banner(ctx, rect);
+        self.mill_windows(ctx, rect);
+        if self.mu.tools_dirty && !ctx.input(|i| i.pointer.any_down()) && !ctx.wants_keyboard_input() {
+            self.mu.tools_dirty = false;
+            if let Err(e) = save_tools(&self.project.tools) {
+                self.status = e;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------- Funktionen
+
+    fn functions(&mut self, ctx: &egui::Context, rect: Rect) {
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.mu.pick = None;
+            self.mu.fly = None;
+        }
+        #[derive(Clone, Copy, PartialEq)]
+        enum F {
+            Wahl,
+            Op(OpKind),
+            Fly(Fly),
+            Null,
+            Sim,
+        }
+        let list: [(F, Icon, &str, &str); 9] = [
+            (F::Wahl, Icon::Select, "Auswählen", "Konturen und Bearbeitungen anklicken. Strg+Klick wählt mehrere, Rahmen aufziehen wählt alles darin. Esc führt immer hierher zurück."),
+            (F::Fly(Fly::Ausschnitt), Icon::MillOut, "Ausschnitt", "Entlang einer Kontur ausschneiden – außen herum oder innen"),
+            (F::Op(OpKind::Tasche), Icon::Pocket, "Tasche", OpKind::Tasche.help()),
+            (F::Fly(Fly::Loch), Icon::DrillTop, "Bohren", "Löcher bohren oder als Kreistasche fräsen"),
+            (F::Op(OpKind::AufLinie), Icon::Engrave, "Gravur", OpKind::AufLinie.help()),
+            (F::Fly(Fly::Gewinde), Icon::ThreadMillIn, "Gewinde", "Gewinde fräsen – innen oder außen"),
+            (F::Op(OpKind::Fase), Icon::Chamfer, "Fase", OpKind::Fase.help()),
+            (F::Null, Icon::Zero, "Nullpunkt", "Werkstück-Nullpunkt X0 Y0 Z0 festlegen"),
+            (F::Sim, Icon::Play, "Vorschau", "Programm abspielen und den Abtrag ansehen"),
+        ];
+        let bh = ((rect.height() - 36.0) / list.len() as f32 - 5.0).clamp(36.0, 58.0);
+        let cur = self.mu.pick.map(|p| p.kind).or(self.sel_op.and_then(|i| self.project.ops.get(i)).map(|o| o.kind));
+        let is = |f: F| match f {
+            F::Wahl => cur.is_none() && self.mu.fly.is_none() && !self.zero_open,
+            F::Null => self.zero_open,
+            F::Sim => false,
+            F::Op(k) => cur == Some(k) && self.mu.fly.is_none(),
+            F::Fly(g) => self.mu.fly == Some(g) || self.mu.fly.is_none() && cur.map_or(false, |k| subs(g).iter().any(|s| s.2 == k)),
+        };
+        fn subs(g: Fly) -> Vec<(Icon, &'static str, OpKind)> {
+            match g {
+                Fly::Ausschnitt => vec![(Icon::MillOut, "Außen", OpKind::KonturAussen), (Icon::MillIn, "Innen", OpKind::KonturInnen)],
+                Fly::Loch => vec![(Icon::DrillTop, "Bohren", OpKind::Bohren), (Icon::CirclePocket, "Kreistasche", OpKind::Kreistasche)],
+                Fly::Gewinde => vec![(Icon::ThreadMillIn, "Innen", OpKind::GewindeInnen), (Icon::ThreadMillOut, "Außen", OpKind::GewindeAussen)],
+            }
+        }
+        let mut hit = None;
+        let mut fly_y = rect.top() + 10.0;
+        Area::new(Id::new("mill_fun")).order(Order::Middle).fixed_pos(rect.left_top() + Vec2::new(10.0, 10.0)).constrain(false).show(ctx, |ui| {
+            card().show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 5.0;
+                for (f, ic, name, tip) in list {
+                    let r = fbtn(ui, ic, name, is(f), true, Vec2::new(76.0, bh));
+                    if matches!(f, F::Fly(g) if self.mu.fly == Some(g)) {
+                        fly_y = r.rect.top() - 8.0;
+                    }
+                    if r.on_hover_text(tip).clicked() {
+                        hit = Some(f);
+                    }
+                }
+            });
+        });
+        if let Some(g) = self.mu.fly {
+            let mut go = None;
+            Area::new(Id::new("mill_fly")).order(Order::Middle).fixed_pos(Pos2::new(rect.left() + 112.0, fly_y)).constrain(false).show(ctx, |ui| {
+                card().show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 5.0;
+                    for (ic, name, k) in subs(g) {
+                        if fbtn(ui, ic, name, cur == Some(k), true, Vec2::new(82.0, bh)).on_hover_text(k.help()).clicked() {
+                            go = Some(k);
+                        }
+                    }
+                });
+            });
+            if let Some(k) = go {
+                self.start_kind(k);
+            }
+        }
+        if let Some(f) = hit {
+            let same = matches!(f, F::Fly(g) if self.mu.fly == Some(g));
+            self.mu.fly = None;
+            self.mu.pick = None;
+            match f {
+                F::Wahl => {
+                    self.sel_op = None;
+                    self.sel.clear();
+                }
+                F::Op(k) => self.start_kind(k),
+                F::Fly(g) if !same => self.mu.fly = Some(g),
+                F::Fly(_) => {}
+                F::Null => self.zero_open = !self.zero_open,
+                F::Sim => {
+                    self.sim_on = true;
+                    self.build_sim();
+                }
+            }
+        }
+    }
+
+    /// Funktion gewählt: mit passender Auswahl sofort anlegen, sonst auf Klicks warten
+    pub(super) fn start_kind(&mut self, k: OpKind) {
+        self.mu.fly = None;
+        self.mu.pick = None;
+        self.view.d3 = false;
+        let ok: BTreeSet<usize> = self.sel.iter().copied().filter(|&i| self.project.contours.get(i).map_or(false, |c| fits(k, c))).collect();
+        // Konturen der gerade gewählten Bearbeitung sind keine neue Auswahl
+        let from_op = self.sel_op.and_then(|i| self.project.ops.get(i)).map_or(false, |o| o.contours.iter().copied().collect::<BTreeSet<_>>() == self.sel);
+        if !ok.is_empty() && !from_op {
+            self.sel = ok;
+            self.add_op(k);
+            self.apply_act_tool();
+        } else {
+            self.sel.clear();
+            self.sel_op = None;
+            self.mu.pick = Some(Pick { kind: k, op: None });
+        }
+    }
+
+    /// in der Tabelle vorgewähltes Werkzeug für den neuen Schritt nehmen, wenn es passt
+    fn apply_act_tool(&mut self) {
+        let Some(t) = self.mu.act_tool.and_then(|id| self.project.tool(id)).cloned() else { return };
+        if let Some(o) = self.sel_op.and_then(|i| self.project.ops.get_mut(i)) {
+            if tool_ok(o.kind, &t) {
+                o.tool_id = t.id;
+            }
+        }
+        self.mu.act_tool = None;
+    }
+
+    /// Konturen zur aktiven Funktion dazunehmen (sind alle schon dabei: wegnehmen)
+    pub(super) fn pick_contours(&mut self, ids: &[usize]) {
+        let Some(pk) = self.mu.pick else { return };
+        let ids: Vec<usize> = ids.iter().copied().filter(|&i| self.project.contours.get(i).map_or(false, |c| fits(pk.kind, c))).collect();
+        if ids.is_empty() {
+            self.status = format!("Für „{}“ {} wählen", pk.kind.label(), if matches!(pk.kind, OpKind::Bohren | OpKind::Kreistasche | OpKind::GewindeInnen | OpKind::GewindeAussen) { "Kreise" } else { "geschlossene Konturen" });
+            return;
+        }
+        match pk.op.filter(|&i| i < self.project.ops.len()) {
+            None => {
+                self.sel = ids.into_iter().collect();
+                self.add_op(pk.kind);
+                self.apply_act_tool();
+                self.mu.pick = Some(Pick { kind: pk.kind, op: self.sel_op });
+            }
+            Some(oi) => {
+                let op = &mut self.project.ops[oi];
+                if ids.iter().all(|i| op.contours.contains(i)) {
+                    op.contours.retain(|i| !ids.contains(i));
+                } else {
+                    for i in ids {
+                        if !op.contours.contains(&i) {
+                            op.contours.push(i);
+                        }
+                    }
+                }
+                self.sel = op.contours.iter().copied().collect();
+                self.sel_op = Some(oi);
+            }
+        }
+    }
+
+    fn same_circles(&mut self, all: bool) {
+        let Some(pk) = self.mu.pick.or(self.sel_op.and_then(|i| self.project.ops.get(i).map(|o| Pick { kind: o.kind, op: Some(i) }))) else { return };
+        let have: Vec<usize> = pk.op.and_then(|i| self.project.ops.get(i)).map(|o| o.contours.clone()).unwrap_or_default();
+        let dias: Vec<f64> = have.iter().filter_map(|&i| self.project.contours[i].circle.map(|c| c.1)).collect();
+        let ids: Vec<usize> = self.project.contours.iter().enumerate().filter(|(i, c)| !have.contains(i) && fits(pk.kind, c) && (all || c.circle.map_or(false, |c| dias.iter().any(|d| (d - c.1).abs() < 0.005)))).map(|x| x.0).collect();
+        if ids.is_empty() {
+            self.status = "Keine weiteren passenden Konturen".into();
+            return;
+        }
+        let was = self.mu.pick;
+        self.mu.pick = Some(pk);
+        self.pick_contours(&ids);
+        if was.is_none() {
+            self.mu.pick = None;
+        }
+    }
+
+    fn pick_banner(&mut self, ctx: &egui::Context, rect: Rect) {
+        let Some(pk) = self.mu.pick else { return };
+        let n = pk.op.and_then(|i| self.project.ops.get(i)).map_or(0, |o| o.contours.len());
+        let circles = matches!(pk.kind, OpKind::Bohren | OpKind::Kreistasche | OpKind::GewindeInnen | OpKind::GewindeAussen);
+        let (mut same, mut all, mut done) = (false, false, false);
+        let x = if self.mu.fly.is_some() { 214.0 } else { 116.0 };
+        Area::new(Id::new("mill_pick")).order(Order::Middle).fixed_pos(rect.left_top() + Vec2::new(x, 12.0)).show(ctx, |ui| {
+            egui::Frame::new().fill(theme::accent()).corner_radius(theme::rounding()).inner_margin(egui::Margin::symmetric(14, 8)).show(ui, |ui| {
+                ui.set_max_width((rect.width() - 760.0).max(330.0));
+                let c = theme::ON_ACCENT;
+                let t = if n == 0 { format!("{}: {} anklicken oder mit einem Rahmen aufziehen", pk.kind.label(), if circles { "Löcher" } else { "Konturen" }) } else { format!("{}: {} – weitere anklicken oder aufziehen, nochmal klicken nimmt weg", pk.kind.label(), what(pk.kind, n)) };
+                ui.label(RichText::new(t).strong().color(c));
+                ui.horizontal(|ui| {
+                    let b = |ui: &mut Ui, t: &str| ui.add(egui::Button::new(RichText::new(t).color(c)).fill(Color32::from_black_alpha(40)).stroke(Stroke::NONE)).clicked();
+                    if circles && n > 0 {
+                        same = b(ui, "Gleich große dazu");
+                    }
+                    all = b(ui, if circles { "Alle Kreise" } else { "Alle" });
+                    done = b(ui, if n > 0 { "Fertig (Esc)" } else { "Abbrechen (Esc)" });
+                });
+            });
+        });
+        if same {
+            self.same_circles(false);
+        }
+        if all {
+            self.same_circles(true);
+        }
+        if done {
+            self.mu.pick = None;
+            self.mu.fly = None;
+        }
+    }
+
+    // ------------------------------------------------------------- Werkzeuge
+
+    fn tool_table(&mut self, ctx: &egui::Context, rect: Rect) {
+        let w = (rect.width() - 140.0).min(600.0);
+        if w < 420.0 {
+            return;
+        }
+        let k = w / 600.0;
+        let cx = [0.0, 30.0, 226.0, 290.0, 362.0, 430.0, 500.0, 570.0].map(|x: f32| x * k);
+        let used = self.sel_op.and_then(|i| self.project.ops.get(i)).map(|o| (o.tool_id, o.kind));
+        let mut assign = None;
+        let mut edit = None;
+        let mut list_page = false;
+        let mut dirty = false;
+        Area::new(Id::new("mill_tools")).order(Order::Middle).pivot(Align2::RIGHT_TOP).fixed_pos(rect.right_top() + Vec2::new(-10.0, 10.0)).constrain(false).show(ctx, |ui| {
+            card().show(ui, |ui| {
+                ui.set_width(w);
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let (h, hr) = ui.allocate_exact_size(Vec2::new(w, 22.0), Sense::click());
+                for (i, t) in ["Nr", "Werkzeug", "Ø", "Zustellung", "Vorschub", "Eintauchen", "Drehzahl"].iter().enumerate() {
+                    let right = i >= 2;
+                    let x = if right { cx[i + 1] - 6.0 } else { cx[i] + 6.0 };
+                    ui.painter().text(Pos2::new(h.left() + x, h.center().y), if right { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER }, t, FontId::proportional(11.5), MUTED);
+                }
+                let c = Pos2::new(h.right() - 14.0, h.center().y);
+                let d = if self.mu.table_open { -3.0 } else { 3.0 };
+                ui.painter().add(Shape::line(vec![c + Vec2::new(-5.0, -d), c + Vec2::new(0.0, d), c + Vec2::new(5.0, -d)], Stroke::new(1.6f32, MUTED)));
+                if hr.on_hover_text("Werkzeugtabelle auf- und zuklappen").clicked() {
+                    self.mu.table_open = !self.mu.table_open;
+                }
+                if !self.mu.table_open {
+                    return;
+                }
+                let maxh = (rect.height() - 500.0).clamp(112.0, 196.0);
+                egui::ScrollArea::vertical().id_salt("milltools").max_height(maxh).show(ui, |ui| {
+                    ui.set_width(w);
+                    for (ti, t) in self.project.tools.iter_mut().enumerate() {
+                        let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::click());
+                        let sel = used.map_or(self.mu.act_tool == Some(t.id), |u| u.0 == t.id);
+                        let p = ui.painter();
+                        if sel {
+                            let a = theme::accent();
+                            p.rect_filled(r, 5.0, Color32::from_rgba_unmultiplied(a.r(), a.g(), a.b(), 70));
+                        } else if resp.hovered() {
+                            p.rect_filled(r, 5.0, HOVER);
+                        }
+                        p.hline(r.x_range(), r.top(), Stroke::new(1.0f32, LINE));
+                        let y = r.center().y;
+                        p.text(Pos2::new(r.left() + 8.0, y), Align2::LEFT_CENTER, t.id, FontId::proportional(13.0), TXT);
+                        let col = self.project.ops.iter().find(|o| o.tool_id == t.id).map(|o| c32(o.kind.color())).unwrap_or(Color32::from_gray(110));
+                        p.rect_filled(Rect::from_center_size(Pos2::new(r.left() + cx[1] + 11.0, y), Vec2::splat(10.0)), 3.0, col);
+                        p.with_clip_rect(Rect::from_min_max(Pos2::new(r.left() + cx[1], r.top()), Pos2::new(r.left() + cx[2] - 2.0, r.bottom()))).text(Pos2::new(r.left() + cx[1] + 24.0, y), Align2::LEFT_CENTER, &t.name, FontId::proportional(13.0), TXT);
+                        p.text(Pos2::new(r.left() + cx[3] - 6.0, y), Align2::RIGHT_CENTER, komma(t.diameter, 2).trim_end_matches('0').trim_end_matches(','), FontId::proportional(12.5), MUTED);
+                        let mut cell = |ui: &mut Ui, i: usize, d: egui::DragValue<'_>, tip: &str| {
+                            let cr = Rect::from_min_max(Pos2::new(r.left() + cx[i], r.top() + 2.0), Pos2::new(r.left() + cx[i + 1] - 2.0, r.bottom() - 2.0));
+                            let mut c = ui.new_child(egui::UiBuilder::new().id_salt((ti, i)).max_rect(cr).layout(egui::Layout::right_to_left(egui::Align::Center)));
+                            let v = c.visuals_mut();
+                            v.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+                            v.widgets.inactive.bg_stroke = Stroke::NONE;
+                            c.spacing_mut().button_padding = Vec2::new(4.0, 2.0);
+                            dirty |= c.add(d.update_while_editing(false)).on_hover_text(tip).changed();
+                        };
+                        let drill = t.kind == ToolKind::Bohrer;
+                        if drill || t.kind == ToolKind::Gewindefraeser {
+                            ui.painter().text(Pos2::new(r.left() + cx[4] - 8.0, y), Align2::RIGHT_CENTER, "–", FontId::proportional(12.5), MUTED);
+                        } else {
+                            cell(ui, 3, dvk(&mut t.stepdown).speed(0.02).range(0.02..=100.0).max_decimals(2), "Zustellung in die Tiefe je Durchgang (mm)");
+                        }
+                        if drill {
+                            ui.painter().text(Pos2::new(r.left() + cx[5] - 8.0, y), Align2::RIGHT_CENTER, "–", FontId::proportional(12.5), MUTED);
+                        } else {
+                            cell(ui, 4, dvk(&mut t.feed).speed(5.0).range(1.0..=20000.0).max_decimals(0), "Vorschub (mm/min)");
+                        }
+                        cell(ui, 5, dvk(&mut t.plunge).speed(2.0).range(1.0..=20000.0).max_decimals(0), "Vorschub beim Eintauchen bzw. Bohren (mm/min)");
+                        cell(ui, 6, dvk(&mut t.rpm).speed(20.0).range(0.0..=100000.0).max_decimals(0), "Spindeldrehzahl (U/min)");
+                        let wr = Rect::from_center_size(Pos2::new(r.left() + cx[7] + 13.0, y), Vec2::splat(22.0));
+                        let wresp = ui.interact(wr, ui.id().with(("wrench", ti)), Sense::click());
+                        paint(ui.painter(), wr.shrink2(Vec2::new(2.0, 3.0)), Icon::Wrench, if wresp.hovered() { theme::accent() } else { MUTED });
+                        if wresp.on_hover_text("Werkzeug bearbeiten").clicked() {
+                            edit = Some(ti);
+                        }
+                        if resp.clicked() {
+                            assign = Some(t.id);
+                        }
+                        if resp.double_clicked() {
+                            edit = Some(ti);
+                        }
+                        resp.on_hover_text(format!("{} · {} Schneiden\nKlick: für den gewählten Schritt bzw. den nächsten neuen Schritt verwenden", t.kind.label(), t.flutes));
+                    }
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Zustellung in mm, Vorschub in mm/min").size(11.0).color(MUTED));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(egui::Button::new(RichText::new("+ Werkzeugliste").size(11.5).color(theme::accent())).frame(false)).on_hover_text("Werkzeuge anlegen, löschen und ordnen").clicked() {
+                            list_page = true;
+                        }
+                    });
+                });
+            });
+        });
+        self.mu.tools_dirty |= dirty;
+        if let Some(ti) = edit {
+            self.sel_tool = ti;
+            self.mu.tool_win = true;
+        }
+        if list_page {
+            self.tools_open = true;
+        }
+        if let Some(id) = assign {
+            self.mu.act_tool = Some(id);
+            if let (Some((_, kind)), Some(i)) = (used, self.sel_op) {
+                let t = self.project.tool(id).cloned();
+                if t.as_ref().map_or(false, |t| tool_ok(kind, t)) {
+                    self.project.ops[i].tool_id = id;
+                } else {
+                    self.status = format!("Dieses Werkzeug passt nicht zu „{}“", self.project.ops[i].name);
+                }
+                self.mu.act_tool = None;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------- Eigenschaften
+
+    fn properties(&mut self, ctx: &egui::Context, rect: Rect) {
+        Area::new(Id::new("mill_props")).order(Order::Middle).pivot(Align2::RIGHT_BOTTOM).fixed_pos(rect.right_bottom() - Vec2::new(10.0, 10.0)).constrain(false).show(ctx, |ui| {
+            ui.set_width(416.0);
+            let sel = self.sel_op.filter(|&i| i < self.project.ops.len());
+            card().show(ui, |ui| {
+                ui.set_width(398.0);
+                match sel {
+                    Some(i) => self.op_props(ui, i),
+                    None => self.part_props(ui),
+                }
+            });
+            if let Some(i) = self.sel_op.filter(|&i| i < self.project.ops.len()) {
+                ui.add_space(2.0);
+                card().show(ui, |ui| {
+                    ui.set_width(398.0);
+                    self.extras(ui, i);
+                });
+            }
+        });
+    }
+
+    /// Nichts gewählt: was ist in der Zeichnung, was ist angeklickt?
+    fn part_props(&mut self, ui: &mut Ui) {
+        let name = if self.project.source_name.is_empty() { "Neues Frästeil".to_string() } else { self.project.source_name.clone() };
+        ui.label(RichText::new(name).strong().size(15.0).color(TXT));
+        ui.add_space(3.0);
+        let n = self.project.contours.len();
+        if n == 0 {
+            ui.label(RichText::new("Links unten eine Zeichnung laden (DXF) oder selbst zeichnen.").color(MUTED));
+            return;
+        }
+        let mut bb = BBox::empty();
+        for c in &self.project.contours {
+            let b = c.bbox();
+            bb.add(b.min);
+            bb.add(b.max);
+        }
+        let holes = self.project.contours.iter().filter(|c| c.circle.is_some()).count();
+        ui.label(RichText::new(format!("{} × {} mm · {} Konturen, davon {} Kreise", komma(bb.max.x - bb.min.x, 1), komma(bb.max.y - bb.min.y, 1), n, holes)).size(12.5).color(MUTED));
+        ui.add_space(4.0);
+        if self.sel.is_empty() {
+            ui.label(RichText::new("Links eine Funktion wählen und dann die Konturen anklicken oder aufziehen.").size(13.0).color(TXT));
+        } else {
+            let t = if self.sel.len() == 1 { self.project.contours[*self.sel.iter().next().unwrap()].describe() } else { format!("{} Konturen gewählt", self.sel.len()) };
+            ui.label(RichText::new(t).size(13.0).color(theme::accent()));
+            ui.label(RichText::new("Links eine Funktion wählen – sie gilt für alle gewählten.").size(12.5).color(MUTED));
+        }
+        ui.horizontal(|ui| {
+            let b = |ui: &mut Ui, t: &str, tip: &str| ui.add(egui::Button::new(RichText::new(t).size(12.5)).fill(BTN).stroke(Stroke::new(1.0f32, LINE))).on_hover_text(tip).clicked();
+            if b(ui, "Alle", "Alle Konturen wählen (Strg+A)") {
+                self.sel = (0..n).collect();
+            }
+            if b(ui, "Alle Kreise", "Alle Kreise wählen") {
+                self.sel = self.project.contours.iter().enumerate().filter(|(_, c)| c.circle.is_some()).map(|x| x.0).collect();
+            }
+            if b(ui, "Äußere", "Alle äußeren geschlossenen Konturen") {
+                self.sel = self.project.contours.iter().enumerate().filter(|(_, c)| c.closed && c.depth % 2 == 0).map(|x| x.0).collect();
+            }
+            if b(ui, "Innere", "Alle Konturen, die in einer anderen liegen") {
+                self.sel = self.project.contours.iter().enumerate().filter(|(_, c)| c.depth % 2 == 1).map(|x| x.0).collect();
+            }
+            if !self.sel.is_empty() && self.sel.iter().any(|&i| self.project.contours[i].circle.is_some()) && b(ui, "Gleich große", "Alle Kreise mit demselben Durchmesser dazunehmen") {
+                let d: Vec<f64> = self.sel.iter().filter_map(|&i| self.project.contours[i].circle.map(|c| c.1)).collect();
+                for (i, c) in self.project.contours.iter().enumerate() {
+                    if c.circle.map_or(false, |c| d.iter().any(|d| (d - c.1).abs() < 0.005)) {
+                        self.sel.insert(i);
+                    }
+                }
+            }
+        });
+    }
+
+    fn op_props(&mut self, ui: &mut Ui, i: usize) {
+        let mut op = self.project.ops[i].clone();
+        let tool = self.project.tool(op.tool_id).cloned();
+        let (d, sd, fl) = tool.as_ref().map_or((6.0, 1.0, 10.0), |t| (t.diameter, t.stepdown, t.flute_len_eff()));
+        let mut close = false;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(&op.name).strong().size(15.0).color(TXT));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let (r, resp) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
+                let c = r.center();
+                let s = Stroke::new(1.6f32, if resp.hovered() { TXT } else { MUTED });
+                ui.painter().line_segment([c - Vec2::splat(4.0), c + Vec2::splat(4.0)], s);
+                ui.painter().line_segment([c + Vec2::new(-4.0, 4.0), c + Vec2::new(4.0, -4.0)], s);
+                close = resp.on_hover_text("Auswahl aufheben (Esc)").clicked();
+                if !op.enabled {
+                    ui.label(RichText::new("aus").size(12.0).color(MUTED));
+                }
+            });
+        });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(format!("für {}", what(op.kind, op.contours.len()))).size(13.0).color(theme::accent()));
+            let editing = self.mu.pick.map_or(false, |p| p.op == Some(i));
+            if ui.add(egui::Button::new(RichText::new(if editing { "Fertig" } else { "Auswahl ändern" }).size(12.0)).fill(if editing { theme::accent() } else { BTN }).stroke(Stroke::new(1.0f32, LINE))).on_hover_text("Konturen anklicken oder aufziehen: dazunehmen oder wegnehmen. Tiefe und alle Werte gelten für alle.").clicked() {
+                self.mu.pick = if editing { None } else { Some(Pick { kind: op.kind, op: Some(i) }) };
+                self.sel = op.contours.iter().copied().collect();
+                self.view.d3 = false;
+            }
+            if op.contours.iter().any(|&c| self.project.contours.get(c).map_or(false, |c| c.circle.is_some())) && ui.add(egui::Button::new(RichText::new("Gleich große dazu").size(12.0)).fill(BTN).stroke(Stroke::new(1.0f32, LINE))).on_hover_text("Alle Kreise mit demselben Durchmesser ebenfalls so bearbeiten").clicked() {
+                self.same_circles(false);
+                op.contours = self.project.ops[i].contours.clone();
+            }
+        });
+        ui.add_space(3.0);
+        let total = self.project.ops.len();
+        let mut nr = i as u32 + 1;
+        let mut info = String::new();
+        let combo = 98.0;
+        egui::Grid::new(("mprops", i, op.kind.label())).num_columns(4).spacing([10.0, 6.0]).min_col_width(74.0).show(ui, |ui| {
+            let nr_f = |ui: &mut Ui, nr: &mut u32| {
+                lab(ui, "Nr.", "Stelle in der Reihenfolge");
+                fld(ui, egui::DragValue::new(nr).speed(0.03).range(1..=total.max(1) as u32), false, "Stelle in der Reihenfolge (auch unten in der Leiste ziehbar)");
+            };
+            let surf = |ui: &mut Ui, op: &mut Operation| {
+                lab(ui, "Oberfläche Z", "Höhe, ab der gefräst wird");
+                fld(ui, dvk(&mut op.z_top).speed(0.05).range(-500.0..=500.0).max_decimals(3).suffix(" mm"), false, "Höhe der Fläche, auf der diese Bearbeitung beginnt. 0 = Werkstückoberfläche, z. B. −5 für ein Loch am Grund einer 5 mm tiefen Tasche.");
+            };
+            if op.kind == OpKind::Fase {
+                lab(ui, "Fasenbreite", "");
+                fld(ui, dvk(&mut op.chamfer).speed(0.02).range(0.01..=50.0).max_decimals(3).suffix(" mm"), true, "Breite der Fase an der Oberfläche");
+            } else {
+                lab(ui, if op.kind.is_thread() { "Länge" } else { "Tiefe" }, "ab Oberfläche");
+                fld(ui, dvk(&mut op.depth).speed(0.05).range(0.0..=500.0).max_decimals(3).suffix(" mm"), true, "Gesamte Tiefe ab der Oberfläche – gilt für alle gewählten Konturen");
+            }
+            nr_f(ui, &mut nr);
+            ui.end_row();
+            let entry = |ui: &mut Ui, op: &mut Operation, list: &[Entry]| {
+                lab(ui, "Eintauchen", "");
+                egui::ComboBox::from_id_salt("ment").selected_text(op.entry.label()).width(combo).show_ui(ui, |ui| {
+                    for e in list {
+                        ui.selectable_value(&mut op.entry, *e, e.label()).on_hover_text(e.help());
+                    }
+                }).response.on_hover_text(op.entry.help());
+                if op.entry == Entry::Senkrecht {
+                    ui.label("");
+                    ui.label("");
+                } else {
+                    lab(ui, "Winkel", "beim Eintauchen");
+                    fld(ui, dvk(&mut op.ramp_angle).speed(0.1).range(0.5..=45.0).max_decimals(1).suffix("°"), false, "Neigung beim Eintauchen. Alu und Stahl 2–3°, Holz und Kunststoff bis 10°.");
+                }
+                ui.end_row();
+            };
+            let step = |ui: &mut Ui, op: &mut Operation, auto: f64, tip: &str| {
+                lab(ui, "Zustellung", "je Durchgang");
+                let mut v = if op.stepdown > 0.0 { op.stepdown } else { auto };
+                if fld(ui, dvk(&mut v).speed(0.02).range(0.02..=200.0).max_decimals(3).suffix(" mm"), true, tip).changed() {
+                    op.stepdown = v;
+                }
+            };
+            let allow = |ui: &mut Ui, op: &mut Operation| {
+                lab(ui, "Aufmaß", "bleibt stehen");
+                fld(ui, dvk(&mut op.allowance).speed(0.01).range(-5.0..=20.0).max_decimals(3).suffix(" mm"), false, "Bleibt an der Wand stehen. Negativ = Kontur wird größer bzw. kleiner gefräst.");
+            };
+            let step_tip = "Tiefe je Durchgang. Kommt vom Werkzeug, hier nur für diesen Schritt änderbar.";
+            let n_of = |op: &Operation, auto: f64| ((op.depth / if op.stepdown > 0.0 { op.stepdown } else { auto }.max(0.01)) - 1e-6).ceil().max(1.0) as i64;
+            match op.kind {
+                OpKind::Tasche => {
+                    lab(ui, "Strategie", "wie geräumt wird");
+                    egui::ComboBox::from_id_salt("mstr").selected_text(op.strategy.short()).width(combo).show_ui(ui, |ui| {
+                        for s in PocketStrategy::ALL {
+                            ui.selectable_value(&mut op.strategy, s, s.label()).on_hover_text(s.help());
+                        }
+                    }).response.on_hover_text(op.strategy.help());
+                    match op.strategy {
+                        PocketStrategy::Adaptiv => {
+                            lab(ui, "Eingriff", "seitlich");
+                            fld(ui, dvk(&mut op.adapt_pct).speed(0.2).range(3.0..=60.0).max_decimals(0).suffix(" % Ø"), true, "So viel Material ist seitlich höchstens im Eingriff. Stahl 5–10 %, Alu 15–25 %, Holz bis 40 %.");
+                        }
+                        PocketStrategy::Wirbel => {
+                            lab(ui, "Je Kreis", "Vorschub je Wirbel");
+                            fld(ui, dvk(&mut op.troch_step).speed(0.2).range(1.0..=100.0).max_decimals(0).suffix(" % Ø"), true, "So weit rückt der Fräser je Kreis vor");
+                        }
+                        _ => {
+                            lab(ui, "Bahnabstand", "");
+                            fld(ui, dvk(&mut op.stepover_pct).speed(0.5).range(5.0..=95.0).max_decimals(0).suffix(" % Ø"), true, "Abstand der Bahnen in Prozent vom Fräserdurchmesser");
+                        }
+                    }
+                    ui.end_row();
+                    let auto = match op.strategy {
+                        PocketStrategy::Adaptiv => fl.min(1.5 * d).min(op.depth.max(0.1)),
+                        PocketStrategy::Wirbel => fl.min(op.depth.max(0.1)),
+                        _ => sd,
+                    };
+                    let deep = matches!(op.strategy, PocketStrategy::Adaptiv | PocketStrategy::Wirbel);
+                    step(ui, &mut op, auto, if deep { "Tiefe je Durchgang. Bei dieser Strategie darf es tief sein, weil seitlich wenig im Eingriff ist – für schwache Maschinen kleiner wählen." } else { step_tip });
+                    surf(ui, &mut op);
+                    ui.end_row();
+                    if op.rest_tool == 0 {
+                        entry(ui, &mut op, &[Entry::Helix, Entry::Rampe, Entry::Senkrecht, Entry::Vorgebohrt]);
+                    }
+                    allow(ui, &mut op);
+                    match op.strategy {
+                        PocketStrategy::Zeilen | PocketStrategy::ZeilenEinseitig => {
+                            lab(ui, "Räumwinkel", "Richtung der Zeilen");
+                            fld(ui, dvk(&mut op.line_angle).speed(0.5).range(-180.0..=180.0).max_decimals(1).suffix("°"), false, "0° = Zeilen entlang X");
+                        }
+                        PocketStrategy::Wirbel => {
+                            lab(ui, "Bahnbreite", "");
+                            let mut w = if op.troch_width > 0.0 { op.troch_width } else { d * 1.6 };
+                            if fld(ui, dvk(&mut w).speed(0.05).range(0.1..=200.0).max_decimals(2).suffix(" mm"), false, "Breite, die ein Wirbelgang ausräumt (größer als der Fräser)").changed() {
+                                op.troch_width = w;
+                            }
+                        }
+                        _ => {}
+                    }
+                    ui.end_row();
+                    let n = n_of(&op, auto);
+                    info = format!("{} {} zu {} mm", n, if n == 1 { "Ebene" } else { "Ebenen" }, komma(op.depth / n as f64, 2));
+                }
+                OpKind::KonturAussen | OpKind::KonturInnen => {
+                    let auto = if op.troch { fl.min(op.depth.max(0.1)) } else { sd };
+                    step(ui, &mut op, auto, step_tip);
+                    surf(ui, &mut op);
+                    ui.end_row();
+                    entry(ui, &mut op, &[Entry::Rampe, Entry::Senkrecht]);
+                    allow(ui, &mut op);
+                    if op.tabs {
+                        lab(ui, "Haltestege", "Anzahl");
+                        fld(ui, egui::DragValue::new(&mut op.tab_count).speed(0.03).range(1..=50), false, "Anzahl der Haltestege. Breite, Höhe und Form unter „Erweitert“.");
+                    }
+                    ui.end_row();
+                    let n = n_of(&op, auto);
+                    info = format!("{} {}{}", n, if n == 1 { "Durchgang" } else { "Durchgänge" }, if op.tabs { format!(" · Stege {} × {} mm", komma(op.tab_width, 1), komma(op.tab_height, 1)) } else { " · ohne Haltestege – Teil anders festhalten!".into() });
+                }
+                OpKind::AufLinie => {
+                    step(ui, &mut op, sd, step_tip);
+                    surf(ui, &mut op);
+                    ui.end_row();
+                }
+                OpKind::Bohren => {
+                    lab(ui, "Rückzug alle", "zum Entspanen");
+                    fld(ui, dv0(&mut op.peck, "aus", " mm").speed(0.05).range(0.0..=100.0), true, "Nach so viel Tiefe zum Entspanen ganz herausfahren. 0 = in einem Zug bohren.");
+                    surf(ui, &mut op);
+                    ui.end_row();
+                    lab(ui, "Verweilen", "am Grund");
+                    fld(ui, dv0(&mut op.dwell, "aus", " s").speed(0.05).range(0.0..=60.0), false, "Wartezeit am Grund der Bohrung");
+                    ui.end_row();
+                }
+                OpKind::Kreistasche => {
+                    step(ui, &mut op, sd, step_tip);
+                    surf(ui, &mut op);
+                    ui.end_row();
+                    entry(ui, &mut op, &[Entry::Helix, Entry::Senkrecht]);
+                    allow(ui, &mut op);
+                    lab(ui, "Bahnabstand", "");
+                    fld(ui, dvk(&mut op.stepover_pct).speed(0.5).range(5.0..=95.0).max_decimals(0).suffix(" % Ø"), false, "Abstand der Kreisbahnen in Prozent vom Fräserdurchmesser");
+                    ui.end_row();
+                }
+                OpKind::Fase => {
+                    lab(ui, "Spitze tiefer", "");
+                    fld(ui, dvk(&mut op.chamfer_extra).speed(0.02).range(0.0..=10.0).max_decimals(3).suffix(" mm"), false, "So weit steht die Spitze unter der Fase, damit die Kante sauber wird");
+                    surf(ui, &mut op);
+                    ui.end_row();
+                }
+                OpKind::GewindeInnen | OpKind::GewindeAussen => {
+                    let th = &mut op.thread;
+                    lab(ui, "Gewinde", "");
+                    let mut name = None;
+                    egui::ComboBox::from_id_salt("mthr").selected_text(th.standard.clone()).width(combo).height(360.0).show_ui(ui, |ui| {
+                        for t in thread::TABLE {
+                            if ui.selectable_label(th.standard == t.name, format!("{}  P {}", t.name, komma(t.pitch, 2))).clicked() {
+                                th.standard = t.name.to_string();
+                                th.major = t.major;
+                                th.pitch = t.pitch;
+                                th.angle = t.angle;
+                                name = Some(t.name);
+                            }
+                        }
+                    });
+                    lab(ui, "Durchgänge", "seitlich");
+                    fld(ui, egui::DragValue::new(&mut th.passes).speed(0.03).range(1..=20), true, "Anzahl der seitlichen Zustellungen");
+                    ui.end_row();
+                    lab(ui, "Korrektur", "+ tiefer");
+                    fld(ui, dvk(&mut th.correction).speed(0.002).range(-2.0..=2.0).max_decimals(3).suffix(" mm"), false, "Passt die Schraube zu streng: etwas ins Plus. Sitzt sie zu locker: ins Minus.");
+                    lab(ui, "Leerschnitte", "");
+                    fld(ui, egui::DragValue::new(&mut th.spring_passes).speed(0.03).range(0..=5), false, "Durchgänge ohne Zustellung am Ende. Machen das Gewinde maßhaltiger, kosten aber je einen vollen Durchgang.");
+                    ui.end_row();
+                    if let Some(n) = name {
+                        op.name = format!("{} {}", op.kind.label(), n);
+                    }
+                    surf(ui, &mut op);
+                    ui.end_row();
+                    if let Some(t) = &tool {
+                        let c = thread::calc(&op, t, op.kind == OpKind::GewindeInnen);
+                        info = if let Some(e) = c.errors.first() { format!("Achtung: {}", e) } else if op.kind == OpKind::GewindeInnen { format!("Kernloch Ø {} mm vorbohren", komma(c.core_drill, 2)) } else { format!("Zapfen Ø {} mm", komma(c.major, 2)) };
+                    }
+                }
+            }
+        });
+        ui.add_space(3.0);
+        if !info.is_empty() {
+            ui.label(RichText::new(&info).size(12.5).color(if info.starts_with("Achtung") || info.contains("ohne Haltestege") { Color32::from_rgb(240, 200, 80) } else { theme::accent() }));
+        }
+        ui.horizontal(|ui| {
+            if let Some(t) = &tool {
+                ui.label(RichText::new(format!("{} · {} U/min · {} mm/min", t.label(), komma(t.rpm, 0), komma(if op.kind == OpKind::Bohren { t.plunge } else { t.feed }, 0))).size(12.0).color(MUTED));
+            } else {
+                ui.label(RichText::new(format!("Werkzeug T{} fehlt – oben eines anklicken", op.tool_id)).size(12.5).color(Color32::from_rgb(255, 90, 90)));
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if op.stepdown > 0.0 && ui.add(egui::Button::new(RichText::new("⟲ Wert vom Werkzeug").size(12.0).color(theme::accent())).frame(false)).on_hover_text("Eigene Zustellung verwerfen").clicked() {
+                    op.stepdown = 0.0;
+                }
+            });
+        });
+        self.project.ops[i] = op;
+        if nr != i as u32 + 1 {
+            self.move_op(i, (nr as usize - 1).min(total - 1));
+        }
+        if close {
+            self.sel_op = None;
+            self.sel.clear();
+            self.mu.pick = None;
+        }
+    }
+
+    fn extras(&mut self, ui: &mut Ui, i: usize) {
+        let mut open = false;
+        let mut start = false;
+        let sz = Vec2::new(61.0, 48.0);
+        let op = &mut self.project.ops[i];
+        let k = op.kind;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.4;
+            let cont = matches!(k, OpKind::KonturAussen | OpKind::KonturInnen);
+            let wall = cont || matches!(k, OpKind::Tasche | OpKind::Kreistasche);
+            if fbtn(ui, Icon::Finish, "Schlichten", op.finish_pass && wall, wall, sz).on_hover_text("Zum Schluss die Wand in voller Tiefe mit einer eigenen Bahn schlichten (Zugabe unter „Erweitert“)").clicked() {
+                op.finish_pass = !op.finish_pass;
+            }
+            if fbtn(ui, Icon::Relief, "Haltestege", op.tabs && cont, cont, sz).on_hover_text("Stege, die das Teil bis zum Schluss festhalten").clicked() {
+                op.tabs = !op.tabs;
+            }
+            let ce = cont || k == OpKind::Tasche;
+            if fbtn(ui, Icon::Corner, "Ecken", op.corners && ce, ce, sz).on_hover_text("Innenecken ausräumen (Dogbone), damit eckige Gegenstücke hineinpassen").clicked() {
+                op.corners = !op.corners;
+            }
+            let tr = cont || k == OpKind::AufLinie;
+            if fbtn(ui, Icon::Gear, "Wirbeln", op.troch && tr, tr, sz).on_hover_text("Wirbelfräsen: breitere Nut aus kleinen Kreisen, volle Tiefe mit wenig Belastung").clicked() {
+                op.troch = !op.troch;
+            }
+            if fbtn(ui, Icon::Zero, "Start", op.start_pt.is_some(), k != OpKind::Bohren && !k.is_thread(), sz).on_hover_text("Startpunkt auf der Kontur setzen (nochmal = automatisch)").clicked() {
+                if op.start_pt.take().is_none() {
+                    start = true;
+                }
+            }
+            if fbtn(ui, Icon::Wrench, "Erweitert", false, true, sz).on_hover_text("Alle Einstellungen dieses Schritts").clicked() {
+                open = true;
+            }
+        });
+        if start {
+            self.pick_start = true;
+            self.mu.pick = None;
+            self.view.d3 = false;
+        }
+        if open {
+            self.mu.adv = true;
+        }
+    }
+
+    // ------------------------------------------------------------- unten links
+
+    fn edit_card(&mut self, ctx: &egui::Context, rect: Rect) {
+        let mut act = "";
+        let has = self.sel_op.map_or(false, |i| i < self.project.ops.len());
+        Area::new(Id::new("mill_edit")).order(Order::Middle).pivot(Align2::LEFT_BOTTOM).fixed_pos(rect.left_bottom() + Vec2::new(114.0, -10.0)).constrain(false).show(ctx, |ui| {
+            card().inner_margin(egui::Margin::same(6)).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let mut b = |ui: &mut Ui, ic: Icon, name: &str, id: &'static str, en: bool, sel: bool, tip: &str| {
+                        if sbtn(ui, ic, name, sel, en).on_hover_text(tip).clicked() {
+                            act = id;
+                        }
+                    };
+                    b(ui, Icon::Dxf, "Laden", "dxf", true, false, "DXF-Zeichnung laden – geht auch durch Hineinziehen. Maße in mm.");
+                    b(ui, Icon::Sketch, "Zeichnen", "sketch", true, false, "Frästeil selbst zeichnen oder die vorhandene Skizze bearbeiten");
+                    b(ui, Icon::Circle, "Kreis", "kreis", true, false, "Kreis mit Koordinaten einfügen, z. B. für eine Bohrung");
+                    b(ui, Icon::Rect, "Rechteck", "rechteck", true, false, "Rechteck mit Koordinaten einfügen");
+                    ui.separator();
+                    b(ui, Icon::Copy, "Kopieren", "copy", has, false, "Bearbeitung kopieren (Strg+C)");
+                    b(ui, Icon::Paste, "Einfügen", "paste", self.mu.clip.is_some(), false, "Bearbeitung einfügen (Strg+V). Sind Konturen gewählt, gilt sie für diese.");
+                    b(ui, Icon::Trash, "Löschen", "del", has, false, "Bearbeitung löschen (Entf)");
+                    ui.separator();
+                    b(ui, Icon::Fit, "Einpassen", "fit", true, false, "Zeichnung einpassen (F)");
+                    b(ui, Icon::Width, "Breite", "width", true, self.show_width, "Bahnen in voller Fräserbreite zeigen");
+                    b(ui, Icon::Cube, "3D", "3d", true, self.view.d3, "Räumliche Ansicht ein/aus");
+                });
+            });
+        });
+        if !ctx.wants_keyboard_input() {
+            ctx.input(|i| {
+                for e in &i.events {
+                    match e {
+                        egui::Event::Copy if has => act = "copy",
+                        egui::Event::Paste(_) => act = "paste",
+                        egui::Event::Key { key: egui::Key::V, pressed: true, modifiers, .. } if modifiers.command => act = "paste",
+                        _ => {}
+                    }
+                }
+            });
+        }
+        match act {
+            "dxf" => self.open_dxf_dialog(),
+            "sketch" => self.sketch_req = true,
+            "kreis" => self.dialog = Some(Dialog::Kreis { x: 0.0, y: 0.0, d: 10.0 }),
+            "rechteck" => self.dialog = Some(Dialog::Rechteck { x: 0.0, y: 0.0, w: 50.0, h: 30.0 }),
+            "copy" => {
+                if let Some(o) = self.sel_op.and_then(|i| self.project.ops.get(i)) {
+                    self.status = format!("„{}“ kopiert – Konturen wählen und einfügen, dann gelten dieselben Einstellungen", o.name);
+                    self.mu.clip = Some(o.clone());
+                }
+            }
+            "paste" => {
+                if let Some(mut o) = self.mu.clip.clone() {
+                    let ids: Vec<usize> = self.sel.iter().copied().filter(|&i| self.project.contours.get(i).map_or(false, |c| fits(o.kind, c))).collect();
+                    if !ids.is_empty() {
+                        o.contours = ids;
+                    }
+                    if self.project.ops.iter().any(|x| x.name == o.name) {
+                        o.name = format!("{} (Kopie)", o.name.trim_end_matches(" (Kopie)"));
+                    }
+                    let at = self.sel_op.map(|i| i + 1).unwrap_or(self.project.ops.len()).min(self.project.ops.len());
+                    self.project.ops.insert(at, o);
+                    self.sel_op = Some(at);
+                    self.mu.pick = None;
+                }
+            }
+            "del" => {
+                if let Some(i) = self.sel_op {
+                    self.op_action(i, 0);
+                    self.mu.pick = None;
+                }
+            }
+            "fit" => self.view.fitted = false,
+            "width" => self.show_width = !self.show_width,
+            "3d" => self.view.d3 = !self.view.d3,
+            _ => {}
+        }
+    }
+
+    // ------------------------------------------------------------- Reihenfolge
+
+    /// Bearbeitung an Stelle `to` (Index nach dem Verschieben) bringen
+    fn move_op(&mut self, from: usize, to: usize) {
+        let ops = &mut self.project.ops;
+        if from >= ops.len() || to >= ops.len() || from == to {
+            return;
+        }
+        let o = ops.remove(from);
+        ops.insert(to, o);
+        self.sel_op = Some(to);
+        self.mu.pick = None;
+        self.mu.way = None;
+    }
+
+    /// Eilgang in mm und Zahl der Werkzeuge der jetzigen Reihenfolge
+    fn way_of(p: &Project) -> (f64, usize) {
+        let g = cam::generate(p);
+        let (segs, _, _) = cam::preview(&g.moves, P3::new(0.0, 0.0, p.settings.safe_z));
+        (segs.iter().filter(|s| s.rapid).map(|s| s.a.xy().dist(s.b.xy())).sum(), laufweg::tool_changes(&p.ops))
+    }
+
+    /// Reihenfolge der Bearbeitungen mit wenig Werkzeugwechseln und kurzen Wegen
+    pub(super) fn optimize_way(&mut self) {
+        let (w0, t0) = Self::way_of(&self.project);
+        for o in self.project.ops.iter_mut() {
+            o.keep_order = false;
+        }
+        let ord = laufweg::order_ops(&self.project);
+        let mut p2 = self.project.clone();
+        p2.ops = ord.iter().map(|&i| self.project.ops[i].clone()).collect();
+        let (w1, t1) = Self::way_of(&p2);
+        if (t1, w1) < (t0, w0 - 0.5) {
+            let sel = self.sel_op;
+            self.project.ops = p2.ops;
+            self.sel_op = sel.and_then(|s| ord.iter().position(|&i| i == s));
+            self.mu.pick = None;
+            self.mu.way = Some(format!("Laufweg {} → {} mm, Werkzeuge einspannen {} → {}", komma(w0, 0), komma(w1, 0), t0, t1));
+        } else {
+            self.mu.way = Some(format!("Laufweg ist schon kurz: {} mm Eilgang, {} Werkzeuge", komma(w0, 0), t0));
+        }
+        self.status = self.mu.way.clone().unwrap_or_default();
+    }
+
+    pub(super) fn sequence_bar(&mut self, ui: &mut Ui) {
+        let mut act: Option<(usize, &'static str)> = None;
+        let mut mv: Option<(usize, usize)> = None;
+        let mut opt = false;
+        let (nerr, nwarn) = self.prog.as_ref().map_or((0, 0), |p| (p.errors.len(), p.warnings.len()));
+        ui.horizontal(|ui| {
+            ui.set_height(34.0);
+            ui.label(RichText::new("Reihenfolge").size(12.5).color(MUTED)).on_hover_text("Bearbeitungen der Reihe nach. Ziehen ändert die Reihenfolge, Rechtsklick öffnet das Menü.");
+            let w = (ui.available_width() - 470.0).max(120.0);
+            egui::ScrollArea::horizontal().id_salt("mseq").max_width(w).auto_shrink([false, true]).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
+                if ui.rect_contains_pointer(ui.clip_rect()) {
+                    let d = ui.input(|i| i.smooth_scroll_delta.y);
+                    if d != 0.0 {
+                        ui.scroll_with_delta(Vec2::new(d, 0.0));
+                    }
+                }
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 7.0;
+                    for (i, op) in self.project.ops.iter().enumerate() {
+                        let sel = self.sel_op == Some(i);
+                        let col = if !op.enabled { Color32::from_gray(105) } else if sel { theme::ON_ACCENT } else { TXT };
+                        let g = ui.painter().layout_no_wrap(format!("{} · {}  T{}", i + 1, op.name, op.tool_id), FontId::proportional(13.0), col);
+                        let (r, resp) = ui.allocate_exact_size(Vec2::new(g.size().x + 34.0, 28.0), Sense::click_and_drag());
+                        let p = ui.painter();
+                        p.rect(r, theme::rounding(), if sel { theme::accent() } else if resp.hovered() { HOVER } else { BTN }, Stroke::new(1.0f32, if sel { theme::accent() } else { LINE }), egui::StrokeKind::Inside);
+                        p.rect_filled(Rect::from_center_size(Pos2::new(r.left() + 14.0, r.center().y), Vec2::splat(9.0)), 3.0, if op.enabled { c32(op.kind.color()) } else { Color32::from_gray(90) });
+                        let gp = Pos2::new(r.left() + 25.0, r.center().y - g.size().y / 2.0);
+                        let gw = g.size().x;
+                        p.galley(gp, g, col);
+                        if !op.enabled {
+                            p.hline(gp.x..=gp.x + gw, r.center().y, Stroke::new(1.0f32, col));
+                        }
+                        resp.dnd_set_drag_payload(i);
+                        if resp.dragged() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                        }
+                        let left = ui.input(|x| x.pointer.hover_pos().or(x.pointer.interact_pos()).map_or(true, |q| q.x < r.center().x));
+                        if resp.dnd_hover_payload::<usize>().map_or(false, |s| *s != i) {
+                            ui.painter().vline(if left { r.left() - 4.0 } else { r.right() + 3.0 }, r.y_range(), Stroke::new(3.0f32, theme::accent()));
+                        }
+                        if let Some(s) = resp.dnd_release_payload::<usize>() {
+                            let d = if left { i } else { i + 1 };
+                            mv = Some((*s, if d > *s { d - 1 } else { d }));
+                        }
+                        if resp.clicked() {
+                            act = Some((i, "select"));
+                        }
+                        if resp.double_clicked() {
+                            act = Some((i, "open"));
+                        }
+                        let en = op.enabled;
+                        resp.context_menu(|ui| {
+                            for (id, t) in [("open", "Alle Einstellungen…"), ("dup", "Duplizieren"), ("toggle", if en { "Überspringen" } else { "Wieder ausführen" }), ("del", "Löschen")] {
+                                if ui.button(t).clicked() {
+                                    act = Some((i, id));
+                                    ui.close();
+                                }
+                            }
+                        });
+                    }
+                    if self.project.ops.is_empty() {
+                        ui.label(RichText::new("noch leer – links eine Funktion wählen").size(12.5).italics().color(MUTED));
+                    }
+                });
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let o = self.project.zero_xyz().0;
+                let pos = self.mu.cursor.filter(|_| !self.view.d3).map(|c| format!("X {}  Y {}", komma(c.x - o.x, 2), komma(c.y - o.y, 2))).unwrap_or_default();
+                ui.allocate_ui_with_layout(Vec2::new(138.0, 20.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.set_min_width(138.0);
+                    ui.label(RichText::new(pos).monospace().size(11.5).color(MUTED));
+                });
+                if let Some(p) = &self.prog {
+                    let t = p.time_min;
+                    ui.label(RichText::new(format!("{}:{:02} min", t.floor() as i64, ((t - t.floor()) * 60.0) as i64)).size(12.5).color(MUTED)).on_hover_text("geschätzte Laufzeit");
+                }
+                if nerr + nwarn > 0 {
+                    let (t, c) = if nerr > 0 { (format!("⛔ {} Fehler", nerr), Color32::from_rgb(255, 90, 90)) } else { (format!("⚠ {} {}", nwarn, if nwarn == 1 { "Hinweis" } else { "Hinweise" }), Color32::from_rgb(240, 200, 80)) };
+                    if ui.add(egui::Button::new(RichText::new(t).size(12.5).color(c)).fill(BTN).stroke(Stroke::new(1.0f32, LINE))).clicked() {
+                        self.mu.msg_open = !self.mu.msg_open;
+                    }
+                }
+                if !self.project.ops.is_empty() && ui.add(egui::Button::new(RichText::new("Laufweg optimieren").size(12.5).color(theme::accent())).fill(BTN).stroke(Stroke::new(1.0f32, LINE))).on_hover_text(self.mu.way.clone().unwrap_or("Ordnet die Bearbeitungen so, dass wenig Werkzeugwechsel und kurze Wege entstehen. Bohren bleibt vor Gewinde, Außenkonturen bleiben zuletzt. Die Löcher innerhalb eines Schritts werden immer auf kurzem Weg angefahren.".into())).clicked() {
+                    opt = true;
+                }
+            });
+        });
+        if opt {
+            self.optimize_way();
+        }
+        if let Some((s, d)) = mv {
+            self.move_op(s, d.min(self.project.ops.len().saturating_sub(1)));
+        }
+        if let Some((i, a)) = act {
+            self.mu.pick = None;
+            self.mu.fly = None;
+            match a {
+                "del" => self.op_action(i, 0),
+                "toggle" => self.project.ops[i].enabled = !self.project.ops[i].enabled,
+                "dup" => {
+                    let mut o = self.project.ops[i].clone();
+                    o.name = format!("{} (Kopie)", o.name.trim_end_matches(" (Kopie)"));
+                    self.project.ops.insert(i + 1, o);
+                    self.sel_op = Some(i + 1);
+                }
+                _ => {
+                    self.sel_op = Some(i);
+                    self.sel = self.project.ops[i].contours.iter().copied().collect();
+                    if a == "open" {
+                        self.mu.adv = true;
+                    }
+                }
+            }
+        }
+    }
+
+    fn mill_windows(&mut self, ctx: &egui::Context, rect: Rect) {
+        if self.mu.msg_open {
+            let mut open = true;
+            egui::Window::new("Hinweise").id(Id::new("mill_msgs")).open(&mut open).collapsible(false).default_width(420.0).pivot(Align2::RIGHT_BOTTOM).default_pos(rect.right_bottom() - Vec2::new(440.0, 10.0)).show(ctx, |ui| {
+                egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                    if let Some(p) = &self.prog {
+                        for (err, m) in p.errors.iter().map(|m| (true, m)).chain(p.warnings.iter().map(|m| (false, m))) {
+                            ui.horizontal_top(|ui| {
+                                ui.label(RichText::new(if err { "⛔" } else { "⚠" }).color(if err { Color32::from_rgb(255, 90, 90) } else { Color32::from_rgb(240, 200, 80) }));
+                                ui.label(RichText::new(m).size(13.0));
+                            });
+                            ui.add_space(4.0);
+                        }
+                    }
+                });
+            });
+            self.mu.msg_open = open;
+        }
+        if self.mu.adv {
+            let mut open = self.sel_op.map_or(false, |i| i < self.project.ops.len());
+            if open {
+                egui::Window::new("Alle Einstellungen").id(Id::new("mill_adv")).open(&mut open).default_width(360.0).default_pos(rect.left_top() + Vec2::new(200.0, 60.0)).show(ctx, |ui| {
+                    egui::ScrollArea::vertical().max_height(rect.height() - 160.0).show(ui, |ui| self.op_editor(ui));
+                });
+            }
+            self.mu.adv = open;
+        }
+        if self.mu.tool_win {
+            let mut open = self.sel_tool < self.project.tools.len();
+            if open {
+                let before = serde_json::to_string(&self.project.tools[self.sel_tool]).unwrap_or_default();
+                let old = self.project.tools[self.sel_tool].id;
+                egui::Window::new("Werkzeug bearbeiten").id(Id::new("mill_tool")).open(&mut open).default_width(720.0).default_pos(rect.left_top() + Vec2::new(200.0, 50.0)).show(ctx, |ui| {
+                    egui::ScrollArea::vertical().max_height(rect.height() - 140.0).show(ui, |ui| self.tool_editor(ui));
+                });
+                if let Some(t) = self.project.tools.get(self.sel_tool) {
+                    let new = t.id;
+                    if serde_json::to_string(t).unwrap_or_default() != before {
+                        self.mu.tools_dirty = true;
+                    }
+                    if new != old {
+                        for o in self.project.ops.iter_mut().filter(|o| o.tool_id == old) {
+                            o.tool_id = new;
+                        }
+                    }
+                }
+            }
+            self.mu.tool_win = open;
+        }
+    }
+}
+
+/// passt das Werkzeug zu dieser Bearbeitung?
+fn tool_ok(k: OpKind, t: &Tool) -> bool {
+    match k {
+        OpKind::Bohren => t.kind == ToolKind::Bohrer || t.kind.is_endmill(),
+        OpKind::GewindeInnen | OpKind::GewindeAussen => t.kind == ToolKind::Gewindefraeser,
+        OpKind::Fase => t.kind.is_vbit() || t.kind == ToolKind::Bohrer,
+        OpKind::AufLinie => t.kind != ToolKind::Gewindefraeser,
+        _ => t.kind.is_endmill(),
+    }
+}

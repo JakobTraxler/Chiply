@@ -4,14 +4,8 @@
 use super::*;
 use crate::icons::Icon;
 use crate::theme;
+use crate::uikit::*;
 use egui::{Align2, Area, FontId, Id, Order, Ui};
-
-const CARD: Color32 = Color32::from_rgb(35, 39, 47);
-const LINE: Color32 = Color32::from_rgb(48, 53, 63);
-const BTN: Color32 = Color32::from_rgb(27, 30, 36);
-const HOVER: Color32 = Color32::from_rgb(44, 48, 57);
-const TXT: Color32 = Color32::from_rgb(226, 230, 238);
-const MUTED: Color32 = Color32::from_rgb(150, 157, 170);
 
 /// Funktionen der linken Spalte
 #[derive(PartialEq, Clone, Copy, Debug)]
@@ -73,76 +67,6 @@ fn fun_of(k: LOpKind) -> Fun {
         LOpKind::Bohren => Fun::Bohren,
         LOpKind::Pause => Fun::Auswahl,
     }
-}
-
-fn card() -> egui::Frame {
-    egui::Frame::new()
-        .fill(CARD)
-        .stroke(Stroke::new(1.0f32, LINE))
-        .corner_radius(theme::rounding() + 2.0)
-        .inner_margin(egui::Margin::same(8))
-        .shadow(egui::Shadow { offset: [0, 4], blur: 14, spread: 0, color: Color32::from_black_alpha(70) })
-}
-
-/// Knopf mit Symbol und Text darunter
-fn fbtn(ui: &mut Ui, icon: Icon, label: &str, sel: bool, enabled: bool, size: Vec2) -> egui::Response {
-    let (r, resp) = ui.allocate_exact_size(size, if enabled { Sense::click() } else { Sense::hover() });
-    let p = ui.painter();
-    let (bg, fg, line) = if sel {
-        (theme::accent(), theme::ON_ACCENT, theme::accent())
-    } else if enabled && resp.hovered() {
-        (HOVER, TXT, theme::accent())
-    } else {
-        (BTN, if enabled { TXT } else { Color32::from_gray(95) }, LINE)
-    };
-    p.rect(r, theme::rounding(), bg, Stroke::new(1.0f32, line), egui::StrokeKind::Inside);
-    if label.is_empty() {
-        crate::icons::paint(p, Rect::from_center_size(r.center(), Vec2::new(24.0, 19.0)), icon, fg);
-    } else {
-        let ih = (size.y - 26.0).clamp(14.0, 24.0);
-        crate::icons::paint(p, Rect::from_center_size(Pos2::new(r.center().x, r.top() + 5.0 + ih / 2.0), Vec2::new(ih * 1.25, ih)), icon, fg);
-        p.text(Pos2::new(r.center().x, r.bottom() - 4.0), Align2::CENTER_BOTTOM, label, FontId::proportional(11.5), fg);
-    }
-    resp
-}
-
-/// Zahlenfeld fester Breite
-fn fld(ui: &mut Ui, w: egui::DragValue<'_>, hot: bool, tip: &str) -> egui::Response {
-    ui.scope(|ui| {
-        let v = ui.visuals_mut();
-        let line = if hot { Stroke::new(1.5f32, theme::accent()) } else { Stroke::new(1.0f32, LINE) };
-        v.widgets.inactive.bg_stroke = line;
-        v.widgets.inactive.weak_bg_fill = BTN;
-        v.widgets.hovered.weak_bg_fill = BTN;
-        v.widgets.hovered.bg_stroke = Stroke::new(1.5f32, theme::accent());
-        ui.add_sized([98.0, 25.0], w.update_while_editing(false))
-    })
-    .inner
-    .on_hover_text(tip)
-}
-
-fn lab(ui: &mut Ui, t: &str, tip: &str) {
-    ui.label(RichText::new(t).size(12.5).color(MUTED)).on_hover_text(tip);
-}
-
-/// Zahlenfeld, bei dem 0 als Wort erscheint („auto“, „ganz“, „aus“)
-fn dv0<'a>(v: &'a mut f64, zero: &'static str, unit: &'static str) -> egui::DragValue<'a> {
-    egui::DragValue::new(v)
-        .custom_formatter(move |n, d| if n <= 0.0 { zero.to_string() } else { format!("{}{}", egui::emath::format_with_decimals_in_range(n, d).replace('.', ","), unit) })
-        .custom_parser(|t| {
-            let t = t.trim().replace(',', ".");
-            let num: String = t.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
-            if num.is_empty() {
-                Some(0.0)
-            } else {
-                num.parse().ok()
-            }
-        })
-        .max_decimals(3)
-}
-
-fn komma(v: f64, d: usize) -> String {
-    format!("{:.*}", d, v).replace('.', ",")
 }
 
 /// auf 3 Stellen aufrunden, damit die Anzahl der Durchgänge beim Zurückrechnen stimmt
@@ -708,12 +632,28 @@ impl App {
             match op.kind {
                 _ if stech => {
                     let w = tool.as_ref().map_or(2.0, |t| t.width);
-                    lab(ui, "Abstand", "der Einstiche");
-                    let mut s = if op.stech_step > 0.0 { op.stech_step } else { w * 0.75 };
-                    if fld(ui, dv(&mut s).speed(0.02).range(0.1..=(w * 0.95).max(0.2)).max_decimals(2).suffix(" mm"), true, "So weit versetzt er von Einstich zu Einstich. Üblich sind 70–80 % der Plattenbreite.").changed() {
-                        op.stech_step = s;
+                    lab(ui, "Vorgehen", "wie gestochen wird");
+                    let st0 = op.stech_strategy;
+                    egui::ComboBox::from_id_salt("stst").selected_text(op.stech_strategy.label()).width(98.0).show_ui(ui, |ui| {
+                        for s in StechStrategy::ALL {
+                            ui.selectable_value(&mut op.stech_strategy, s, s.label()).on_hover_text(s.hint());
+                        }
+                    }).response.on_hover_text(op.stech_strategy.hint());
+                    if op.stech_strategy != st0 {
+                        op.stech_step = 0.0;
                     }
                     nr_field(ui, &mut nr);
+                    ui.end_row();
+                    let (name, auto, lo, hi, tip) = match op.stech_strategy {
+                        StechStrategy::Stege => ("Abstand", w * 1.7, w * 1.1, w * 1.8, "So weit versetzt er von Einstich zu Einstich. Dazwischen bleibt ein Steg stehen, der schmaler als die Platte ist und gleich danach wegkommt."),
+                        StechStrategy::Ueberlappend => ("Abstand", w * 0.75, 0.1, w * 0.95, "So weit versetzt er von Einstich zu Einstich. Üblich sind 70–80 % der Plattenbreite."),
+                        StechStrategy::Stechdrehen => ("Schichttiefe", doc0.min(w * 0.5), 0.1, w * 0.5, "Tiefe je Schicht beim seitlichen Fahren (im Radius)"),
+                    };
+                    lab(ui, name, "");
+                    let mut s = if op.stech_step > 0.0 { op.stech_step } else { auto };
+                    if fld(ui, dv(&mut s).speed(0.02).range(lo..=hi.max(lo + 0.05)).max_decimals(2).suffix(" mm"), true, tip).changed() {
+                        op.stech_step = s;
+                    }
                     ui.end_row();
                     lab(ui, "Rückzug alle", "zum Spanbrechen");
                     fld(ui, dv0(&mut op.peck, "aus", " mm").speed(0.1).range(0.0..=50.0), true, "Nach so viel Tiefe kurz zurückziehen, damit der Span bricht. 0 = aus.");
@@ -729,7 +669,11 @@ impl App {
                     ui.checkbox(&mut op.contour_pass, "abfahren").on_hover_text("Nach dem Einstechen einmal die Kontur entlang, damit fürs Schlichten ein gleichmäßiges Aufmaß bleibt");
                     ui.end_row();
                     if let Some((_, n, _, tot)) = passes {
-                        info = format!("{} Einstiche, höchstens {} mm tief – danach mit dem Drehmeißel schlichten", n, komma(tot, 1));
+                        info = if op.stech_strategy == StechStrategy::Stechdrehen {
+                            "Achtung: nur mit Platte und Halter, die Längsdrehen dürfen".to_string()
+                        } else {
+                            format!("{} Einstiche, höchstens {} mm tief – danach mit dem Drehmeißel schlichten", n, komma(tot, 1))
+                        };
                     }
                 }
                 _ if turning => {
@@ -749,7 +693,7 @@ impl App {
                     range(ui, &mut op);
                     ui.end_row();
                     if let Some((_, n, st, tot)) = passes {
-                        info = format!("{} {} zu {} mm {} (gesamt {} mm)", n, if n == 1 { "Durchgang" } else { "Durchgänge" }, komma(st, 2), if op.kind == LOpKind::Plandrehen { "in Z" } else { "im Radius" }, komma(tot, 2));
+                        info = format!("{} {} zu {} mm {} (gesamt {} mm)", n, if n == 1 { "Durchgang" } else { "Durchgänge" }, komma(st, 2), if op.kind == LOpKind::Plandrehen || op.rough_dir == RoughDir::Plan { "in Z" } else { "im Radius" }, komma(tot, 2));
                     }
                     f_vc(ui, &mut op);
                     if op.kind == LOpKind::Plandrehen {
@@ -767,6 +711,15 @@ impl App {
                     }
                     edge_f(ui, &mut edge);
                     ui.end_row();
+                    if op.kind == LOpKind::SchruppenAussen {
+                        lab(ui, "Richtung", "der Schnitte");
+                        egui::ComboBox::from_id_salt("rdir").selected_text(op.rough_dir.label()).width(98.0).show_ui(ui, |ui| {
+                            for d in RoughDir::ALL {
+                                ui.selectable_value(&mut op.rough_dir, d, d.label()).on_hover_text(d.hint());
+                            }
+                        }).response.on_hover_text(op.rough_dir.hint());
+                        ui.end_row();
+                    }
                 }
                 _ if fin => {
                     lab(ui, "Zustellung max.", "größte Spandicke");
@@ -1065,9 +1018,18 @@ impl App {
             card().inner_margin(egui::Margin::same(6)).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 5.0;
-                    let sz = Vec2::splat(34.0);
                     let mut b = |ui: &mut Ui, ic: Icon, id: &'static str, en: bool, sel: bool, tip: &str| {
-                        if fbtn(ui, ic, "", sel, en, sz).on_hover_text(tip).clicked() {
+                        let name = match id {
+                            "step" => "Laden",
+                            "sketch" => "Zeichnen",
+                            "flip" => "Umdrehen",
+                            "copy" => "Kopieren",
+                            "paste" => "Einfügen",
+                            "del" => "Löschen",
+                            "fit" => "Einpassen",
+                            _ => "3D",
+                        };
+                        if sbtn(ui, ic, name, sel, en).on_hover_text(tip).clicked() {
                             act = id;
                         }
                     };
