@@ -9,6 +9,7 @@ use crate::fraes::model::*;
 use crate::fraes::sender::{self, Cmd, Sender};
 use crate::fraes::thread;
 use crate::icons::{paint, Icon};
+use crate::simkit::{self, SimStep};
 use egui::{Color32, Pos2, Rect, RichText, Sense, Shape, Stroke, Vec2};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -139,6 +140,7 @@ struct ProgCache {
     warnings: Vec<String>,
     errors: Vec<String>,
     bbox: BBox,
+    bahn: super::bahn::Bahn,
 }
 
 struct MachineProg {
@@ -317,7 +319,7 @@ impl App {
             tool_cam: crate::view3d::Cam3 { yaw: -0.6, elev: 0.35, s: 4.0, c: [0.0; 3], pan: Vec2::ZERO, fitted: false },
             view: View::new(),
             mview: View::new(),
-            show_width: false,
+            show_width: true,
             show_rapids: true,
             mode: Mode::Cam,
             tab: RightTab::Bearbeitung,
@@ -371,6 +373,11 @@ impl App {
                     x if x.starts_with("mres=") => app.mesh_res = x[5..].parse().unwrap_or(600.0),
                     x if x.starts_with("tilt=") => app.view.tilt = x[5..].parse().unwrap_or(0.9),
                     "width" => app.show_width = true,
+                    "roh" | "rohrund" => {
+                        app.mu.roh = true;
+                        app.mu.roh_rund = part == "rohrund";
+                        app.project.stock = Some(app.project.stock_around(app.mu.roh_rund));
+                    }
                     "tools" => app.tools_open = true,
                     x if x.starts_with("ttab") => app.tool_tab = x[4..].parse().unwrap_or(0),
                     x if x.starts_with("tsel") => app.sel_tool = x[4..].parse::<usize>().unwrap_or(0).min(app.project.tools.len().saturating_sub(1)),
@@ -450,6 +457,8 @@ impl App {
                         self.project.contours = cs;
                         self.project.texts.clear();
                         self.project.ops.clear();
+                        self.project.stock = None;
+                        self.project.zero.rohteil = false;
                         self.project.source_name = path.file_stem().unwrap_or_default().to_string_lossy().to_string();
                         self.sel.clear();
                         self.sel_op = None;
@@ -555,7 +564,9 @@ impl App {
         let rapid_time: f64 = segs.iter().filter(|s| s.rapid).map(|s| s.a.dist(s.b)).sum::<f64>() / self.project.settings.rapid_feed.max(1.0);
         let mut warnings = prog.warnings;
         warnings.extend(cam::check_area(&segs, &self.project, &self.area));
+        let bahn = super::bahn::Bahn::new(&self.project, &segs);
         self.prog = Some(ProgCache {
+            bahn,
             runs: runs_from_segs(&segs, None),
             moves: prog.moves,
             time_min: t + rapid_time,
@@ -802,16 +813,27 @@ impl App {
 
     /// Werkstück nach dem ganzen Programm (für die 3D-Vorschau beim Programmieren)
     fn ensure_preview_hm(&mut self) {
-        if self.preview_hm.as_ref().map_or(false, |p| p.0 == self.prog_key) {
+        let key = format!("{:?}|{}", self.project.stock, self.prog_key);
+        if self.preview_hm.as_ref().map_or(false, |p| p.0 == key) {
             return;
         }
         let Some(pc) = &self.prog else { return };
         let start = P3::new(0.0, 0.0, self.project.settings.safe_z);
         let (segs, total) = cam::timed(&pc.moves, start, self.project.settings.rapid_feed);
-        let Some((bb, top, bottom)) = self.sim_box(&segs) else { return };
-        let mut hm = cam::HeightMap::with_res(bb, top, bottom, self.mesh_res);
+        let Some(mut hm) = self.sim_stock(&segs) else { return };
         hm.advance(&segs, total + 1.0);
-        self.preview_hm = Some((self.prog_key.clone(), hm));
+        self.preview_hm = Some((key, hm));
+    }
+
+    /// Rohteil für Simulation und Vorschau: eingezeichnetes Rohteil, sonst ein Rechteck um Teil und Bahnen
+    fn sim_stock(&self, segs: &[cam::TimedSeg]) -> Option<cam::HeightMap> {
+        let (bb, top, deep) = self.sim_box(segs)?;
+        let Some(s) = &self.project.stock else { return Some(cam::HeightMap::with_res(bb, top, deep, self.mesh_res)) };
+        let bottom = if s.z > 0.0 { -s.z } else { deep };
+        let mut hm = cam::HeightMap::with_res(s.bbox(), top, bottom.min(top - 0.1), self.mesh_res);
+        hm.round = s.rund.then_some((s.c, s.w / 2.0));
+        hm.thick = s.z > 0.0;
+        Some(hm)
     }
 
     fn sim_box(&self, segs: &[cam::TimedSeg]) -> Option<(BBox, f64, f64)> {
@@ -841,25 +863,7 @@ impl App {
         let Some(pc) = &self.prog else { return };
         let start = P3::new(0.0, 0.0, self.project.settings.safe_z);
         let (segs, total) = cam::timed(&pc.moves, start, self.project.settings.rapid_feed);
-        let mut bb = BBox::empty();
-        for c in &self.project.contours {
-            for p in &c.pts {
-                bb.add(*p);
-            }
-        }
-        let dmax = self.project.tools.iter().map(|t| t.diameter).fold(0.0, f64::max);
-        for s in segs.iter().filter(|s| !s.rapid) {
-            bb.add(s.a.xy());
-            bb.add(s.b.xy());
-        }
-        if !bb.is_valid() {
-            return;
-        }
-        bb.min = bb.min.sub(P::new(dmax / 2.0 + 2.0, dmax / 2.0 + 2.0));
-        bb.max = bb.max.add(P::new(dmax / 2.0 + 2.0, dmax / 2.0 + 2.0));
-        let top = self.project.ops.iter().map(|o| o.z_top).fold(f64::NEG_INFINITY, f64::max);
-        let top = if top.is_finite() { top } else { 0.0 };
-        let bottom = segs.iter().map(|s| s.b.z).fold(top, f64::min);
+        let Some(hm) = self.sim_stock(&segs) else { return };
         let speed = self.sim.as_ref().map(|s| s.speed).unwrap_or(10.0);
         // G-Code-Zeilen den Segmenten zuordnen (Endpunkte der Reihe nach abgleichen)
         let mut lines: Vec<String> = Vec::new();
@@ -892,7 +896,7 @@ impl App {
             }
             seg_line[k] = next;
         }
-        self.sim = Some(MSim { segs, total, t: 0.0, playing: false, speed, last: Instant::now(), hm: cam::HeightMap::with_res(bb, top, bottom.min(top - 0.1), self.mesh_res), tex: None, lines, seg_line });
+        self.sim = Some(MSim { segs, total, t: 0.0, playing: false, speed, last: Instant::now(), hm, tex: None, lines, seg_line });
     }
 
     /// aktuelles Segment und Position zur Simulationszeit
@@ -907,113 +911,100 @@ impl App {
         Some((k, P3::new(g.a.x + (g.b.x - g.a.x) * f, g.a.y + (g.b.y - g.a.y) * f, g.a.z + (g.b.z - g.a.z) * f)))
     }
 
-    /// Links in der Simulation: Anzeige wie an der Maschine (wie beim Drehen)
-    fn sim_dro(&mut self, ui: &mut egui::Ui) {
-        let cur = self.sim_cursor();
-        let Some(s) = self.sim.as_ref() else { return };
-        let big = |v: String| RichText::new(v).monospace().size(22.0).color(Color32::from_rgb(120, 230, 140));
-        let small = |v: String| RichText::new(v).monospace().size(13.0).color(Color32::from_gray(200));
-        let head = |v: &str| RichText::new(v).strong().color(Color32::from_gray(170));
-        let (zp, dz) = self.project.zero_xyz();
-        let (pos, sg) = match cur {
-            Some((k, p)) => (P3::new(p.x - zp.x, p.y - zp.y, p.z + dz), Some(&s.segs[k])),
-            None => (P3::new(0.0, 0.0, 0.0), None),
-        };
-        let (vx, vy, vz, fpath) = match sg {
-            Some(g) if g.dur > 0.0 => {
-                let len = g.a.dist(g.b).max(1e-9);
-                let f = len / g.dur * 60.0;
-                (f * (g.b.x - g.a.x).abs() / len, f * (g.b.y - g.a.y).abs() / len, f * (g.b.z - g.a.z).abs() / len, f)
+    /// Arbeitsschritte der Simulation und der gerade laufende
+    fn sim_steps(&self) -> (Vec<SimStep>, Option<usize>) {
+        let Some(s) = self.sim.as_ref() else { return (Vec::new(), None) };
+        let mut v: Vec<SimStep> = Vec::new();
+        for (k, g) in s.segs.iter().enumerate() {
+            let Some(oi) = g.op.filter(|&o| v.last().map_or(true, |l| l.op != o)) else { continue };
+            let Some(op) = self.project.ops.get(oi) else { continue };
+            let t = self.project.tool(op.tool_id);
+            if let Some(l) = v.last_mut() {
+                l.t1 = g.t0;
             }
-            _ => (0.0, 0.0, 0.0, 0.0),
-        };
-        ui.add_space(6.0);
-        egui::Frame::new().fill(Color32::from_rgb(18, 20, 24)).corner_radius(6.0).inner_margin(10.0).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(head("Achsen"));
-            egui::Grid::new("mdro").num_columns(2).spacing([8.0, 2.0]).show(ui, |ui| {
-                for (ax, v, sp) in [("X", pos.x, vx), ("Y", pos.y, vy), ("Z", pos.z, vz)] {
-                    ui.label(RichText::new(ax).size(15.0));
-                    ui.label(big(format!("{:>9.3}", v)));
-                    ui.end_row();
-                    ui.label("");
-                    ui.label(small(format!("{:>6.0} mm/min", sp)));
-                    ui.end_row();
-                }
+            v.push(SimStep {
+                op: oi,
+                line: s.seg_line.get(k).copied().unwrap_or(0),
+                name: op.name.clone(),
+                color: c32(op.kind.color()),
+                tool: t.map(|t| format!("T{} · Ø{}", t.id, fmt_num(t.diameter))).unwrap_or_default(),
+                code: t.map(|t| t.label()).unwrap_or_default(),
+                t0: g.t0,
+                t1: s.total,
             });
-            ui.add_space(4.0);
-            ui.label(small(format!("Bahn {:>5.0} mm/min", fpath)));
-            ui.label(RichText::new(match sg.map(|g| g.rapid) {
-                Some(true) => "Eilgang G0",
-                Some(false) => "Vorschub G1/G2/G3",
-                None => "–",
-            }).small().color(Color32::GRAY));
-        });
-        ui.add_space(8.0);
-        egui::Frame::new().fill(Color32::from_rgb(18, 20, 24)).corner_radius(6.0).inner_margin(10.0).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(head("Spindel"));
-            let rpm = sg.and_then(|g| g.tool.as_ref()).map(|t| t.rpm).unwrap_or(0.0);
-            if rpm > 0.0 {
-                ui.label(big(format!("{:>6.0} U/min", rpm)));
-                ui.label(small("M3 rechts".into()));
-            } else {
-                ui.label(big("aus".into()));
-            }
-        });
-        ui.add_space(8.0);
-        ui.label(head("Werkzeug"));
-        ui.label(sg.and_then(|g| g.tool.as_ref()).map(|t| t.label()).unwrap_or_else(|| "–".into()));
-        ui.add_space(6.0);
-        ui.label(head("Bearbeitung"));
-        ui.label(sg.and_then(|g| g.op).and_then(|i| self.project.ops.get(i)).map(|o| o.name.clone()).unwrap_or_else(|| "–".into()));
-        ui.add_space(6.0);
-        if let Some((k, _)) = cur {
-            let ln = s.seg_line.get(k).copied().unwrap_or(0);
-            ui.label(head("Satz"));
-            ui.label(RichText::new(format!("{}: {}", ln + 1, s.lines.get(ln).map(|x| x.as_str()).unwrap_or(""))).monospace().small());
+        }
+        let cur = v.iter().rposition(|x| x.t0 <= s.t);
+        (v, cur)
+    }
+
+    /// Springen: vorwärts einfach weiter, rückwärts neu aufbauen
+    fn sim_jump(&mut self, t: f64) {
+        let Some(s) = self.sim.as_mut() else { return };
+        s.playing = false;
+        if t < s.t {
+            self.build_sim();
+        }
+        if let Some(s) = self.sim.as_mut() {
+            s.t = t;
         }
     }
 
-    /// Rechts in der Simulation: G-Code mit aktueller Zeile
+    /// Links: Arbeitsschritte als Karten (wie beim Drehen)
+    fn sim_left(&mut self, ui: &mut egui::Ui) {
+        let (steps, cur) = self.sim_steps();
+        let Some(s) = self.sim.as_ref() else { return };
+        let sub = format!("{} Schritte · {} min", steps.len(), simkit::min_sec(s.total));
+        if let Some(t) = simkit::step_list(ui, &sub, &steps, cur, s.t, 8.0) {
+            self.sim_jump(t);
+            ui.ctx().request_repaint();
+        }
+    }
+
+    /// Rechts: G-Code mit aktueller Zeile (wie beim Drehen)
     fn sim_code(&mut self, ui: &mut egui::Ui) {
         let cur = self.sim_cursor();
         let Some(s) = self.sim.as_ref() else { return };
-        ui.label(RichText::new("G-Code").strong());
         let line = cur.and_then(|(k, _)| s.seg_line.get(k).copied()).unwrap_or(0);
-        let row_h = ui.text_style_height(&egui::TextStyle::Monospace).max(14.0);
-        let mut sa = egui::ScrollArea::vertical().auto_shrink([false, false]);
-        if s.playing {
-            sa = sa.vertical_scroll_offset(((line as f32) * (row_h + ui.spacing().item_spacing.y) - 200.0).max(0.0));
-        }
-        let mut jump: Option<f64> = None;
-        sa.show_rows(ui, row_h, s.lines.len(), |ui, range| {
-            for i in range {
-                let txt = RichText::new(format!("{:>5}  {}", i + 1, s.lines[i])).monospace().size(11.5);
-                let txt = if i == line { txt.background_color(Color32::from_rgb(70, 90, 140)).color(Color32::WHITE) } else { txt.color(Color32::from_gray(180)) };
-                if ui.add(egui::Label::new(txt).wrap_mode(egui::TextWrapMode::Truncate).sense(egui::Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                    // Ende der Bewegung dieser Zeile, sonst Anfang der nächsten
-                    let last = (0..s.segs.len()).filter(|&k| s.seg_line[k] == i).last().map(|k| s.segs[k].t0 + s.segs[k].dur);
-                    let next = (0..s.segs.len()).find(|&k| s.seg_line[k] >= i).map(|k| s.segs[k].t0 + 1e-6);
-                    jump = last.or(next).or(Some(s.total));
-                }
-            }
-        });
-        if let Some(tj) = jump {
-            let s = self.sim.as_mut().unwrap();
-            s.playing = false;
-            if tj < s.t {
-                let speed = s.speed;
-                self.build_sim();
-                if let Some(s2) = self.sim.as_mut() {
-                    s2.t = tj;
-                    s2.speed = speed;
-                }
-            } else {
-                s.t = tj;
-            }
+        if let Some(i) = simkit::code_list(ui, &s.lines, line, s.playing) {
+            // Ende der Bewegung dieser Zeile, sonst Anfang der nächsten
+            let last = (0..s.segs.len()).rev().find(|&k| s.seg_line[k] == i).map(|k| s.segs[k].t0 + s.segs[k].dur);
+            let next = (0..s.segs.len()).find(|&k| s.seg_line[k] >= i).map(|k| s.segs[k].t0 + 1e-6);
+            let t = last.or(next).unwrap_or(s.total);
+            self.sim_jump(t);
             ui.ctx().request_repaint();
         }
+    }
+
+    /// Anzeige, Schild und Legende über der Simulation (2D und 3D, wie beim Drehen)
+    fn sim_overlay(&self, painter: &egui::Painter, rect: Rect) {
+        let (steps, cs) = self.sim_steps();
+        let Some(s) = self.sim.as_ref() else { return };
+        crate::theme::protect(rect);
+        let (zp, dz) = self.project.zero_xyz();
+        let (pos, sg) = match self.sim_cursor() {
+            Some((k, p)) => (P3::new(p.x - zp.x, p.y - zp.y, p.z + dz), Some(&s.segs[k])),
+            None => (P3::new(0.0, 0.0, 0.0), None),
+        };
+        let rpm = sg.and_then(|g| g.tool.as_ref()).map_or(0.0, |t| t.rpm);
+        let vc = sg.and_then(|g| g.tool.as_ref()).map_or(0.0, |t| std::f64::consts::PI * t.diameter * t.rpm / 1000.0);
+        let feed = match sg {
+            Some(g) if g.rapid => "Eilgang".to_string(),
+            Some(g) if g.dur > 0.0 => format!("{:.0} mm/min", g.a.dist(g.b) / g.dur * 60.0),
+            _ => "–".into(),
+        };
+        let low = [("S", if rpm > 0.0 { format!("{:.0}", rpm) } else { "aus".into() }), ("Vc", if rpm > 0.0 { format!("{:.0}", vc) } else { "–".into() }), ("F", feed)];
+        simkit::dro_tile(painter, rect, &[("X", pos.x), ("Y", pos.y), ("Z", pos.z)], low);
+        if let Some(st) = cs.and_then(|k| steps.get(k)) {
+            simkit::step_pill(painter, rect, &st.name.to_uppercase(), st.color, &st.code);
+        }
+        let mut bb = BBox::empty();
+        for p in self.project.contours.iter().flat_map(|c| c.pts.iter()) {
+            bb.add(*p);
+        }
+        let desc = if bb.is_valid() { format!("{} × {} mm", fmt_mm(bb.max.x - bb.min.x), fmt_mm(bb.max.y - bb.min.y)) } else { String::new() };
+        let name = if self.project.source_name.is_empty() { "Frästeil" } else { &self.project.source_name };
+        let badge = if self.project.settings.target == Target::Estlcam { "FRÄSEN · Estlcam" } else { "FRÄSEN · grblHAL" };
+        simkit::footer(painter, rect, badge, name, &desc, self.view.d3);
     }
 
     fn sim_bar(&mut self, ui: &mut egui::Ui) {
@@ -1036,7 +1027,6 @@ impl App {
         }
         let mut rebuild_to: Option<f64> = None;
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Simulation").strong());
             if ui.button("⏮").on_hover_text("Zum Anfang").clicked() {
                 rebuild_to = Some(0.0);
             }
@@ -1054,12 +1044,14 @@ impl App {
             ui.separator();
             ui.label("Tempo");
             ui.add(egui::Slider::new(&mut s.speed, 0.25..=500.0).logarithmic(true).suffix("×").max_decimals(2));
-            ui.separator();
-            ui.label(format!("{}:{:02} / {}:{:02}", (s.t / 60.0) as i64, (s.t % 60.0) as i64, (s.total / 60.0) as i64, (s.total % 60.0) as i64));
         });
         let mut tt = s.t;
-        ui.spacing_mut().slider_width = ui.available_width() - 20.0;
-        if ui.add(egui::Slider::new(&mut tt, 0.0..=s.total.max(0.001)).show_value(false)).changed() {
+        let moved = ui.horizontal(|ui| {
+            ui.label(format!("{} / {}", simkit::min_sec(s.t), simkit::min_sec(s.total)));
+            ui.spacing_mut().slider_width = ui.available_width() - 10.0;
+            ui.add(egui::Slider::new(&mut tt, 0.0..=s.total.max(0.001)).show_value(false)).changed()
+        }).inner;
+        if moved {
             s.playing = false;
             if tt < s.t {
                 rebuild_to = Some(tt);
@@ -1087,11 +1079,17 @@ impl App {
                     for i in 0..hm.nx {
                         let h = hm.h[j * hm.nx + i];
                         let f = ((hm.top as f32 - h) / span).clamp(0.0, 1.0);
-                        let col = if f < 1e-4 {
-                            Color32::from_rgb(196, 168, 120)
+                        let outside = hm.round.map_or(false, |(c, r)| P::new(hm.x0 + (i as f64 + 0.5) * hm.cell, hm.y0 + (j as f64 + 0.5) * hm.cell).dist(c) > r);
+                        let col = if outside || hm.thick && h as f64 <= hm.bottom + 1e-4 {
+                            // neben dem runden Rohteil oder ganz durchgefräst
+                            Color32::TRANSPARENT
+                        } else if f < 1e-4 {
+                            simkit::ROH
                         } else {
-                            let l = 1.0 - 0.75 * f;
-                            Color32::from_rgb((120.0 * l) as u8 + 20, (170.0 * l) as u8 + 20, (230.0 * l) as u8 + 25)
+                            // bearbeitet: golden mit Schraffur wie beim Drehen, tiefer = dunkler
+                            let c = if (i + row) % 9 < 2 { simkit::SCHRAFFUR } else { simkit::FERTIG };
+                            let l = 1.0 - 0.55 * f;
+                            Color32::from_rgb((c.r() as f32 * l) as u8, (c.g() as f32 * l) as u8, (c.b() as f32 * l) as u8)
                         };
                         img.pixels[row * hm.nx + i] = col;
                     }
@@ -1134,9 +1132,12 @@ impl App {
                 y += step;
                 n += 1;
             }
-            painter.text(rect.left_bottom() + Vec2::new(6.0, -6.0), egui::Align2::LEFT_BOTTOM, format!("Raster {} mm", fmt_num(step)), egui::FontId::proportional(11.0), Color32::GRAY);
+            painter.text(rect.left_bottom() + Vec2::new(6.0, -6.0), egui::Align2::LEFT_BOTTOM, if self.sim_on { String::new() } else { format!("Raster {} mm", fmt_num(step)) }, egui::FontId::proportional(11.0), Color32::GRAY);
         }
-        // Achsen am Werkstück-Nullpunkt
+    }
+
+    /// Achsen und Symbol am Werkstück-Nullpunkt
+    fn draw_zero(&self, painter: &egui::Painter, rect: Rect, v: &View) {
         let (zp, dz) = self.project.zero_xyz();
         let z0 = -dz;
         let o = v.to_screen(rect, zp.x, zp.y, z0);
@@ -1161,19 +1162,115 @@ impl App {
         painter.text(o + Vec2::new(10.0, 8.0), egui::Align2::LEFT_TOP, if self.project.zero.bottom { "X0 Y0 · Z0 unten" } else { "X0 Y0" }, egui::FontId::proportional(11.0), Color32::from_gray(200));
     }
 
-    fn draw_runs(&self, painter: &egui::Painter, rect: Rect, v: &View, runs: &[PolyRun], done_line: Option<usize>) {
-        let ops = &self.project.ops;
-        // Fräserbreite
-        if self.show_width && !v.d3 && done_line.is_none() {
-            for r in runs.iter().filter(|r| !r.rapid) {
-                let Some(oi) = r.op else { continue };
-                let Some(op) = ops.get(oi) else { continue };
-                let d = self.project.tool(op.tool_id).map_or(1.0, |t| t.diameter);
-                let w = (d * v.s) as f32;
-                let pts: Vec<Pos2> = r.pts.iter().map(|p| v.p(rect, *p)).collect();
-                painter.add(Shape::line(pts, Stroke::new(w, c32a(op.kind.color(), 28))));
+    /// Eingezeichnetes Rohteil hinter der Zeichnung; ragt das Teil hinaus, wird der Rand rot
+    fn draw_stock(&self, painter: &egui::Painter, rect: Rect, v: &View) {
+        let Some(s) = &self.project.stock else { return };
+        let ok = self.project.stock_margin().map_or(true, |m| m >= -1e-6);
+        let col = if ok { Color32::from_rgb(214, 140, 96) } else { Color32::from_rgb(255, 80, 70) };
+        let b = s.bbox();
+        let pts: Vec<Pos2> = if s.rund {
+            (0..160).map(|k| k as f64 / 160.0 * std::f64::consts::TAU).map(|a| v.to_screen(rect, s.c.x + s.w / 2.0 * a.cos(), s.c.y + s.w / 2.0 * a.sin(), 0.0)).collect()
+        } else {
+            [(b.min.x, b.min.y), (b.max.x, b.min.y), (b.max.x, b.max.y), (b.min.x, b.max.y)].map(|(x, y)| v.to_screen(rect, x, y, 0.0)).to_vec()
+        };
+        let act = self.mu.roh;
+        if !v.d3 {
+            painter.add(Shape::convex_polygon(pts.clone(), Color32::from_rgb(58, 42, 35), Stroke::NONE));
+        }
+        painter.add(Shape::closed_line(pts, Stroke::new(if act { 2.5f32 } else { 1.5 }, col)));
+        if v.d3 {
+            return;
+        }
+        let font = egui::FontId::proportional(12.0);
+        let txt = if s.rund { format!("Rohteil Ø{}", fmt_mm(s.w)) } else { format!("Rohteil {} × {} mm", fmt_mm(s.w), fmt_mm(s.h)) };
+        let p = v.to_screen(rect, b.min.x, b.max.y, 0.0);
+        painter.text(p + Vec2::new(2.0, -5.0), egui::Align2::LEFT_BOTTOM, txt, font, col);
+        if act {
+            let hs: Vec<(f64, f64)> = if s.rund {
+                vec![(b.min.x, s.c.y), (b.max.x, s.c.y), (s.c.x, b.min.y), (s.c.x, b.max.y)]
+            } else {
+                vec![(b.min.x, b.min.y), (b.max.x, b.min.y), (b.max.x, b.max.y), (b.min.x, b.max.y), (b.min.x, s.c.y), (b.max.x, s.c.y), (s.c.x, b.min.y), (s.c.x, b.max.y)]
+            };
+            for (x, y) in hs {
+                painter.rect(Rect::from_center_size(v.to_screen(rect, x, y, 0.0), Vec2::splat(9.0)), 2.0, Color32::WHITE, Stroke::new(1.5f32, col), egui::StrokeKind::Outside);
             }
         }
+    }
+
+    /// Rohteil mit der Maus: am Rand ziehen = Größe, innen = verschieben, daneben = neu aufziehen
+    fn stock_input(&mut self, ui: &egui::Ui, resp: &egui::Response, rect: Rect) {
+        let tol = 9.0 / self.view.s;
+        let grip = |s: &Rohteil, w: P| -> ui::Griff {
+            let b = s.bbox();
+            if s.rund {
+                return if s.margin(w).abs() < tol { ui::Griff::Rand(0, 0) } else if s.margin(w) > 0.0 { ui::Griff::Schieben(w) } else { ui::Griff::Neu(w) };
+            }
+            if s.margin(w) < -tol {
+                return ui::Griff::Neu(w);
+            }
+            let side = |v: f64, lo: f64, hi: f64| if (v - lo).abs() < tol { -1 } else if (v - hi).abs() < tol { 1 } else { 0 };
+            match (side(w.x, b.min.x, b.max.x), side(w.y, b.min.y, b.max.y)) {
+                (0, 0) => ui::Griff::Schieben(w),
+                (x, y) => ui::Griff::Rand(x, y),
+            }
+        };
+        let rund = self.mu.roh_rund;
+        if let (Some(q), None) = (resp.hover_pos(), self.mu.griff) {
+            let w = self.view.to_world(rect, q);
+            use egui::CursorIcon as I;
+            ui.ctx().set_cursor_icon(match self.project.stock.as_ref().map(|s| grip(s, w)) {
+                Some(ui::Griff::Schieben(_)) => I::Move,
+                Some(ui::Griff::Rand(0, 0)) => I::ResizeHorizontal,
+                Some(ui::Griff::Rand(_, 0)) => I::ResizeHorizontal,
+                Some(ui::Griff::Rand(0, _)) => I::ResizeVertical,
+                Some(ui::Griff::Rand(x, y)) => if x == y { I::ResizeNeSw } else { I::ResizeNwSe },
+                _ => I::Crosshair,
+            });
+        }
+        if resp.drag_started_by(egui::PointerButton::Primary) {
+            if let Some(q) = ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos()) {
+                let w = self.view.to_world(rect, q);
+                self.mu.griff = Some(self.project.stock.as_ref().map_or(ui::Griff::Neu(w), |s| grip(s, w)));
+                self.mu.griff_alt = self.project.stock.clone();
+            }
+        }
+        if let (Some(g), Some(q)) = (self.mu.griff, resp.interact_pointer_pos()) {
+            let w = self.view.to_world(rect, q);
+            let z = self.mu.griff_alt.as_ref().map_or(0.0, |s| s.z);
+            let half = |v: f64| (v * 2.0).round() / 2.0;
+            let neu = match (g, &self.mu.griff_alt) {
+                (ui::Griff::Neu(a), _) if a.dist(w) > 4.0 / self.view.s => Some(Rohteil::aus(rund, a, w, z)),
+                (ui::Griff::Schieben(a), Some(s)) => Some(Rohteil { c: P::new(s.c.x + half(w.x - a.x), s.c.y + half(w.y - a.y)), ..s.clone() }),
+                (ui::Griff::Rand(..), Some(s)) if s.rund => {
+                    let d = (2.0 * half(s.c.dist(w))).max(1.0);
+                    Some(Rohteil { w: d, h: d, ..s.clone() })
+                }
+                (ui::Griff::Rand(x, y), Some(s)) => {
+                    // gegenüberliegende Seite bleibt stehen
+                    let b = s.bbox();
+                    let pull = |k: i32, v: f64, lo: f64, hi: f64| match k {
+                        -1 => ((hi - (hi - v).max(1.0) * 1.0).min(hi - 1.0), hi),
+                        1 => (lo, v.max(lo + 1.0)),
+                        _ => (lo, hi),
+                    };
+                    let (x0, x1) = pull(x, half(w.x), b.min.x, b.max.x);
+                    let (y0, y1) = pull(y, half(w.y), b.min.y, b.max.y);
+                    Some(Rohteil { c: P::new((x0 + x1) / 2.0, (y0 + y1) / 2.0), w: x1 - x0, h: y1 - y0, ..s.clone() })
+                }
+                _ => None,
+            };
+            if neu.is_some() {
+                self.project.stock = neu;
+            }
+        }
+        if resp.drag_stopped() {
+            self.mu.griff = None;
+            self.mu.griff_alt = None;
+        }
+    }
+
+    fn draw_runs(&self, painter: &egui::Painter, rect: Rect, v: &View, runs: &[PolyRun], done_line: Option<usize>) {
+        let ops = &self.project.ops;
         for r in runs {
             let pts: Vec<Pos2> = r.pts.iter().map(|p| v.p(rect, *p)).collect();
             if r.rapid {
@@ -1206,6 +1303,10 @@ impl App {
                 for p in &c.pts {
                     bb.add(*p);
                 }
+            }
+            if let Some(s) = &self.project.stock {
+                bb.add(s.bbox().min);
+                bb.add(s.bbox().max);
             }
             if bb.is_valid() {
                 let fr = if self.sim_on { rect } else { Self::free_rect(rect, bb) };
@@ -1241,6 +1342,8 @@ impl App {
                 self.view.yaw -= d.x as f64 * 0.01;
                 self.view.tilt = (self.view.tilt + d.y as f64 * 0.01).clamp(0.0, std::f64::consts::FRAC_PI_2);
             }
+        } else if self.mu.roh && !self.sim_on && !self.pick_zero {
+            self.stock_input(ui, &resp, rect);
         } else {
             if resp.drag_started_by(egui::PointerButton::Primary) {
                 let press = ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos());
@@ -1431,7 +1534,7 @@ impl App {
                 // Vorschau: fertiges Werkstück nach allen Bearbeitungen
                 self.ensure_preview_hm();
                 if let Some((pk, hm)) = &self.preview_hm {
-                    let key = format!("pre|{}|{}|{}", pk.len(), hm.done_until.to_bits(), hm.nx);
+                    let key = format!("pre|{}|{}|{}|{:?}", pk.len(), hm.done_until.to_bits(), hm.nx, self.project.stock);
                     if self.hm_mesh.as_ref().map_or(true, |m| m.0 != key) {
                         let m = heightmap_mesh(hm);
                         self.hm_mesh = Some((key, std::sync::Arc::new(m)));
@@ -1453,6 +1556,17 @@ impl App {
                 painter.image(tex.id(), Rect::from_min_max(tl, br), Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
             }
         }
+        if !sim_active {
+            self.draw_stock(&painter, rect, v);
+        }
+        // Fläche, die der Fräser wirklich abträgt
+        if self.show_width && !v.d3 && !sim_active {
+            if let Some(p) = &self.prog {
+                let o = v.to_screen(rect, 0.0, 0.0, 0.0);
+                p.bahn.paint(&painter, o, v.s as f32);
+            }
+        }
+        self.draw_zero(&painter, rect, v);
         let op_sel_contours: BTreeSet<usize> = self.sel_op.and_then(|i| self.project.ops.get(i)).map(|o| o.contours.iter().copied().collect()).unwrap_or_default();
         let isl: Vec<usize> = self.sel_op.and_then(|i| self.project.ops.get(i)).filter(|o| o.kind == OpKind::Tasche && o.insel == Some(true)).map(|o| pocket_areas(&self.project, o).into_iter().flat_map(|a| a.1).collect()).unwrap_or_default();
         for (i, c) in self.project.contours.iter().enumerate() {
@@ -1460,7 +1574,9 @@ impl App {
             if c.closed {
                 pts.push(pts[0]);
             }
-            let (w, col) = if isl.contains(&i) {
+            let (w, col) = if sim_active {
+                (1.2f32, Color32::from_rgba_unmultiplied(235, 238, 245, 150))
+            } else if isl.contains(&i) {
                 (3.0f32, Color32::from_rgb(70, 215, 110))
             } else if self.sel.contains(&i) {
                 (3.0f32, ORANGE)
@@ -1484,7 +1600,7 @@ impl App {
                 }
                 let f = if sg.dur > 0.0 { ((s.t - sg.t0) / sg.dur).clamp(0.0, 1.0) } else { 1.0 };
                 let b = P3::new(sg.a.x + (sg.b.x - sg.a.x) * f, sg.a.y + (sg.b.y - sg.a.y) * f, sg.a.z + (sg.b.z - sg.a.z) * f);
-                let col = if sg.rapid { Color32::from_rgba_unmultiplied(220, 80, 80, 110) } else { Color32::from_rgba_unmultiplied(255, 255, 255, 70) };
+                let col = if sg.rapid { Color32::from_rgba_unmultiplied(200, 80, 80, 90) } else { sg.op.and_then(|o| self.project.ops.get(o)).map_or(Color32::LIGHT_BLUE, |o| c32(o.kind.color())).gamma_multiply(0.75) };
                 if !v.d3 || self.paths3d {
                     painter.line_segment([v.p(rect, sg.a), v.p(rect, b)], Stroke::new(1.0f32, col));
                 }
@@ -1496,11 +1612,8 @@ impl App {
                 if !v.d3 {
                     painter.circle(c, ((d / 2.0) * v.s) as f32, Color32::from_rgba_unmultiplied(240, 200, 60, 90), Stroke::new(2.0f32, Color32::from_rgb(255, 220, 90)));
                 }
-                painter.text(rect.left_top() + Vec2::new(8.0, 24.0), egui::Align2::LEFT_TOP, {
-                    let (zp, dz) = self.project.zero_xyz();
-                    format!("X {:>8.3}  Y {:>8.3}  Z {:>8.3}   {}", p.x - zp.x, p.y - zp.y, p.z + dz, tool.map(|t| t.label()).unwrap_or_default())
-                }, egui::FontId::monospace(13.0), Color32::WHITE);
             }
+            self.sim_overlay(&painter, rect);
         } else if let Some(p) = self.prog.as_ref().filter(|_| !v.d3 || self.paths3d) {
             self.draw_runs(&painter, rect, v, &p.runs, None);
         }
@@ -1555,15 +1668,16 @@ impl App {
         if self.project.contours.is_empty() {
             painter.text(rect.center(), egui::Align2::CENTER_CENTER, "DXF- oder SVG-Datei hier hineinziehen\noder unten links „Laden“", egui::FontId::proportional(20.0), Color32::from_gray(120));
         }
-        let hint = if v.d3 {
+        let hint = if self.sim_on {
+            ""
+        } else if v.d3 {
             "Links drehen · rechts verschieben · Rad zoomen"
-        } else if self.mu.pick.is_some() || self.project.contours.is_empty() {
+        } else if self.mu.pick.is_some() || self.mu.roh || self.project.contours.is_empty() {
             ""
         } else {
             "Klick wählt · Strg+Klick mehrere · Rahmen aufziehen · rechts verschieben · Rad zoomt"
         };
-        let x = if self.sim_on { 8.0 } else { 118.0 };
-        painter.text(rect.left_top() + Vec2::new(x, 14.0), egui::Align2::LEFT_TOP, hint, egui::FontId::proportional(12.0), Color32::from_gray(150));
+        painter.text(rect.left_top() + Vec2::new(118.0, 14.0), egui::Align2::LEFT_TOP, hint, egui::FontId::proportional(12.0), Color32::from_gray(150));
         self.mu.cursor = cursor;
     }
 
@@ -1701,7 +1815,15 @@ impl App {
     /// Werkstück-Nullpunkt wählen: 9 Lagen am Teil, wie Zeichnung, Punkt anklicken; Z0 oben/unten
     fn zero_editor(&mut self, ui: &mut egui::Ui) {
         let z = &mut self.project.zero;
-        ui.label(RichText::new("X0 Y0 am Teil – auf einen Punkt klicken:").small().color(Color32::GRAY));
+        if self.project.stock.is_some() {
+            ui.horizontal(|ui| {
+                ui.label("X0 Y0 am");
+                ui.radio_value(&mut z.rohteil, false, "Teil");
+                ui.radio_value(&mut z.rohteil, true, "Rohteil");
+            });
+        }
+        let am_roh = z.rohteil && self.project.stock.is_some();
+        ui.label(RichText::new(format!("X0 Y0 am {} – auf einen Punkt klicken:", if am_roh { "Rohteil" } else { "Teil" })).small().color(Color32::GRAY));
         // Teil als Rechteck mit 9 Klickpunkten
         let (rect, _) = ui.allocate_exact_size(Vec2::new(190.0, 132.0), Sense::hover());
         let part = Rect::from_min_max(rect.min + Vec2::new(16.0, 14.0), rect.max - Vec2::new(16.0, 30.0));
@@ -1732,7 +1854,7 @@ impl App {
                 self.view.d3 = false;
             }
         });
-        ui.label(RichText::new(format!("jetzt: {}", z.pos.label())).strong());
+        ui.label(RichText::new(format!("jetzt: {}{}", if am_roh && z.pos.frac().is_some() { "Rohteil " } else { "" }, z.pos.label())).strong());
         ui.separator();
         ui.label("Z0");
         ui.horizontal(|ui| {
@@ -2966,6 +3088,16 @@ impl eframe::App for App {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                 });
+                ui.menu_button("Bearbeiten", |ui| {
+                    if ui.add_enabled(!self.undo.is_empty(), egui::Button::new("⟲ Rückgängig").shortcut_text("Strg+Z")).clicked() {
+                        ui.close();
+                        self.do_undo();
+                    }
+                    if ui.add_enabled(!self.redo.is_empty(), egui::Button::new("⟳ Wiederholen").shortcut_text("Strg+Y")).clicked() {
+                        ui.close();
+                        self.do_redo();
+                    }
+                });
                 ui.menu_button("Ansicht", |ui| {
                     ui.checkbox(&mut self.view.d3, "3D-Ansicht");
                     ui.checkbox(&mut self.show_width, "Fräserbreite zeigen");
@@ -3036,8 +3168,11 @@ impl eframe::App for App {
                             self.hm_mesh = None;
                             if let Some(sim) = self.sim.as_mut() {
                                 let o = &sim.hm;
+                                let (round, thick) = (o.round, o.thick);
                                 let bb = BBox { min: P::new(o.x0, o.y0), max: P::new(o.x0 + (o.nx - 1) as f64 * o.cell, o.y0 + (o.ny - 1) as f64 * o.cell) };
                                 sim.hm = cam::HeightMap::with_res(bb, o.top, o.bottom, self.mesh_res);
+                                sim.hm.round = round;
+                                sim.hm.thick = thick;
                                 sim.tex = None;
                             }
                         }
@@ -3049,26 +3184,25 @@ impl eframe::App for App {
                     }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let (txt, col) = if st.connected {
-                        (format!("● {} {}", st.port, st.state), Color32::from_rgb(90, 220, 120))
-                    } else {
-                        ("○ nicht verbunden".to_string(), Color32::GRAY)
-                    };
+                    if self.mode == Mode::Cam && !self.sim_on {
+                        // gleicher Aufbau wie beim Drehen: große Knöpfe rechts, Verbindung links davon
+                        ui.spacing_mut().button_padding = Vec2::new(12.0, 5.0);
+                        let has = !self.project.ops.is_empty();
+                        let b = egui::Button::new(RichText::new("Mit Estlcam CNC fräsen").strong().color(crate::theme::ON_ACCENT)).fill(crate::theme::accent());
+                        if ui.add_enabled(has, b).on_hover_text("Speichert das Programm im Estlcam-Format und öffnet es in der Estlcam-Steuerung (Estlcam12_CNC). Es fährt nichts von selbst los.").clicked() {
+                            self.est_req = true;
+                        }
+                        let dark = |t: &str| egui::Button::new(RichText::new(t).color(Color32::from_rgb(200, 206, 216))).fill(Color32::from_rgb(35, 39, 47));
+                        if ui.add_enabled(has, dark("CNC-Programm speichern")).on_hover_text("G-Code-Datei schreiben – für grblHAL oder das Estlcam-Steuerprogramm").clicked() {
+                            self.export_gcode();
+                        }
+                        if ui.add_enabled(has, dark("An Maschine")).on_hover_text("Programm in den eingebauten grblHAL-Sender laden (Reiter Steuerung)").clicked() {
+                            self.send_to_machine();
+                        }
+                        ui.add_space(6.0);
+                    }
+                    let (txt, col) = if st.connected { (format!("● {} {}", st.port, st.state), Color32::from_rgb(90, 220, 120)) } else { ("○ nicht verbunden".to_string(), Color32::GRAY) };
                     ui.label(RichText::new(txt).color(col));
-                    ui.add_space(6.0);
-                    let has = !self.project.ops.is_empty();
-                    let b = egui::Button::new(RichText::new("▶ Mit Estlcam CNC fräsen").strong().color(crate::theme::ON_ACCENT)).fill(crate::theme::accent());
-                    let resp = ui.add_enabled(has, b);
-                    ui.add_space(2.0);
-                    if ui.add_enabled(has, egui::Button::new("An Maschine")).on_hover_text("Programm in den eingebauten grblHAL-Sender laden (Reiter Steuerung)").clicked() {
-                        self.send_to_machine();
-                    }
-                    if ui.add_enabled(has, egui::Button::new("G-Code speichern")).on_hover_text("G-Code-Datei schreiben – für grblHAL oder das Estlcam-Steuerprogramm").clicked() {
-                        self.export_gcode();
-                    }
-                    if resp.on_hover_text("Speichert das Programm im Estlcam-Format und öffnet es in der Estlcam-Steuerung (Estlcam12_CNC). Es fährt nichts von selbst los.").clicked() {
-                        self.est_req = true;
-                    }
                 });
             });
         });
@@ -3085,10 +3219,8 @@ impl eframe::App for App {
                 if self.sim_on {
                     // Aufbau wie die Simulation beim Drehen: oben Bedienung, links Anzeige, rechts G-Code
                     egui::TopBottomPanel::top("simbar").show(ctx, |ui| self.sim_bar(ui));
-                    egui::SidePanel::left("simdro").resizable(false).exact_width(240.0).show(ctx, |ui| {
-                        egui::ScrollArea::vertical().id_salt("simdroscroll").show(ui, |ui| self.sim_dro(ui));
-                    });
-                    egui::SidePanel::right("simcode").resizable(true).default_width(300.0).show(ctx, |ui| self.sim_code(ui));
+                    egui::SidePanel::left("simsteps_m").resizable(false).exact_width(248.0).show(ctx, |ui| self.sim_left(ui));
+                    egui::SidePanel::right("simcode").resizable(true).default_width(290.0).show(ctx, |ui| self.sim_code(ui));
                 } else {
                     egui::TopBottomPanel::bottom("mseq").frame(egui::Frame::new().fill(Color32::from_rgb(27, 30, 36)).inner_margin(egui::Margin::symmetric(12, 5))).show(ctx, |ui| self.sequence_bar(ui));
                 }
@@ -3337,19 +3469,33 @@ fn heightmap_mesh(hm: &cam::HeightMap) -> crate::gl3d::MeshData {
         return m;
     }
     let c = hm.cell;
-    let h = |i: usize, j: usize| hm.h[j * nx + i] as f64;
+    let h = |i: usize, j: usize| (hm.h[j * nx + i] as f64).max(hm.bottom);
     let xs = |i: usize| hm.x0 + (i as f64 + 0.5) * c;
     let ys = |j: usize| hm.y0 + (j as f64 + 0.5) * c;
+    // rundes Rohteil: Punkte außerhalb auf den Rand ziehen, Dreiecke ganz außerhalb weglassen
+    let out = |i: usize, j: usize| hm.round.map_or(false, |(m, r)| P::new(xs(i), ys(j)).dist(m) > r);
+    let xy = |i: usize, j: usize| -> [f64; 2] {
+        let p = P::new(xs(i), ys(j));
+        match hm.round {
+            Some((m, r)) if p.dist(m) > r => {
+                let k = r / p.dist(m);
+                [m.x + (p.x - m.x) * k, m.y + (p.y - m.y) * k]
+            }
+            _ => [p.x, p.y],
+        }
+    };
     // ab diesem Höhensprung zwischen Nachbarn ist es eine Wand (keine Schräge)
     let steep = (2.5 * c).max(0.05);
     let span = (hm.top - hm.bottom).max(0.01);
-    let top_col = [0.80f32, 0.70, 0.52, 1.0];
+    let top_col = crate::gl3d::rgba(simkit::ROH3);
+    let cut = crate::gl3d::rgba(simkit::FERTIG3);
     let col_at = |z: f64| -> [f32; 4] {
         let f = ((hm.top - z) / span).clamp(0.0, 1.0) as f32;
         if f < 1e-3 {
             top_col
         } else {
-            [0.55 + 0.2 * (1.0 - f), 0.68 + 0.12 * (1.0 - f), 0.86, 1.0]
+            let l = 1.0 - 0.18 * f;
+            [cut[0] * l, cut[1] * l, cut[2] * l, 1.0]
         }
     };
     let wall_col = |z_lo: f64, z_hi: f64| -> [f32; 4] {
@@ -3379,15 +3525,15 @@ fn heightmap_mesh(hm: &cam::HeightMap) -> crate::gl3d::MeshData {
             };
             let gx = grad((i > 0).then(|| h(i - 1, j)), (i + 1 < nx).then(|| h(i + 1, j)));
             let gy = grad((j > 0).then(|| h(i, j - 1)), (j + 1 < ny).then(|| h(i, j + 1)));
-            m.vertex([xs(i), ys(j), hc], [-gx, -gy, 1.0], col_at(hc));
+            m.vertex([xy(i, j)[0], xy(i, j)[1], hc], [-gx, -gy, 1.0], col_at(hc));
         }
     }
     // Schnittpunkt der Wand auf der Kante zwischen tieferer Zelle lo und höherer Zelle hi
     let cross = |lo: (usize, usize), hi: (usize, usize)| -> [f64; 2] {
         let (kl, kh) = (lo.1 * nx + lo.0, hi.1 * nx + hi.0);
-        let pl = [xs(lo.0), ys(lo.1)];
-        let ph = [xs(hi.0), ys(hi.1)];
-        let len = ((ph[0] - pl[0]).powi(2) + (ph[1] - pl[1]).powi(2)).sqrt();
+        let pl = xy(lo.0, lo.1);
+        let ph = xy(hi.0, hi.1);
+        let len = ((ph[0] - pl[0]).powi(2) + (ph[1] - pl[1]).powi(2)).sqrt().max(1e-9);
         let hl = hm.h[kl];
         // Wand von der unberührten Oberfläche: Abstand zur gesamten gefrästen Fläche (jede Tiefe)
         if hm.h[kh] as f64 >= hm.top - 1e-3 && hm.sda[kl].is_finite() && hm.sda[kh].is_finite() && hm.sda[kl] < 0.0 && hm.sda[kh] >= 0.0 {
@@ -3407,6 +3553,9 @@ fn heightmap_mesh(hm: &cam::HeightMap) -> crate::gl3d::MeshData {
     let up = [0.0, 0.0, 1.0];
     let tri = |m: &mut MeshData, a: (usize, usize), b: (usize, usize), cc: (usize, usize)| {
         let ids = [a, b, cc];
+        if ids.iter().all(|q| out(q.0, q.1)) {
+            return;
+        }
         let hs = [h(a.0, a.1), h(b.0, b.1), h(cc.0, cc.1)];
         let hmax = hs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         let hmin = hs.iter().copied().fold(f64::INFINITY, f64::min);
@@ -3430,7 +3579,7 @@ fn heightmap_mesh(hm: &cam::HeightMap) -> crate::gl3d::MeshData {
         let (hl, h1, h2) = (hs[lone], hs[o1], hs[o2]);
         let x1 = if high[lone] { cross(p1, pl) } else { cross(pl, p1) };
         let x2 = if high[lone] { cross(p2, pl) } else { cross(pl, p2) };
-        let pos = |q: (usize, usize), z: f64| [xs(q.0), ys(q.1), z];
+        let pos = |q: (usize, usize), z: f64| [xy(q.0, q.1)[0], xy(q.0, q.1)[1], z];
         // allein stehende Ecke
         let cl = col_at(hl);
         let a0 = m.vertex(pos(pl, hl), up, cl);
@@ -3449,7 +3598,7 @@ fn heightmap_mesh(hm: &cam::HeightMap) -> crate::gl3d::MeshData {
         let l = (d[0] * d[0] + d[1] * d[1]).sqrt();
         if l > 1e-9 {
             let mut n = [-d[1] / l, d[0] / l, 0.0];
-            let lowp = if high[lone] { [xs(p1.0), ys(p1.1)] } else { [xs(pl.0), ys(pl.1)] };
+            let lowp = if high[lone] { xy(p1.0, p1.1) } else { xy(pl.0, pl.1) };
             if (lowp[0] - x1[0]) * n[0] + (lowp[1] - x1[1]) * n[1] < 0.0 {
                 n = [-n[0], -n[1], 0.0];
             }
@@ -3476,8 +3625,29 @@ fn heightmap_mesh(hm: &cam::HeightMap) -> crate::gl3d::MeshData {
         }
     }
     // Seitenwände bis zum Boden und Boden
-    let wall = [0.70f32, 0.60, 0.44, 1.0];
+    let wall = [top_col[0] * 0.88, top_col[1] * 0.88, top_col[2] * 0.88, 1.0];
     let bot = hm.bottom - 0.01;
+    if let Some((c0, r)) = hm.round {
+        // Mantel und Boden des runden Rohteils
+        let n = 360usize;
+        let mid = m.vertex([c0.x, c0.y, bot], [0.0, 0.0, -1.0], wall);
+        let at = |k: usize| {
+            let a = std::f64::consts::TAU * k as f64 / n as f64;
+            let (x, y) = (c0.x + r * a.cos(), c0.y + r * a.sin());
+            let q = |v: f64, o: f64, m: usize| (((v - o) / c - 0.5).round().max(0.0) as usize).min(m - 1);
+            (x, y, h(q(x - 0.7 * c * a.cos(), hm.x0, nx), q(y - 0.7 * c * a.sin(), hm.y0, ny)), a)
+        };
+        for k in 0..n {
+            let (p, q) = (at(k), at(k + 1));
+            let nn = |a: f64| [a.cos(), a.sin(), 0.0];
+            let v = [m.vertex([p.0, p.1, p.2], nn(p.3), wall), m.vertex([q.0, q.1, q.2], nn(q.3), wall), m.vertex([q.0, q.1, bot], nn(q.3), wall), m.vertex([p.0, p.1, bot], nn(p.3), wall)];
+            m.tri(v[0], v[1], v[2]);
+            m.tri(v[0], v[2], v[3]);
+            let b = [m.vertex([p.0, p.1, bot], [0.0, 0.0, -1.0], wall), m.vertex([q.0, q.1, bot], [0.0, 0.0, -1.0], wall)];
+            m.tri(mid, b[1], b[0]);
+        }
+        return m;
+    }
     let edges: [(Vec<(usize, usize)>, [f64; 3]); 4] = [
         ((0..nx).map(|i| (i, 0)).collect(), [0.0, -1.0, 0.0]),
         ((0..nx).map(|i| (i, ny - 1)).collect(), [0.0, 1.0, 0.0]),

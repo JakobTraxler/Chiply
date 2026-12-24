@@ -2018,3 +2018,18 @@ fn stech_rough_stays_low() {
         assert!(z_way < 700.0, "{:?} {}", st, z_way);
     }
 }
+
+/// Steigung ändern macht das Gewinde nicht tiefer
+#[test]
+fn thread_depth_stays_when_pitch_changes() {
+    use crate::lathe::*;
+    let mut t = ThreadOp { pitch: 1.5, angle: 60.0, major: 20.0, depth: 0.0, ..Default::default() };
+    let h = thread_depth(&t, false);
+    t.pitch = 2.5;
+    keep_depth(&mut t, false, 1.5);
+    assert!((thread_depth(&t, false) - h).abs() < 1e-3);
+    t.pitch = 1.0;
+    keep_depth(&mut t, false, 2.5);
+    assert!((thread_depth(&t, false) - h).abs() < 1e-3);
+    assert!((norm_depth(&t, false) - 0.6134).abs() < 1e-6);
+}

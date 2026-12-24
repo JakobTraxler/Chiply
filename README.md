@@ -31,6 +31,8 @@ Teil laden, Bearbeitungen anklicken, Programm speichern. Chiply erzeugt aus STEP
 - **Gleicher Aufbau wie beim Drehen:** links die Funktionen, oben rechts die Werkzeuge, unten rechts die Eigenschaften.
 - **Ablauf wie in Estlcam:** Werkzeug, Funktion, Tiefe, dann eine oder viele Konturen anklicken oder aufziehen. Die Werte gelten für alle, auf Wunsch einzeln aufteilen.
 - **Taschen** konturparallel, als Spirale, adaptiv (gleichbleibender Eingriff), im Zickzack, einseitig oder mit Wirbelfräsen. Inseln bleiben stehen, wenn man sie auswählt, Restecken räumt ein kleinerer Fräser.
+- **Volle Fräserbreite in der Zeichnung:** Man sieht sofort, was in den Ecken stehen bleibt.
+- **Rohteil einzeichnen** (Rechteck oder Kreis), verschieben und den Nullpunkt darauf setzen.
 - **Eintauchen** mit Helix, Rampe, senkrecht oder in ein vorgebohrtes Loch.
 - **Laufweg optimieren:** wenig Werkzeugwechsel, kurze Wege.
 - **Text** mit jeder Schrift des Rechners oder einer einlinigen Gravurschrift, **V-Carving** für Schriften und Verzierungen.

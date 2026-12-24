@@ -814,6 +814,7 @@ impl App {
                                     th.angle = 60.0;
                                     th.tpi = 0.0;
                                     th.taper = 0.0;
+                                    th.depth = 0.0;
                                 }
                             }
                         });
@@ -829,9 +830,11 @@ impl App {
                         fld(ui, egui::DragValue::new(&mut th.spring).speed(0.03).range(0..=10), true, "Durchgänge ohne Zustellung am Ende – machen das Gewinde maßhaltig");
                         ui.end_row();
                         lab(ui, "Steigung", "");
+                        let p0 = th.pitch;
                         if fld(ui, dv(&mut th.pitch).speed(0.01).range(0.1..=20.0).max_decimals(3).suffix(" mm"), false, "Steigung. Weicht sie von der Norm ab, wird es ein eigenes Gewinde.").changed() {
                             th.name = CUSTOM_THREAD.into();
                             th.tpi = 0.0;
+                            keep_depth(th, internal, p0);
                         }
                         lab(ui, "Länge", "");
                         let sg = if th.z_b < th.z_a { -1.0 } else { 1.0 };
@@ -851,6 +854,18 @@ impl App {
                             th.name = CUSTOM_THREAD.into();
                         }
                         ui.end_row();
+                        // Tiefe von Hand oder nach einer neuen Steigung: Normtiefe anbieten
+                        let nh = norm_depth(th, internal);
+                        let off = th.depth > 0.0 && (th.depth - nh).abs() > 0.002;
+                        if off {
+                            lab(ui, "", "");
+                            ui.label("");
+                            lab(ui, "", "");
+                            if ui.add_sized([98.0, 22.0], egui::Button::new(RichText::new(format!("Norm {}", komma(nh, 3))).size(12.0).color(theme::accent())).fill(BTN).stroke(Stroke::new(1.0f32, theme::accent()))).on_hover_text("Tiefe passend zu Steigung und Flankenwinkel übernehmen").clicked() {
+                                th.depth = 0.0;
+                            }
+                            ui.end_row();
+                        }
                         info = format!("Ø {} · {} · {}", komma(th.major, 2), if th.right_hand { "rechts" } else { "links" }, if th.flank { "Zustellung über die Flanke" } else { "Zustellung radial" });
                     }
                     n_rpm(ui, &mut op);
@@ -1724,6 +1739,7 @@ pub(super) fn thread_sketch(ui: &mut Ui, t: &mut ThreadOp, internal: bool, m: &m
     let before = t.pitch;
     if field(ui, "p", Pos2::new((xa + xb) / 2.0, yp), 98.0, dv(&mut t.pitch).prefix("P ").suffix(" mm").speed(0.01).range(0.1..=20.0).max_decimals(4), "Steigung: Abstand von Rille zu Rille") && (t.pitch - before).abs() > 1e-9 {
         t.tpi = 0.0;
+        keep_depth(t, internal, before);
         // M20 mit 1,5 heißt M20×1,5; alles andere wird ein eigenes Gewinde
         let base: String = t.name.split(|c| c == 'x' || c == '×').next().unwrap_or("").trim().to_string();
         t.name = match THREADS.iter().find(|x| x.0 == base) {

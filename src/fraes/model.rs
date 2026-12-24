@@ -544,16 +544,16 @@ impl OpKind {
     }
     pub fn color(&self) -> [u8; 3] {
         match self {
-            OpKind::KonturAussen => [80, 170, 255],
-            OpKind::KonturInnen => [90, 220, 140],
-            OpKind::AufLinie => [230, 120, 230],
-            OpKind::Tasche => [255, 200, 70],
-            OpKind::Bohren => [255, 110, 90],
-            OpKind::GewindeInnen => [0, 220, 220],
-            OpKind::GewindeAussen => [180, 160, 255],
-            OpKind::Kreistasche => [255, 160, 60],
-            OpKind::Fase => [240, 230, 120],
-            OpKind::VCarve => [255, 130, 200],
+            // Gleiche Farben wie LOpKind::color beim Drehen
+            OpKind::KonturAussen => [40, 190, 95],
+            OpKind::KonturInnen => [140, 210, 30],
+            OpKind::AufLinie => [155, 110, 255],
+            OpKind::Tasche => [255, 128, 32],
+            OpKind::Kreistasche => [245, 175, 20],
+            OpKind::Bohren => [59, 140, 255],
+            OpKind::GewindeInnen | OpKind::GewindeAussen => [236, 72, 153],
+            OpKind::Fase => [20, 184, 166],
+            OpKind::VCarve => [110, 120, 250],
         }
     }
 }
@@ -1030,6 +1030,49 @@ pub struct Zero {
     /// Materialstärke für Z0 unten (0 = tiefste Bearbeitung)
     #[serde(default)]
     pub thickness: f64,
+    /// X0 Y0 am eingezeichneten Rohteil statt am Teil
+    #[serde(default)]
+    pub rohteil: bool,
+}
+
+/// Rohteil in der Draufsicht: Rechteck oder Kreis
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Rohteil {
+    pub rund: bool,
+    /// Mitte in Zeichnungskoordinaten
+    pub c: P,
+    /// Breite und Höhe, beim Kreis beide = Durchmesser
+    pub w: f64,
+    pub h: f64,
+    /// Dicke (0 = so tief wie gefräst wird)
+    #[serde(default)]
+    pub z: f64,
+}
+
+impl Rohteil {
+    pub fn bbox(&self) -> BBox {
+        let d = P::new(self.w / 2.0, self.h / 2.0);
+        BBox { min: self.c.sub(d), max: self.c.add(d) }
+    }
+    /// Abstand eines Punkts zum Rand (positiv = innerhalb)
+    pub fn margin(&self, p: P) -> f64 {
+        if self.rund {
+            self.w / 2.0 - self.c.dist(p)
+        } else {
+            (self.w / 2.0 - (p.x - self.c.x).abs()).min(self.h / 2.0 - (p.y - self.c.y).abs())
+        }
+    }
+    /// Aus zwei Punkten aufgezogen: Rechteck von Ecke zu Ecke, Kreis aus der Mitte
+    pub fn aus(rund: bool, a: P, b: P, z: f64) -> Self {
+        let g = |v: f64| (v * 2.0).round() / 2.0;
+        if rund {
+            let d = (2.0 * g(a.dist(b))).max(1.0);
+            Rohteil { rund, c: P::new(g(a.x), g(a.y)), w: d, h: d, z }
+        } else {
+            let (x0, x1, y0, y1) = (g(a.x.min(b.x)), g(a.x.max(b.x)), g(a.y.min(b.y)), g(a.y.max(b.y)));
+            Rohteil { rund, c: P::new((x0 + x1) / 2.0, (y0 + y1) / 2.0), w: (x1 - x0).max(1.0), h: (y1 - y0).max(1.0), z }
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -1049,6 +1092,9 @@ pub struct Project {
     /// Texte (zum erneuten Bearbeiten)
     #[serde(default)]
     pub texts: Vec<crate::fraes::schrift::TextObj>,
+    /// eingezeichnetes Rohteil
+    #[serde(default)]
+    pub stock: Option<Rohteil>,
 }
 
 impl Project {
@@ -1062,10 +1108,34 @@ impl Project {
         }
         bb
     }
+    /// Kleinster Abstand der Konturen zum Rand des Rohteils (negativ = ragt hinaus)
+    pub fn stock_margin(&self) -> Option<f64> {
+        let s = self.stock.as_ref()?;
+        self.contours.iter().flat_map(|c| c.pts.iter()).map(|p| s.margin(*p)).min_by(f64::total_cmp)
+    }
+    /// Rohteil passend um das Teil, mit Platz für den Fräser außen herum (mindestens 5 mm)
+    pub fn stock_around(&self, rund: bool) -> Rohteil {
+        let bb = self.part_bbox();
+        let z = self.stock.as_ref().map_or(0.0, |s| s.z);
+        if !bb.is_valid() {
+            return Rohteil { rund, c: P::new(50.0, 50.0), w: 100.0, h: 100.0, z };
+        }
+        let c = P::new((bb.min.x + bb.max.x) / 2.0, (bb.min.y + bb.max.y) / 2.0);
+        let cut = self.ops.iter().filter(|o| o.enabled && o.kind == OpKind::KonturAussen).filter_map(|o| self.tool(o.tool_id)).map(|t| t.diameter + 2.0).fold(5.0, f64::max);
+        if rund {
+            let r = self.contours.iter().flat_map(|k| k.pts.iter()).map(|p| p.dist(c)).fold(0.0, f64::max);
+            let d = (2.0 * (r + cut)).ceil();
+            Rohteil { rund, c, w: d, h: d, z }
+        } else {
+            Rohteil { rund, c, w: (bb.max.x - bb.min.x + 2.0 * cut).ceil(), h: (bb.max.y - bb.min.y + 2.0 * cut).ceil(), z }
+        }
+    }
     /// Materialstärke für „Z0 unten“: eingetragen oder die tiefste Bearbeitung
     pub fn thickness(&self) -> f64 {
         if self.zero.thickness > 0.0 {
             self.zero.thickness
+        } else if let Some(s) = self.stock.as_ref().filter(|s| s.z > 0.0) {
+            s.z
         } else {
             self.ops.iter().filter(|o| o.enabled).map(|o| o.depth - o.z_top).fold(0.0, f64::max)
         }
@@ -1076,7 +1146,10 @@ impl Project {
             ZeroPos::Zeichnung => P::new(0.0, 0.0),
             ZeroPos::Punkt => self.zero.pt,
             pos => {
-                let bb = self.part_bbox();
+                let bb = match self.stock.as_ref().filter(|_| self.zero.rohteil) {
+                    Some(s) => s.bbox(),
+                    None => self.part_bbox(),
+                };
                 match pos.frac() {
                     Some((fx, fy)) if bb.is_valid() => P::new(bb.min.x + fx * (bb.max.x - bb.min.x), bb.min.y + fy * (bb.max.y - bb.min.y)),
                     _ => P::new(0.0, 0.0),

@@ -29,10 +29,24 @@ pub(super) struct Pick {
     pub frisch: bool,
 }
 
+/// Was beim Ziehen am Rohteil passiert
+#[derive(Clone, Copy, Debug)]
+pub enum Griff {
+    Neu(P),
+    Schieben(P),
+    /// Seite in X und Y (−1, 0, 1); beim Kreis immer der Rand
+    Rand(i32, i32),
+}
+
 pub(super) struct MillUi {
     fly: Option<Fly>,
     pub pick: Option<Pick>,
     clip: Option<Operation>,
+    /// Rohteil einzeichnen
+    pub roh: bool,
+    pub roh_rund: bool,
+    pub griff: Option<Griff>,
+    pub griff_alt: Option<Rohteil>,
     /// Einstellungen für die nächste Bearbeitung (vor dem Anklicken der Konturen)
     pub neu: Option<Operation>,
     pub neu_thr: Option<String>,
@@ -92,7 +106,7 @@ fn vorlagen_file() -> Option<PathBuf> {
 
 impl Default for MillUi {
     fn default() -> Self {
-        MillUi { fly: None, pick: None, clip: None, neu: None, neu_thr: None, last: Vec::new(), act_tool: None, table_open: true, tool_win: false, adv: false, msg_open: false, tools_dirty: false, cursor: None, way: None, text: None, font_find: String::new(), arrange: false, grab: None, arr: Arr::default(), vorl: None }
+        MillUi { fly: None, pick: None, clip: None, roh: false, roh_rund: false, griff: None, griff_alt: None, neu: None, neu_thr: None, last: Vec::new(), act_tool: None, table_open: true, tool_win: false, adv: false, msg_open: false, tools_dirty: false, cursor: None, way: None, text: None, font_find: String::new(), arrange: false, grab: None, arr: Arr::default(), vorl: None }
     }
 }
 
@@ -155,16 +169,18 @@ impl App {
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.finish_pick();
             self.mu.fly = None;
+            self.mu.roh = false;
         }
         #[derive(Clone, Copy, PartialEq)]
         enum F {
             Wahl,
             Op(OpKind),
             Fly(Fly),
+            Roh,
             Null,
             Sim,
         }
-        let list: [(F, Icon, &str, &str); 10] = [
+        let list: [(F, Icon, &str, &str); 11] = [
             (F::Wahl, Icon::Select, "Auswählen", "Konturen und Bearbeitungen anklicken. Strg+Klick wählt mehrere, Rahmen aufziehen wählt alles darin. Esc führt immer hierher zurück."),
             (F::Op(OpKind::KonturAussen), Icon::MillOut, "Außen", OpKind::KonturAussen.help()),
             (F::Op(OpKind::KonturInnen), Icon::MillIn, "Innen", OpKind::KonturInnen.help()),
@@ -173,13 +189,15 @@ impl App {
             (F::Fly(Fly::Gravur), Icon::Engrave, "Gravur", "Auf der Linie gravieren oder V-Carving für Schriften und Verzierungen"),
             (F::Fly(Fly::Gewinde), Icon::ThreadMillIn, "Gewinde", "Gewinde fräsen – innen oder außen"),
             (F::Op(OpKind::Fase), Icon::Chamfer, "Fase", OpKind::Fase.help()),
+            (F::Roh, Icon::Stock, "Rohteil", "Rohteil als Rechteck oder Kreis über die Zeichnung ziehen: Man sieht, ob das Teil hineinpasst, und kann den Nullpunkt darauf setzen"),
             (F::Null, Icon::Zero, "Nullpunkt", "Werkstück-Nullpunkt X0 Y0 Z0 festlegen"),
             (F::Sim, Icon::Play, "Vorschau", "Programm abspielen und den Abtrag ansehen"),
         ];
         let bh = ((rect.height() - 36.0) / list.len() as f32 - 5.0).clamp(36.0, 58.0);
         let cur = self.mu.pick.map(|p| p.kind).or(self.sel_op.and_then(|i| self.project.ops.get(i)).map(|o| o.kind));
         let is = |f: F| match f {
-            F::Wahl => cur.is_none() && self.mu.fly.is_none() && !self.zero_open,
+            F::Wahl => cur.is_none() && self.mu.fly.is_none() && !self.zero_open && !self.mu.roh,
+            F::Roh => self.mu.roh,
             F::Null => self.zero_open,
             F::Sim => false,
             F::Op(k) => cur == Some(k) && self.mu.fly.is_none(),
@@ -228,6 +246,9 @@ impl App {
             let same = matches!(f, F::Fly(g) if self.mu.fly == Some(g));
             self.mu.fly = None;
             self.mu.pick = None;
+            if f != F::Roh && f != F::Null {
+                self.mu.roh = false;
+            }
             match f {
                 F::Wahl => {
                     self.sel_op = None;
@@ -236,6 +257,17 @@ impl App {
                 F::Op(k) => self.start_kind(k),
                 F::Fly(g) if !same => self.mu.fly = Some(g),
                 F::Fly(_) => {}
+                F::Roh => {
+                    self.mu.roh = !self.mu.roh;
+                    self.mu.neu = None;
+                    self.sel.clear();
+                    self.sel_op = None;
+                    self.view.d3 = false;
+                    match &self.project.stock {
+                        Some(s) => self.mu.roh_rund = s.rund,
+                        None => self.project.stock = Some(self.project.stock_around(self.mu.roh_rund)),
+                    }
+                }
                 F::Null => self.zero_open = !self.zero_open,
                 F::Sim => {
                     self.sim_on = true;
@@ -551,6 +583,7 @@ impl App {
                 ui.set_width(398.0);
                 match sel {
                     Some(i) => self.op_props(ui, Some(i)),
+                    None if self.mu.roh => self.stock_props(ui),
                     None if neu => self.op_props(ui, None),
                     None => self.part_props(ui),
                 }
@@ -564,6 +597,101 @@ impl App {
                 });
             }
         });
+    }
+
+    /// Rohteil: Form, Maße, Lage und ob das Teil hineinpasst
+    fn stock_props(&mut self, ui: &mut Ui) {
+        let b = |ui: &mut Ui, t: &str, tip: &str| ui.add(egui::Button::new(RichText::new(t).size(12.5)).fill(BTN).stroke(Stroke::new(1.0f32, LINE))).on_hover_text(tip).clicked();
+        let mut close = false;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Rohteil").strong().size(15.0).color(TXT));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| close = ui.add(egui::Button::new(RichText::new("×").size(18.0).color(MUTED)).frame(false)).on_hover_text("Fertig (Esc)").clicked());
+        });
+        ui.label(RichText::new("In der Zeichnung aufziehen, innen verschieben, am Rand die Größe ändern").size(12.5).color(MUTED));
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            for (rund, t) in [(false, "Rechteck"), (true, "Kreis")] {
+                let on = self.mu.roh_rund == rund;
+                if ui.add(egui::Button::new(RichText::new(t).size(12.5).color(if on { theme::ON_ACCENT } else { TXT })).fill(if on { theme::accent() } else { BTN }).stroke(Stroke::new(1.0f32, if on { theme::accent() } else { LINE }))).clicked() && !on {
+                    self.mu.roh_rund = rund;
+                    self.project.stock = Some(self.project.stock_around(rund));
+                }
+            }
+            ui.add_space(8.0);
+            if b(ui, "Passend zum Teil", "Rohteil um das Teil legen, mit genug Rand für den Fräser") {
+                self.project.stock = Some(self.project.stock_around(self.mu.roh_rund));
+            }
+            if b(ui, "Entfernen", "Ohne Rohteil arbeiten") {
+                self.project.stock = None;
+                self.project.zero.rohteil = false;
+                close = true;
+            }
+        });
+        ui.add_space(4.0);
+        let part = self.project.part_bbox();
+        if let Some(s) = self.project.stock.as_mut() {
+            egui::Grid::new("roh").num_columns(4).spacing([8.0, 6.0]).show(ui, |ui| {
+                fn mm(v: &mut f64) -> egui::DragValue<'_> {
+                    dvk(v).speed(0.2).max_decimals(2).suffix(" mm")
+                }
+                if s.rund {
+                    lab(ui, "Durchmesser", "");
+                    if fld(ui, mm(&mut s.w).range(1.0..=5000.0), true, "Durchmesser des Rohteils").changed() {
+                        s.h = s.w;
+                    }
+                } else {
+                    lab(ui, "Breite", "in X");
+                    fld(ui, mm(&mut s.w).range(1.0..=5000.0), true, "Breite in X – das Rohteil bleibt um seine Mitte");
+                    lab(ui, "Höhe", "in Y");
+                    fld(ui, mm(&mut s.h).range(1.0..=5000.0), true, "Höhe in Y – das Rohteil bleibt um seine Mitte");
+                    ui.end_row();
+                }
+                lab(ui, "Dicke", "");
+                fld(ui, dv0(&mut s.z, "wie Tiefe", " mm").speed(0.1).range(0.0..=1000.0), false, "Materialstärke. Damit zeigt die Simulation Durchbrüche, und „Z0 unten“ stimmt. 0 = so tief wie gefräst wird.");
+                ui.end_row();
+                if part.is_valid() {
+                    // Abstand der Mitte des Rohteils zur Mitte des Teils
+                    let m = P::new((part.min.x + part.max.x) / 2.0, (part.min.y + part.max.y) / 2.0);
+                    let (mut x, mut y) = (s.c.x - m.x, s.c.y - m.y);
+                    let tip = "Versatz des Rohteils zur Mitte des Teils. 0 = mittig.";
+                    lab(ui, "Versatz X", tip);
+                    if fld(ui, mm(&mut x).range(-5000.0..=5000.0), false, tip).changed() {
+                        s.c.x = m.x + x;
+                    }
+                    lab(ui, "Versatz Y", tip);
+                    if fld(ui, mm(&mut y).range(-5000.0..=5000.0), false, tip).changed() {
+                        s.c.y = m.y + y;
+                    }
+                    ui.end_row();
+                }
+            });
+        }
+        if let (Some(m), Some(s)) = (self.project.stock_margin(), self.project.stock.clone()) {
+            ui.add_space(3.0);
+            let deep = self.project.ops.iter().filter(|o| o.enabled).map(|o| o.depth - o.z_top).fold(0.0, f64::max);
+            let (t, c) = if m < -1e-6 { (format!("Achtung: Das Teil ragt {} mm über das Rohteil hinaus", komma(-m, 2)), Color32::from_rgb(240, 200, 80)) } else { (format!("Teil passt hinein · kleinster Rand {} mm", komma(m, 2)), theme::accent()) };
+            ui.label(RichText::new(t).size(12.5).color(c));
+            if s.z > 0.0 && deep > s.z + 1e-6 {
+                ui.label(RichText::new(format!("Fräst {} mm tiefer als das Rohteil dick ist", komma(deep - s.z, 2))).size(12.5).color(MUTED));
+            }
+            ui.add_space(3.0);
+            let on = self.project.zero.rohteil;
+            let t = if on { format!("Nullpunkt: Rohteil {}", self.project.zero.pos.label()) } else { "Nullpunkt aufs Rohteil setzen".to_string() };
+            if ui.add_sized([398.0, 28.0], egui::Button::new(RichText::new(t).color(theme::accent())).fill(BTN).stroke(Stroke::new(1.0f32, theme::accent()))).on_hover_text("X0 Y0 auf eine Ecke, Kante oder die Mitte des Rohteils legen").clicked() {
+                if !on {
+                    self.project.zero.rohteil = true;
+                    if s.rund {
+                        self.project.zero.pos = ZeroPos::Mitte;
+                    } else if self.project.zero.pos.frac().is_none() {
+                        self.project.zero.pos = ZeroPos::LinksVorne;
+                    }
+                }
+                self.zero_open = true;
+            }
+        }
+        if close {
+            self.mu.roh = false;
+        }
     }
 
     /// Nichts gewählt: was ist in der Zeichnung, was ist angeklickt?
@@ -1068,7 +1196,7 @@ impl App {
                     b(ui, Icon::Trash, "Löschen", "del", has, false, "Bearbeitung löschen (Entf)");
                     ui.separator();
                     b(ui, Icon::Fit, "Einpassen", "fit", true, false, "Zeichnung einpassen (F)");
-                    b(ui, Icon::Width, "Breite", "width", true, self.show_width, "Bahnen in voller Fräserbreite zeigen");
+                    b(ui, Icon::Width, "Breite", "width", true, self.show_width, "Fläche zeigen, die der Fräser abträgt. Rot = bleibt in der Tasche stehen, weil der Fräser nicht hinkommt.");
                     b(ui, Icon::Cube, "3D", "3d", true, self.view.d3, "Räumliche Ansicht ein/aus");
                 });
             });

@@ -63,6 +63,7 @@ pub enum Icon {
     Text,
     Arrange,
     VCarve,
+    Stock,
 }
 
 /// Zeichnet ein Symbol in `r` (etwa 30×24 px)
@@ -431,6 +432,11 @@ pub fn paint(p: &egui::Painter, r: Rect, icon: Icon, col: Color32) {
             poly(&[(0.25, 0.35), (0.6, 0.35), (0.6, 0.9), (0.25, 0.9)], part_fill, s);
             poly(&[(0.25, 0.35), (0.42, 0.12), (0.77, 0.12), (0.6, 0.35)], part_fill, s);
             poly(&[(0.6, 0.35), (0.77, 0.12), (0.77, 0.67), (0.6, 0.9)], part_fill, s);
+        }
+        Icon::Stock => {
+            // Rohteil mit Teil darin
+            p.rect(Rect::from_min_max(at(0.04, 0.08), at(0.96, 0.92)), 2.0, col.gamma_multiply(0.22), s, egui::StrokeKind::Middle);
+            p.circle_stroke(at(0.5, 0.5), r.height() * 0.24, s);
         }
         Icon::Width => {
             path(&[(0.08, 0.5), (0.92, 0.5)], Stroke::new(r.height() * 0.32, col.gamma_multiply(0.35)));

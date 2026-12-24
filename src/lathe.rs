@@ -1079,18 +1079,19 @@ impl LOpKind {
     ];
     pub fn color(&self) -> [u8; 3] {
         match self {
-            LOpKind::Plandrehen => [255, 170, 80],
-            LOpKind::SchruppenAussen => [80, 170, 255],
-            LOpKind::SchlichtenAussen => [90, 230, 140],
-            LOpKind::Einstechen => [255, 110, 90],
-            LOpKind::Bohren => [230, 120, 230],
-            LOpKind::SchruppenInnen => [120, 140, 255],
-            LOpKind::SchlichtenInnen => [140, 230, 200],
-            LOpKind::GewindeAussen => [0, 220, 220],
-            LOpKind::GewindeInnen => [200, 180, 255],
-            LOpKind::Abstechen => [255, 80, 80],
-            LOpKind::Freistich => [255, 190, 120],
-            LOpKind::Pause => [200, 200, 210],
+            // Gleiche Farben wie OpKind::color beim Fräsen: Räumen orange, Schlichten/Kontur grün,
+            // Bohren blau, Gewinde pink, Einstechen/Gravur violett
+            LOpKind::Plandrehen => [20, 184, 166],
+            LOpKind::SchruppenAussen => [255, 128, 32],
+            LOpKind::SchlichtenAussen => [40, 190, 95],
+            LOpKind::Einstechen => [155, 110, 255],
+            LOpKind::Bohren => [59, 140, 255],
+            LOpKind::SchruppenInnen => [245, 175, 20],
+            LOpKind::SchlichtenInnen => [140, 210, 30],
+            LOpKind::GewindeAussen | LOpKind::GewindeInnen => [236, 72, 153],
+            LOpKind::Abstechen => [239, 68, 68],
+            LOpKind::Freistich => [110, 120, 250],
+            LOpKind::Pause => [120, 126, 138],
         }
     }
     pub fn default_tool_kind(&self) -> LToolKind {
@@ -1105,7 +1106,7 @@ impl LOpKind {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ThreadOp {
     pub name: String,
     pub major: f64,
@@ -2377,6 +2378,21 @@ pub fn thread_core_d(t: &ThreadOp, internal: bool) -> f64 {
     } else {
         t.major - 1.0825 * t.pitch
     }
+}
+
+/// Steigung wurde von `p0` geändert: die Tiefe bleibt, wie sie war (statt mit der Steigung mitzuwachsen)
+pub fn keep_depth(t: &mut ThreadOp, internal: bool, p0: f64) {
+    if t.depth <= 0.0 && (t.pitch - p0).abs() > 1e-9 {
+        let p = std::mem::replace(&mut t.pitch, p0);
+        let h = thread_depth(t, internal);
+        t.pitch = p;
+        t.depth = (h * 1000.0).round() / 1000.0;
+    }
+}
+
+/// Tiefe nach Norm für Steigung und Flankenwinkel
+pub fn norm_depth(t: &ThreadOp, internal: bool) -> f64 {
+    thread_depth(&ThreadOp { depth: 0.0, ..t.clone() }, internal)
 }
 
 pub fn thread_depth(t: &ThreadOp, internal: bool) -> f64 {

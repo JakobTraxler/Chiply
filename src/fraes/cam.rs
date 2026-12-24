@@ -2115,6 +2115,10 @@ pub struct HeightMap {
     pub sda: Vec<f32>,
     pub done_until: f64,
     pub dirty: bool,
+    /// rundes Rohteil: Mitte und Radius
+    pub round: Option<(P, f64)>,
+    /// Dicke des Rohteils bekannt: Durchbrüche sind offen
+    pub thick: bool,
 }
 
 impl HeightMap {
@@ -2128,7 +2132,7 @@ impl HeightMap {
         let nx = ((bb.max.x - bb.min.x) / cell).ceil() as usize + 1;
         let ny = ((bb.max.y - bb.min.y) / cell).ceil() as usize + 1;
         let n = nx * ny;
-        HeightMap { x0: bb.min.x, y0: bb.min.y, cell, nx, ny, top, bottom, h: vec![top as f32; n], sd: vec![f32::INFINITY; n], zn: vec![f32::INFINITY; n], sdn: vec![f32::INFINITY; n], sda: vec![f32::INFINITY; n], done_until: 0.0, dirty: true }
+        HeightMap { x0: bb.min.x, y0: bb.min.y, cell, nx, ny, top, bottom, h: vec![top as f32; n], sd: vec![f32::INFINITY; n], zn: vec![f32::INFINITY; n], sdn: vec![f32::INFINITY; n], sda: vec![f32::INFINITY; n], done_until: 0.0, dirty: true, round: None, thick: false }
     }
     fn stamp(&mut self, tool: Option<&Tool>, p: P3) {
         if p.z >= self.top {

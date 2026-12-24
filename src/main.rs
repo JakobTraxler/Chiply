@@ -16,6 +16,7 @@ mod sender;
 #[cfg(not(test))]
 mod shell;
 mod sim;
+mod simkit;
 mod sketch;
 mod step;
 mod theme;

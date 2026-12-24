@@ -1900,3 +1900,33 @@ fn start_depth_warns_without_pocket() {
     p.ops = vec![t, b];
     assert!(!generate(&p).warnings.iter().any(|w| w.contains("Starttiefe")));
 }
+
+#[test]
+fn stock_zero_and_margin() {
+    let mut p = Project { contours: vec![rect(10.0, 10.0, 60.0, 40.0), circ(40.0, 30.0, 6.0)], ops: vec![], ..project() };
+    p.stock = Some(p.stock_around(false));
+    let b = p.stock.as_ref().unwrap().bbox();
+    assert_eq!((b.min, b.max), (P::new(5.0, 5.0), P::new(75.0, 55.0)));
+    assert!((p.stock_margin().unwrap() - 5.0).abs() < 1e-9);
+    p.zero = Zero::default();
+    assert_eq!(p.zero_xyz().0, P::new(10.0, 10.0));
+    p.zero.rohteil = true;
+    assert_eq!(p.zero_xyz().0, P::new(5.0, 5.0));
+    // Kreis um die Ecken, verschoben ragt das Teil hinaus
+    let mut s = p.stock_around(true);
+    assert!(s.w / 2.0 > 30f64.hypot(20.0));
+    s.c.x += 20.0;
+    s.z = 8.0;
+    p.stock = Some(s);
+    p.zero.pos = ZeroPos::Mitte;
+    p.zero.bottom = true;
+    assert!(p.stock_margin().unwrap() < 0.0);
+    assert_eq!(p.zero_xyz(), (P::new(60.0, 30.0), 8.0));
+    // aufziehen in beliebiger Richtung
+    let r = Rohteil::aus(false, P::new(50.2, 40.0), P::new(-9.9, 10.1), 3.0);
+    assert_eq!((r.c, r.w, r.h, r.z), (P::new(20.0, 25.0), 60.0, 30.0, 3.0));
+    // ohne Rohteil gilt wieder das Teil
+    p.stock = None;
+    p.zero = Zero { rohteil: true, ..Zero::default() };
+    assert_eq!(p.zero_xyz().0, P::new(10.0, 10.0));
+}

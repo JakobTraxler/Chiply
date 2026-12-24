@@ -4,6 +4,7 @@ use crate::geom::*;
 use crate::lathe::*;
 use crate::profile::{Corner, PSeg, Profile, SegKind};
 use crate::sender::{self, Cmd, Sender};
+use crate::simkit::{self, SimStep};
 use crate::sim::{self, SKind, SimProgram, StockGrid};
 use crate::sketch::{Con, SkEdge, SkPt, Sketch};
 use egui::{Color32, Pos2, Rect, RichText, Sense, Shape, Stroke, Vec2};
@@ -2148,8 +2149,8 @@ impl App {
                 let first_thread_t = s.prog.segs.iter().find(|g| g.kind == SKind::Thread).map(|g| g.t0).unwrap_or(f64::INFINITY);
                 if s.t > first_thread_t { zones.iter().map(|z| (z.0.min(z.1), z.0.max(z.1))).collect() } else { Vec::new() }
             };
-            let gray = Color32::from_rgb(186, 194, 208);
-            let brown = Color32::from_rgb(205, 152, 92);
+            let gray = simkit::FERTIG3;
+            let brown = simkit::ROH3;
             let thr = Color32::from_rgb(120, 215, 225);
             let mut mesh = MeshData::default();
             let mut c = 0;
@@ -2204,7 +2205,7 @@ impl App {
         if let Some((_, pos)) = cur {
             painter.circle_filled(self.cam3.screen(rect, rev_pt(pos.x, pos.y, th)), 2.5, Color32::RED);
         }
-        painter.text(rect.left_bottom() + Vec2::new(10.0, -24.0), egui::Align2::LEFT_BOTTOM, "3D · grau = Fertigteil · braun = Restmaterial · türkis = Gewinde · links ziehen = drehen", egui::FontId::proportional(11.5), Color32::from_gray(150));
+        painter.text(rect.left_bottom() + Vec2::new(10.0, -24.0), egui::Align2::LEFT_BOTTOM, "", egui::FontId::proportional(11.5), Color32::from_gray(150));
         if self.sim.as_ref().map(|s| s.playing).unwrap_or(false) {
             ui.ctx().request_repaint();
         }
@@ -5363,6 +5364,7 @@ impl App {
                         ui.end_row();
                         let custom = t.name == CUSTOM_THREAD;
                         if custom {
+                            let p0 = t.pitch;
                             ui.label("Steigung").on_hover_text("In mm oder als Gänge pro Zoll (TPI)");
                             ui.horizontal(|ui| {
                                 let mut inch = t.tpi > 0.0;
@@ -5381,6 +5383,7 @@ impl App {
                                     ui.add(dv(&mut t.pitch).speed(0.01).range(0.1..=20.0).suffix(" mm"));
                                 }
                             });
+                            keep_depth(t, internal, p0);
                             ui.end_row();
                             ui.label("Gänge").on_hover_text("Mehrgängiges Gewinde: Jeder Gang wird einzeln geschnitten, um eine Teilung versetzt. Weg je Umdrehung = Steigung × Gänge.");
                             ui.horizontal(|ui| {
@@ -5663,6 +5666,38 @@ impl App {
 
     // ------------------------------------------------------------- Simulation
 
+    /// Anzeige, Schild und Legende über der Simulation (2D und 3D)
+    fn sim_overlay(&self, painter: &egui::Painter, rect: Rect, cur: Option<(usize, P)>, steps: &[SimStep], cur_step: Option<usize>) {
+        // Anzeigen über der Simulation (bleiben auch im hellen Modus dunkel)
+        crate::theme::protect(rect);
+        {
+            let s = self.sim.as_ref().unwrap();
+            let zz = self.p.zero_z(s.setup);
+            let (pos, sg) = match cur {
+                Some((i, p)) => (P::new(p.x - zz, p.y), Some(&s.prog.segs[i])),
+                None => (P::new(0.0, 0.0), None),
+            };
+            let rpm = sg.map(|g| g.rpm_at(P::new(pos.x + zz, pos.y))).unwrap_or(0.0);
+            let vc = std::f64::consts::PI * 2.0 * pos.y.abs() * rpm / 1000.0;
+            let feed_txt = match sg {
+                Some(g) if g.kind == SKind::Rapid => "Eilgang".to_string(),
+                Some(g) if rpm > 0.0 => format!("{:.2} mm/U", g.feed / rpm),
+                Some(g) => format!("{:.0} mm/min", g.feed),
+                None => "–".into(),
+            };
+            let s_txt = if rpm > 0.0 { format!("{:.0}", rpm) } else { "aus".into() };
+            let v_txt = if rpm > 0.0 { format!("{:.0}", vc) } else { "–".into() };
+            simkit::dro_tile(painter, rect, &[("X", 2.0 * pos.y), ("Z", pos.x)], [("S", s_txt), ("Vc", v_txt), ("F", feed_txt)]);
+            if let Some(st) = cur_step.and_then(|k| steps.get(k)) {
+                simkit::step_pill(painter, rect, &st.name.to_uppercase(), st.color, &st.code);
+            }
+            // Legende, Teil und Werkstoff
+            let name = if self.p.name.is_empty() { "Drehteil".to_string() } else { self.p.name.clone() };
+            let desc = format!("Ø{} × {} mm · {}", fmtn(self.p.stock.diameter), fmtn(self.p.stock_len()), if self.p.material.is_empty() { BASE_MATERIAL } else { &self.p.material });
+            simkit::footer(painter, rect, "DREHEN · grblHAL", &name, &desc, self.d3);
+        }
+    }
+
     fn sim_view(&mut self, ui: &mut egui::Ui) {
         self.set_flip(self.tool_front);
         if self.sim.is_none() {
@@ -5778,8 +5813,19 @@ impl App {
                     if let Some((oi, op)) = ops.next() {
                         let k = s.prog.segs.partition_point(|g| g.line < li);
                         let t0 = s.prog.segs.get(k).map(|g| g.t0).unwrap_or(s.prog.total);
-                        let tool = tools.iter().find(|t| t.id == op.tool_id).cloned();
-                        v.push(SimStep { line: li, op: oi, name: op.name.clone(), kind: op.kind, tool, t0, t1: s.prog.total });
+                        let tool = tools.iter().find(|t| t.id == op.tool_id);
+                        let label = tool.map(|t| if t.insert_code.is_empty() { format!("T{}", t.id) } else { format!("T{} · {}", t.id, t.insert_code) }).unwrap_or_default();
+                        let code = tool.map(|t| {
+                            let mut v = vec![format!("T{:02}{:02}", t.id, t.id)];
+                            if !t.insert_code.is_empty() {
+                                v.push(t.insert_code.clone());
+                            }
+                            if !t.holder_code.is_empty() {
+                                v.push(t.holder_code.split_whitespace().next().unwrap_or("").to_string());
+                            }
+                            v.join(" · ")
+                        }).unwrap_or_default();
+                        v.push(SimStep { op: oi, line: li, name: op.name.clone(), color: c32(op.kind.color()), tool: label, code, t0, t1: s.prog.total });
                     }
                 }
             }
@@ -5794,24 +5840,8 @@ impl App {
         // links: Arbeitsschritte als Karten (aktiver Schritt gefüllt)
         egui::SidePanel::left("sim_steps").resizable(false).exact_width(248.0).show_inside(ui, |ui| {
             let s = self.sim.as_ref().unwrap();
-            ui.add_space(4.0);
-            ui.label(RichText::new("Arbeitsschritte").strong().size(15.0));
-            ui.label(RichText::new(format!("Aufspannung {} · {} Schritte · {}:{:02} min", s.setup, steps.len(), (s.prog.total / 60.0) as i64, (s.prog.total % 60.0) as i64)).small().color(Color32::GRAY));
-            ui.add_space(6.0);
-            let avail = ui.available_height() - 96.0;
-            egui::ScrollArea::vertical().id_salt("simsteps").max_height(avail.max(120.0)).show(ui, |ui| {
-                for (k, st) in steps.iter().enumerate() {
-                    let active = cur_step == Some(k);
-                    let done = cur_step.map_or(false, |c| k < c);
-                    if step_card(ui, k + 1, st, active, done, s.t).on_hover_text("Anklicken: Simulation springt an den Anfang dieses Schritts").clicked() {
-                        jump = Some(st.t0 + 1e-6);
-                    }
-                    ui.add_space(5.0);
-                }
-                if steps.is_empty() {
-                    ui.label(RichText::new("Keine Schritte in dieser Aufspannung").color(Color32::GRAY));
-                }
-            });
+            let sub = format!("Aufspannung {} · {} Schritte · {} min", s.setup, steps.len(), simkit::min_sec(s.prog.total));
+            jump = simkit::step_list(ui, &sub, &steps, cur_step, s.t, 96.0);
             // geschätzte Spindelleistung
             ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
                 let kw = sim::power_at(&s.prog, &s.vcum, s.t, 1.0, material_kc(&self.p.mat), self.p.machine.eta);
@@ -5835,35 +5865,12 @@ impl App {
         });
         egui::SidePanel::right("gcode_list").resizable(true).default_width(290.0).show_inside(ui, |ui| {
             let s = self.sim.as_ref().unwrap();
-            ui.add_space(4.0);
-            ui.label(RichText::new("G-Code").strong().size(15.0)).on_hover_text("Zeile anklicken: Simulation springt an diese Stelle");
-            ui.add_space(4.0);
-            let line = cur_line;
-            let row_h = 17.0;
-            let mut sa = egui::ScrollArea::vertical().auto_shrink([false, false]);
-            if s.playing {
-                sa = sa.vertical_scroll_offset(((line as f32) * (row_h + ui.spacing().item_spacing.y) - 200.0).max(0.0));
+            if let Some(i) = simkit::code_list(ui, &s.prog.lines, cur_line, s.playing) {
+                // Ende der Bewegung dieser Zeile, sonst Anfang der nächsten Bewegung
+                let last = s.prog.segs.iter().filter(|g| g.line == i).last().map(|g| g.t0 + g.dur);
+                let next = s.prog.segs.iter().find(|g| g.line >= i).map(|g| g.t0 + 1e-6);
+                jump = last.or(next).or(Some(s.prog.total));
             }
-            sa.show_rows(ui, row_h, s.prog.lines.len(), |ui, range| {
-                for i in range {
-                    let job = gcode_job(i + 1, &s.prog.lines[i], i == line);
-                    let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), Sense::click());
-                    if i == line {
-                        ui.painter().rect_filled(r, 4.0, Color32::from_rgb(92, 80, 20));
-                        ui.painter().text(r.left_center() + Vec2::new(3.0, 0.0), egui::Align2::LEFT_CENTER, "▶", egui::FontId::proportional(10.0), Color32::from_rgb(255, 214, 70));
-                    } else if resp.hovered() {
-                        ui.painter().rect_filled(r, 4.0, Color32::from_rgb(40, 44, 52));
-                    }
-                    let g = ui.fonts_mut(|f| f.layout_job(job));
-                    ui.painter().with_clip_rect(r).galley(r.left_top() + Vec2::new(14.0, 1.0), g, Color32::WHITE);
-                    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                        // Ende der Bewegung dieser Zeile, sonst Anfang der nächsten Bewegung
-                        let last = s.prog.segs.iter().filter(|g| g.line == i).last().map(|g| g.t0 + g.dur);
-                        let next = s.prog.segs.iter().find(|g| g.line >= i).map(|g| g.t0 + 1e-6);
-                        jump = last.or(next).or(Some(s.prog.total));
-                    }
-                }
-            });
         });
         if let Some(tj) = jump {
             let s = self.sim.as_mut().unwrap();
@@ -5884,6 +5891,7 @@ impl App {
         let rect = resp.rect;
         if self.d3 {
             self.sim_canvas_3d(ui, &resp, &painter, &prof, setup, cur, &tools);
+            self.sim_overlay(&painter, rect, cur, &steps, cur_step);
             return;
         }
         if !self.view.fitted {
@@ -5920,15 +5928,18 @@ impl App {
         self.draw_part(&painter, rect, &prof, None);
         // gefahrene Bahn bis t
         if let Some((ci, pos)) = cur {
+            let mut si = 0;
             for (i, sg) in s.prog.segs.iter().enumerate() {
                 if i > ci {
                     break;
                 }
                 let b = if i == ci { pos } else { sg.b };
+                while steps.get(si + 1).map_or(false, |n| n.line <= sg.line) {
+                    si += 1;
+                }
                 let col = match sg.kind {
                     SKind::Rapid => Color32::from_rgba_unmultiplied(200, 80, 80, 90),
-                    SKind::Feed => Color32::from_rgba_unmultiplied(90, 200, 255, 110),
-                    SKind::Thread => Color32::from_rgba_unmultiplied(0, 230, 230, 160),
+                    _ => steps.get(si).map_or(Color32::LIGHT_BLUE, |s| s.color).gamma_multiply(0.75),
                 };
                 painter.line_segment([self.view.sc(rect, sg.a), self.view.sc(rect, b)], Stroke::new(1.0f32, col));
             }
@@ -5937,43 +5948,7 @@ impl App {
             draw_tool(&painter, &self.view, rect, tool, pos);
 
         }
-        // Anzeigen über der Simulation (bleiben auch im hellen Modus dunkel)
-        crate::theme::protect(rect);
-        {
-            let s = self.sim.as_ref().unwrap();
-            let zz = self.p.zero_z(s.setup);
-            let (pos, sg) = match cur {
-                Some((i, p)) => (P::new(p.x - zz, p.y), Some(&s.prog.segs[i])),
-                None => (P::new(0.0, 0.0), None),
-            };
-            let rpm = sg.map(|g| g.rpm_at(P::new(pos.x + zz, pos.y))).unwrap_or(0.0);
-            let vc = std::f64::consts::PI * 2.0 * pos.y.abs() * rpm / 1000.0;
-            let feed_txt = match sg {
-                Some(g) if g.kind == SKind::Rapid => "Eilgang".to_string(),
-                Some(g) if rpm > 0.0 => format!("{:.2} mm/U", g.feed / rpm),
-                Some(g) => format!("{:.0} mm/min", g.feed),
-                None => "–".into(),
-            };
-            sim_dro_tile(&painter, rect, pos, rpm, vc, &feed_txt);
-            if let Some(k) = cur_step {
-                let st = &steps[k];
-                let code = st.tool.as_ref().map(|t| {
-                    let mut v = vec![format!("T{:02}{:02}", t.id, t.id)];
-                    if !t.insert_code.is_empty() {
-                        v.push(t.insert_code.clone());
-                    }
-                    if !t.holder_code.is_empty() {
-                        v.push(t.holder_code.split_whitespace().next().unwrap_or("").to_string());
-                    }
-                    v.join(" · ")
-                });
-                sim_step_pill(&painter, rect, &st.name.to_uppercase(), op_color(st.kind), code.as_deref().unwrap_or(""));
-            }
-            // Legende, Teil und Werkstoff
-            let name = if self.p.name.is_empty() { "Drehteil".to_string() } else { self.p.name.clone() };
-            let desc = format!("Ø{} × {} mm · {}", fmtn(self.p.stock.diameter), fmtn(self.p.stock_len()), if self.p.material.is_empty() { BASE_MATERIAL } else { &self.p.material });
-            sim_footer(&painter, rect, &name, &desc);
-        }
+        self.sim_overlay(&painter, rect, cur, &steps, cur_step);
         if self.sim.as_ref().map(|s| s.playing).unwrap_or(false) {
             ui.ctx().request_repaint();
         }
@@ -8062,181 +8037,6 @@ fn fin_strategy_card(ui: &mut egui::Ui, st: FinStrategy, sel: bool) -> egui::Res
     p.add(egui::Shape::line(contour.to_vec(), line));
     p.text(egui::pos2(r.center().x, r.bottom() - 13.0), egui::Align2::CENTER_CENTER, st.label().replace("Stufen parallel zur ", "parallel "), egui::FontId::proportional(12.0), if sel { Color32::WHITE } else { Color32::from_gray(190) });
     resp
-}
-
-
-/// Arbeitsschritt in der Simulation
-struct SimStep {
-    line: usize,
-    op: usize,
-    name: String,
-    kind: LOpKind,
-    tool: Option<LTool>,
-    t0: f64,
-    t1: f64,
-}
-
-/// Farbe je Art des Arbeitsschritts (Karten, Kennzeichen in der Simulation)
-fn op_color(k: LOpKind) -> Color32 {
-    match k {
-        LOpKind::Plandrehen => Color32::from_rgb(20, 184, 166),
-        LOpKind::SchruppenAussen => Color32::from_rgb(255, 128, 32),
-        LOpKind::SchlichtenAussen => Color32::from_rgb(40, 190, 95),
-        LOpKind::Einstechen => Color32::from_rgb(139, 92, 246),
-        LOpKind::Bohren => Color32::from_rgb(59, 130, 246),
-        LOpKind::SchruppenInnen => Color32::from_rgb(245, 158, 11),
-        LOpKind::SchlichtenInnen => Color32::from_rgb(132, 204, 22),
-        LOpKind::GewindeAussen | LOpKind::GewindeInnen => Color32::from_rgb(236, 72, 153),
-        LOpKind::Abstechen => Color32::from_rgb(239, 68, 68),
-        LOpKind::Freistich => Color32::from_rgb(99, 102, 241),
-        LOpKind::Pause => Color32::from_rgb(120, 126, 138),
-    }
-}
-
-/// Karte eines Arbeitsschritts: Nummer, Name, Werkzeug und Zeit; aktiv = gefüllt, sonst blass
-fn step_card(ui: &mut egui::Ui, n: usize, st: &SimStep, active: bool, done: bool, t: f64) -> egui::Response {
-    let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width() - 4.0, 58.0), Sense::click());
-    let c = op_color(st.kind);
-    let p = ui.painter();
-    let rr = crate::theme::rounding() + 4.0;
-    let soft = |c: Color32, f: f32| Color32::from_rgb((c.r() as f32 * f + 30.0 * (1.0 - f)) as u8, (c.g() as f32 * f + 33.0 * (1.0 - f)) as u8, (c.b() as f32 * f + 40.0 * (1.0 - f)) as u8);
-    let (fill, txt, sub) = if active {
-        (c, Color32::WHITE, Color32::from_rgba_unmultiplied(255, 255, 255, 210))
-    } else {
-        (soft(c, if resp.hovered() { 0.32 } else { 0.22 }), soft(c, 1.0).gamma_multiply(1.0), Color32::from_gray(170))
-    };
-    p.rect_filled(r, rr, fill);
-    // Kennzeichen links: Nummer
-    let badge = Rect::from_min_size(r.left_top() + Vec2::new(10.0, 12.0), Vec2::new(34.0, 34.0));
-    p.rect_filled(badge, rr - 2.0, if active { Color32::from_rgba_unmultiplied(0, 0, 0, 60) } else { soft(c, 0.45) });
-    p.text(badge.center(), egui::Align2::CENTER_CENTER, if done { "✔".to_string() } else { format!("{:02}", n) }, egui::FontId::monospace(13.0), if active { Color32::WHITE } else { soft(c, 1.0) });
-    let name = if st.name.chars().count() > 24 { format!("{}…", st.name.chars().take(23).collect::<String>()) } else { st.name.clone() };
-    p.text(r.left_top() + Vec2::new(54.0, 19.0), egui::Align2::LEFT_CENTER, name, egui::FontId::proportional(13.5), if active { Color32::WHITE } else { txt });
-    let tl = st.tool.as_ref().map(|t| if t.insert_code.is_empty() { format!("T{}", t.id) } else { format!("T{} · {}", t.id, t.insert_code) }).unwrap_or_default();
-    let dur = (st.t1 - st.t0).max(0.0);
-    p.text(r.left_top() + Vec2::new(54.0, 39.0), egui::Align2::LEFT_CENTER, format!("{}  ·  {}:{:02}", tl, (dur / 60.0) as i64, (dur % 60.0) as i64), egui::FontId::proportional(11.5), sub);
-    if active && dur > 0.0 {
-        let f = ((t - st.t0) / dur).clamp(0.0, 1.0) as f32;
-        let bar = Rect::from_min_size(r.left_bottom() + Vec2::new(10.0, -5.0), Vec2::new((r.width() - 20.0) * f, 2.5));
-        p.rect_filled(bar, 1.5, Color32::from_rgba_unmultiplied(255, 255, 255, 200));
-    }
-    resp
-}
-
-/// Positionsanzeige wie an der Maschine (oben links in der Simulation)
-fn sim_dro_tile(p: &egui::Painter, rect: Rect, pos: P, rpm: f64, vc: f64, feed: &str) {
-    let r = Rect::from_min_size(rect.left_top() + Vec2::new(14.0, 14.0), Vec2::new(236.0, 132.0));
-    p.rect(r, 12.0, Color32::from_rgba_unmultiplied(12, 14, 18, 238), Stroke::new(1.0f32, Color32::from_rgb(40, 44, 52)), egui::StrokeKind::Inside);
-    let green = Color32::from_rgb(70, 230, 120);
-    let lab = Color32::from_rgb(130, 138, 150);
-    let big = egui::FontId::monospace(25.0);
-    for (k, (l, v)) in [("X", 2.0 * pos.y), ("Z", pos.x)].iter().enumerate() {
-        let y = r.top() + 26.0 + k as f32 * 34.0;
-        p.text(Pos2::new(r.left() + 16.0, y), egui::Align2::LEFT_CENTER, *l, egui::FontId::proportional(15.0), lab);
-        p.text(Pos2::new(r.right() - 16.0, y), egui::Align2::RIGHT_CENTER, format!("{:+.3}", v), big.clone(), green);
-    }
-    p.line_segment([Pos2::new(r.left() + 12.0, r.top() + 92.0), Pos2::new(r.right() - 12.0, r.top() + 92.0)], Stroke::new(1.0f32, Color32::from_rgb(40, 44, 52)));
-    let small = egui::FontId::monospace(11.5);
-    let w = (r.width() - 24.0) / 3.0;
-    for (k, (l, v)) in [("S", if rpm > 0.0 { format!("{:.0}", rpm) } else { "aus".into() }), ("Vc", if rpm > 0.0 { format!("{:.0}", vc) } else { "–".into() }), ("F", feed.to_string())].iter().enumerate() {
-        let x = r.left() + 12.0 + w * k as f32;
-        p.text(Pos2::new(x, r.top() + 104.0), egui::Align2::LEFT_CENTER, *l, egui::FontId::proportional(10.5), lab);
-        p.text(Pos2::new(x, r.top() + 119.0), egui::Align2::LEFT_CENTER, v, small.clone(), Color32::from_rgb(220, 224, 232));
-    }
-}
-
-/// Farbiges Schild mit dem aktuellen Schritt (oben rechts)
-fn sim_step_pill(p: &egui::Painter, rect: Rect, name: &str, col: Color32, code: &str) {
-    let font = egui::FontId::proportional(14.0);
-    let g = p.layout_no_wrap(name.to_string(), font, Color32::WHITE);
-    let w = g.size().x + 32.0;
-    let r = Rect::from_min_size(Pos2::new(rect.right() - 16.0 - w, rect.top() + 16.0), Vec2::new(w, 32.0));
-    p.rect_filled(r, 16.0, col);
-    p.galley(r.center() - g.size() / 2.0, g, Color32::WHITE);
-    if !code.is_empty() {
-        p.text(Pos2::new(r.right() - 4.0, r.bottom() + 14.0), egui::Align2::RIGHT_CENTER, code, egui::FontId::monospace(12.0), Color32::from_rgb(170, 178, 190));
-    }
-}
-
-/// Unten: Kennzeichen, Teilename, Beschreibung und Legende Rohteil/Fertigteil
-fn sim_footer(p: &egui::Painter, rect: Rect, name: &str, desc: &str) {
-    let x = rect.left() + 16.0;
-    let y = rect.bottom() - 18.0;
-    // Legende
-    let mut lx = x;
-    for (col, txt, hatch) in [(Color32::from_rgb(158, 92, 58), "ROHTEIL", false), (Color32::from_rgb(222, 178, 84), "BEARBEITET", true)] {
-        let sw = Rect::from_min_size(Pos2::new(lx, y - 6.0), Vec2::new(14.0, 12.0));
-        p.rect_filled(sw, 3.0, col);
-        if hatch {
-            for k in 0..3 {
-                let o = k as f32 * 5.0;
-                p.line_segment([Pos2::new(sw.left() + o, sw.bottom()), Pos2::new((sw.left() + o + 6.0).min(sw.right()), sw.top().max(sw.bottom() - 6.0 - (sw.right() - sw.left() - o - 6.0).min(0.0)))], Stroke::new(1.0f32, Color32::from_rgb(170, 128, 48)));
-            }
-        }
-        let g = p.layout_no_wrap(txt.to_string(), egui::FontId::proportional(11.0), Color32::from_rgb(170, 178, 190));
-        let gw = g.size().x;
-        p.galley(Pos2::new(lx + 20.0, y - g.size().y / 2.0), g, Color32::WHITE);
-        lx += 20.0 + gw + 18.0;
-    }
-    // Kennzeichen + Name + Beschreibung
-    let badge_txt = "DREHEN · grblHAL";
-    let g = p.layout_no_wrap(badge_txt.to_string(), egui::FontId::proportional(10.5), Color32::WHITE);
-    let br = Rect::from_min_size(Pos2::new(x, y - 58.0), Vec2::new(g.size().x + 16.0, 20.0));
-    p.rect_filled(br, 10.0, crate::theme::accent());
-    p.galley(br.center() - g.size() / 2.0, g, Color32::WHITE);
-    p.text(Pos2::new(br.right() + 10.0, br.center().y), egui::Align2::LEFT_CENTER, name, egui::FontId::proportional(17.0), Color32::WHITE);
-    p.text(Pos2::new(x, y - 26.0), egui::Align2::LEFT_CENTER, desc, egui::FontId::proportional(11.5), Color32::from_rgb(140, 148, 160));
-}
-
-/// G-Code-Zeile mit Farben: N/T blau, G0 rot, G1–G3 orange, G96/G97 grün, M violett, Kommentare grau
-fn gcode_job(no: usize, line: &str, current: bool) -> egui::text::LayoutJob {
-    use egui::text::{LayoutJob, TextFormat};
-    // mehrfarbiger Text wird vom hellen Modus nicht umgerechnet → eigene Farben je Modus
-    let lt = crate::theme::is_light();
-    let c = |d: (u8, u8, u8), l: (u8, u8, u8)| if lt { Color32::from_rgb(l.0, l.1, l.2) } else { Color32::from_rgb(d.0, d.1, d.2) };
-    let mono = egui::FontId::monospace(11.5);
-    let mut job = LayoutJob::default();
-    let fmt = |c: Color32| TextFormat { font_id: mono.clone(), color: c, ..Default::default() };
-    let comment = c((110, 118, 130), (130, 138, 150));
-    job.append(&format!("{:>5}  ", no), 0.0, fmt(if current { c((255, 214, 70), (150, 100, 0)) } else { c((90, 96, 108), (160, 166, 178)) }));
-    let base = if current { c((255, 240, 190), (60, 45, 0)) } else { c((205, 210, 218), (45, 50, 60)) };
-    let t = line.trim_end();
-    if t.trim_start().starts_with('(') || t.trim_start().starts_with(';') {
-        job.append(t, 0.0, fmt(comment));
-        return job;
-    }
-    let mut rest = t;
-    while !rest.is_empty() {
-        if rest.starts_with('(') {
-            job.append(rest, 0.0, fmt(comment));
-            break;
-        }
-        // ein Wort (Buchstabe + Zahl) oder Leerzeichen
-        let end = rest[1..].find(|ch: char| ch.is_ascii_alphabetic() || ch == ' ' || ch == '(').map(|k| k + 1).unwrap_or(rest.len());
-        let w = &rest[..end];
-        let up = w.to_ascii_uppercase();
-        let col = match up.chars().next().unwrap_or(' ') {
-            'N' | 'T' => c((96, 165, 250), (37, 99, 235)),
-            'G' => {
-                let n: f64 = up[1..].trim().parse().unwrap_or(-1.0);
-                if n == 0.0 {
-                    c((248, 113, 113), (220, 38, 38))
-                } else if (1.0..=3.0).contains(&n) || n == 33.0 {
-                    c((251, 146, 60), (234, 88, 12))
-                } else if n == 96.0 || n == 97.0 {
-                    c((74, 222, 128), (22, 163, 74))
-                } else {
-                    c((250, 204, 21), (180, 120, 0))
-                }
-            }
-            'M' => c((192, 132, 252), (147, 51, 234)),
-            'S' | 'F' => c((45, 212, 191), (13, 148, 136)),
-            _ => base,
-        };
-        job.append(w, 0.0, fmt(col));
-        rest = &rest[end..];
-    }
-    job
 }
 
 

@@ -7,6 +7,10 @@ Der Abschnitt zur aktuellen Version erscheint auf GitHub und in Chiply unter „
 - **Installer:** Chiply wird jetzt mit `Chiply-Setup.exe` installiert, mit Symbol im Startmenü und auf Wunsch am Desktop. Administratorrechte sind nicht nötig.
 - **Updates mit einem Klick:** „Jetzt aktualisieren“ lädt, prüft, installiert und startet Chiply neu. Offene Projekte sind danach wieder offen.
 - „Was ist neu?“ zeigt die Änderungen vor dem Update. Eine Version lässt sich auch überspringen.
+- **Drehen und Fräsen sehen gleich aus:** gleiche Farben je Bearbeitung, gleiche Simulation mit farbigen Arbeitsschritten, Anzeige und farbigem G-Code.
+- **Volle Fräserbreite:** Die Zeichnung zeigt die ganze Fläche, die der Fräser abträgt. Was in den Ecken einer Tasche stehen bleibt, ist rot.
+- **Rohteil einzeichnen:** Rechteck oder Kreis über die Zeichnung ziehen, sehen ob das Teil hineinpasst, Nullpunkt aufs Rohteil setzen. Die Simulation benutzt dieses Rohteil.
+- **Gewinde drehen:** Eine andere Steigung macht das Gewinde nicht mehr tiefer. Die Normtiefe gibt es auf Knopfdruck.
 - Statt Build-Nummern gibt es überall normale Versionsnummern. Quelle und Token sind aus den Einstellungen verschwunden.
 
 ## 0.7.0 (24.12.2026)

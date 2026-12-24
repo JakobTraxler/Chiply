@@ -510,9 +510,9 @@ impl StockGrid {
                 if self.cells[j * self.nz + i] != 0 {
                     // Fertigteil golden mit Schraffur, Restmaterial kupferbraun
                     let col = if mask.get(j * self.nz + i).copied().unwrap_or(false) {
-                        if (i + row) % 9 < 2 { egui::Color32::from_rgb(178, 136, 52) } else { egui::Color32::from_rgb(222, 178, 84) }
+                        if (i + row) % 9 < 2 { crate::simkit::SCHRAFFUR } else { crate::simkit::FERTIG }
                     } else {
-                        egui::Color32::from_rgb(158, 92, 58)
+                        crate::simkit::ROH
                     };
                     img.pixels[row * self.nz + i] = col;
                 }
