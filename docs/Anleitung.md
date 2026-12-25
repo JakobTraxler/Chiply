@@ -2,6 +2,16 @@
 
 CAM-Programm für die eigene CNC-Drehmaschine (grblHAL) und Fräse (grblHAL oder Estlcam als Sender).
 
+## Neu in Version 0.9 (25.12.2026)
+
+* **3D-Teil in eine Zeichnung umwandeln:** Im Fräsen unten links „Laden“ und eine STEP- oder STL-Datei wählen (oder hineinziehen). Es öffnet sich ein Fenster mit dem Teil in 3D: links ziehen dreht, rechts verschiebt, das Mausrad zoomt.
+  1. Die ebene Fläche anklicken, die beim Fräsen oben liegen soll. Das Teil legt sich flach hin, genau so liegt danach die Zeichnung.
+  2. Bei Bedarf „90° drehen“ oder „Taschen und Absätze darunter mitnehmen“ (zum Beispiel für eine Bohrung im Taschenboden).
+  3. „In Fräsen übernehmen“ oder „DXF speichern…“. Die Ecke links unten ist der Nullpunkt der Zeichnung.
+  * Die Tiefen stellst du wie gewohnt bei der Bearbeitung ein, sie kommen nicht aus dem 3D-Teil. Beispiel: `Testdateien/fraesteil_halterung.step`.
+* **Große Programme** (viele tausend Bewegungen) werden viel schneller gezeichnet und simuliert.
+* **Versionsverlauf:** Einstellungen > Updates.
+
 ## Neu in Version 0.8 (25.12.2026)
 
 * **Installer:** Chiply kommt jetzt als `Chiply-Setup.exe`, mit Symbol im Startmenü und auf Wunsch am Desktop.
@@ -186,7 +196,7 @@ Chiply sucht beim Start still auf GitHub nach einer neuen Version. Gibt es eine,
 - **Was ist neu?** zeigt die Änderungen.
 - **Überspringen** meldet diese Version nicht mehr, **Später** schließt nur das Feld. Der Knopf „Update“ in der linken Leiste öffnet es wieder.
 
-Von Hand suchen oder abschalten: Einstellungen > Aussehen > Updates.
+Von Hand suchen oder abschalten: Einstellungen > Updates. Dort steht auch der Versionsverlauf.
 
 ## grblHAL einrichten (Drehmaschine)
 

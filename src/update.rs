@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const RELEASES: &str = "https://github.com/JakobTraxler/Chiply/releases";
 const API: &str = "https://api.github.com/repos/JakobTraxler/Chiply/releases/latest";
+const LISTE: &str = "https://api.github.com/repos/JakobTraxler/Chiply/releases?per_page=30";
 const DOWNLOAD: &str = "https://github.com/JakobTraxler/Chiply/releases/download/";
 const SETUP: &str = "Chiply-Setup.exe";
 
@@ -58,6 +59,34 @@ pub enum State {
 }
 
 pub type Shared = Arc<Mutex<State>>;
+/// Versionen auf GitHub, die neuer sind als diese (neueste zuerst)
+pub type Neuere = Arc<Mutex<Vec<Release>>>;
+
+/// Eine Version im Verlauf: Nummer, Datum, Änderungen
+#[derive(Clone, Debug, PartialEq)]
+pub struct Eintrag {
+    pub version: String,
+    pub datum: String,
+    pub text: Vec<String>,
+}
+
+/// Versionsverlauf aus CHANGELOG.md (ist eingebaut, geht also auch ohne Internet)
+pub fn verlauf() -> Vec<Eintrag> {
+    parse_verlauf(include_str!("../CHANGELOG.md"))
+}
+
+fn parse_verlauf(t: &str) -> Vec<Eintrag> {
+    let mut out: Vec<Eintrag> = Vec::new();
+    for l in t.lines() {
+        if let Some(h) = l.strip_prefix("## ") {
+            let (v, d) = h.split_once(' ').unwrap_or((h, ""));
+            out.push(Eintrag { version: v.trim().into(), datum: d.trim().trim_matches(['(', ')']).into(), text: Vec::new() });
+        } else if let Some(e) = out.last_mut() {
+            e.text.extend(plain_notes(l));
+        }
+    }
+    out
+}
 
 fn numbers(v: &str) -> Option<[u32; 3]> {
     let v = v.trim().trim_start_matches(['v', 'V']);
@@ -100,21 +129,36 @@ fn friendly(code: Option<i32>, err: &str) -> String {
     .into()
 }
 
+fn bad() -> String {
+    "Die Antwort von GitHub war nicht lesbar. Bitte später nochmal versuchen.".into()
+}
+
 /// Antwort von GitHub („neuestes Release“) auswerten
 pub fn parse_release(body: &[u8]) -> Result<Release, String> {
-    let bad = || "Die Antwort von GitHub war nicht lesbar. Bitte später nochmal versuchen.".to_string();
-    let v: serde_json::Value = serde_json::from_slice(body).map_err(|_| bad())?;
+    release_von(&serde_json::from_slice(body).map_err(|_| bad())?)
+}
+
+/// Liste aller Releases: nur was neuer ist als `local`
+fn parse_liste(body: &[u8], local: &str) -> Vec<Release> {
+    let v: Vec<serde_json::Value> = serde_json::from_slice(body).unwrap_or_default();
+    let mut r: Vec<Release> = v.iter().filter(|x| x["draft"] != true && x["prerelease"] != true).filter_map(|x| release_von(x).ok()).filter(|r| is_newer(&r.version, local)).collect();
+    r.sort_by_key(|r| std::cmp::Reverse(numbers(&r.version)));
+    r.dedup_by(|a, b| a.version == b.version);
+    r
+}
+
+fn release_von(v: &serde_json::Value) -> Result<Release, String> {
     let text = |v: &serde_json::Value, k: &str| v[k].as_str().unwrap_or("").to_string();
     // Die Version steht im Titel („Chiply 0.8.0“). Das Tag heißt weiter „build-<Nummer>“,
     // damit auch Chiply bis 0.7 neue Versionen noch findet.
-    let version = [text(&v, "name"), text(&v, "tag_name")]
+    let version = [text(v, "name"), text(v, "tag_name")]
         .iter()
         .filter_map(|t| t.split_whitespace().last().and_then(numbers))
         .map(|n| format!("{}.{}.{}", n[0], n[1], n[2]))
         .next()
         .ok_or_else(bad)?;
-    let page = Some(text(&v, "html_url")).filter(|p| p.starts_with(RELEASES)).unwrap_or(RELEASES.into());
-    let mut r = Release { version, notes: text(&v, "body"), page, ..Default::default() };
+    let page = Some(text(v, "html_url")).filter(|p| p.starts_with(RELEASES)).unwrap_or(RELEASES.into());
+    let mut r = Release { version, notes: text(v, "body"), page, ..Default::default() };
     let asset = v["assets"].as_array().and_then(|a| a.iter().find(|x| x["name"].as_str() == Some(SETUP)));
     if let Some(a) = asset {
         let (url, sha) = (text(a, "browser_download_url"), text(a, "digest").trim_start_matches("sha256:").to_lowercase());
@@ -128,7 +172,7 @@ pub fn parse_release(body: &[u8]) -> Result<Release, String> {
 }
 
 /// Neueste Version abfragen (im Hintergrund)
-pub fn check(st: Shared) {
+pub fn check(st: Shared, neu: Neuere) {
     *st.lock().unwrap() = State::Checking;
     std::thread::spawn(move || {
         let r = (|| -> Result<State, String> {
@@ -139,6 +183,14 @@ pub fn check(st: Shared) {
             let rel = parse_release(&out.stdout)?;
             Ok(if is_newer(&rel.version, VERSION) { State::Available(rel) } else { State::UpToDate(rel) })
         })();
+        // für den Versionsverlauf: auch übersprungene Zwischenversionen (klappt es nicht, bleibt nur die neueste)
+        if let Ok(State::Available(rel)) = &r {
+            let mut l = curl().args(["--max-time", "30", "-H", "Accept: application/vnd.github+json", LISTE]).output().ok().filter(|o| o.status.success()).map(|o| parse_liste(&o.stdout, VERSION)).unwrap_or_default();
+            if !l.iter().any(|x| x.version == rel.version) {
+                l.insert(0, rel.clone());
+            }
+            *neu.lock().unwrap() = l;
+        }
         *st.lock().unwrap() = r.unwrap_or_else(State::Error);
     });
 }
@@ -266,6 +318,22 @@ pub fn take_open(dir: &Path) -> Vec<(PathBuf, Option<PathBuf>)> {
     l.into_iter().filter(|r| r.copy.exists()).map(|r| (r.copy, r.original)).collect()
 }
 
+/// Verlauf aus CHANGELOG.md: die laufende Version steht oben und hat Text
+#[test]
+fn versionsverlauf() {
+    let v = verlauf();
+    assert_eq!(v[0].version, VERSION, "In CHANGELOG.md fehlt der Abschnitt zu {}", VERSION);
+    assert!(v.iter().all(|e| numbers(&e.version).is_some() && !e.text.is_empty()));
+    assert!(v.windows(2).all(|w| is_newer(&w[0].version, &w[1].version)));
+    assert_eq!(parse_verlauf("# X\nweg\n## 1.2.0 (1.1.2027)\n\n- **A:** b\n- c\n## 1.1.0\n- d"), vec![
+        Eintrag { version: "1.2.0".into(), datum: "1.1.2027".into(), text: vec!["•  A: b".into(), "•  c".into()] },
+        Eintrag { version: "1.1.0".into(), datum: "".into(), text: vec!["•  d".into()] },
+    ]);
+    let l = parse_liste(br#"[{"name":"Chiply 1.3.0","body":"x"},{"name":"Chiply 1.10.0"},{"name":"Chiply 0.9.0"},{"name":"Chiply 2.0.0","draft":true},{"name":"unsinn"}]"#, "1.2.0");
+    assert_eq!(l.iter().map(|r| r.version.as_str()).collect::<Vec<_>>(), ["1.10.0", "1.3.0"]);
+    assert!(parse_liste(b"kaputt", "1.0.0").is_empty());
+}
+
 #[test]
 fn release_answer_and_versions() {
     let sha = "a".repeat(64);
@@ -308,7 +376,7 @@ fn live_check_and_download() {
             return s;
         }
     };
-    check(st.clone());
+    check(st.clone(), Default::default());
     let (State::Available(rel) | State::UpToDate(rel)) = wait(&st) else { panic!("{:?}", st.lock().unwrap()) };
     println!("{:?}", rel);
     assert!(!rel.url.is_empty());

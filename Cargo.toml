@@ -1,6 +1,6 @@
 [package]
 name = "drehcam"
-version = "0.8.1"
+version = "0.9.0"
 edition = "2021"
 description = "Chiply - CAM fuer CNC-Drehmaschinen (grblHAL) und CNC-Fraesen"
 
@@ -15,6 +15,8 @@ serde_json = "1"
 sha2 = "0.10"
 # Schriften für Text zum Fräsen
 ttf-parser = "0.25"
+# ebene Flächen von 3D-Teilen in Dreiecke zerlegen
+lyon_tessellation = "1.0"
 
 # Zeichenweg DirectX 12 / Vulkan (wgpu) unter Windows – die Backends müssen ausdrücklich an sein
 [target.'cfg(windows)'.dependencies]

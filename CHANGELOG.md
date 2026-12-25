@@ -2,7 +2,13 @@
 
 Der Abschnitt zur aktuellen Version erscheint auf GitHub und in Chiply unter „Was ist neu?“.
 
-## 0.8.1
+## 0.9.0 (25.12.2026)
+
+- **3D-Teile laden:** STEP- und STL-Dateien direkt im Fräsen öffnen. Teil in 3D drehen, die ebene Fläche anklicken, die oben liegen soll, und Chiply macht daraus die Zeichnung. Auf Wunsch kommen Taschen und Absätze darunter mit. Die Zeichnung lässt sich auch als DXF speichern.
+- **Große Programme viel schneller:** Zeichnung, 3D-Ansicht und Simulation bleiben auch bei hunderttausenden Bewegungen flüssig und brauchen weniger Arbeitsspeicher. In der Simulation zurückspringen rechnet nicht mehr alles neu.
+- **Versionsverlauf** in den Einstellungen im neuen Reiter „Updates“, zum Auf- und Zuklappen, mit Suche nach neuen Versionen.
+
+## 0.8.1 (25.12.2026)
 
 - **Wichtig – fehlende Fräsbahnen:** Bei manchen Abständen ging in Taschen und Konturen eine ganze Bahn verloren und es blieb Material stehen. Behoben, beim Drehen vorsorglich ebenfalls.
 - Sehr feine Konturen (tausende Punkte) werden vollständig gerechnet.

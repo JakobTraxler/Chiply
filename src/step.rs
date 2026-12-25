@@ -1,6 +1,8 @@
 //! STEP-Import (ISO 10303-21) für Drehteile:
 //! Drehachse automatisch finden und das Halbprofil (z, r) aus den Flächen ableiten.
 
+pub mod koerper;
+
 use crate::geom::P;
 use crate::profile::{PSeg, Profile};
 use std::collections::HashMap;
@@ -678,12 +680,8 @@ pub struct StepResult {
     pub info: String,
 }
 
-/// STEP einlesen und Halbprofil bestimmen
-pub fn import_step(text: &str) -> Result<StepResult, String> {
-    let ents = parse_entities(text);
-    if ents.is_empty() {
-        return Err("Keine STEP-Daten gefunden".into());
-    }
+/// Millimeter je Längeneinheit der Datei
+fn einheit(ents: &HashMap<u64, Ent>) -> f64 {
     // Einheit: Standard mm; Zoll erkennen
     let mut scale = 1.0;
     for e in ents.values() {
@@ -705,6 +703,16 @@ pub fn import_step(text: &str) -> Result<StepResult, String> {
             }
         }
     }
+    scale
+}
+
+/// STEP einlesen und Halbprofil bestimmen
+pub fn import_step(text: &str) -> Result<StepResult, String> {
+    let ents = parse_entities(text);
+    if ents.is_empty() {
+        return Err("Keine STEP-Daten gefunden".into());
+    }
+    let scale = einheit(&ents);
     let m = Model { e: &ents, scale };
     let mut face_ids: Vec<u64> = ents.iter().filter(|(_, e)| e.name == "ADVANCED_FACE" || e.name == "FACE_SURFACE").map(|(id, _)| *id).collect();
     face_ids.sort();

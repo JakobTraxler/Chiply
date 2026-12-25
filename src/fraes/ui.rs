@@ -701,7 +701,7 @@ impl App {
         ui.add_space(3.0);
         let n = self.project.contours.len();
         if n == 0 {
-            ui.label(RichText::new("Links unten eine Zeichnung laden (DXF, SVG), selbst zeichnen oder Text einfügen.").color(MUTED));
+            ui.label(RichText::new("Links unten eine Zeichnung (DXF, SVG) oder ein 3D-Teil (STEP, STL) laden, selbst zeichnen oder Text einfügen.").color(MUTED));
             return;
         }
         let mut bb = BBox::empty();
@@ -1184,7 +1184,7 @@ impl App {
                             act = id;
                         }
                     };
-                    b(ui, Icon::Dxf, "Laden", "dxf", true, false, "Zeichnung laden (DXF oder SVG) – geht auch durch Hineinziehen");
+                    b(ui, Icon::Dxf, "Laden", "dxf", true, false, "Zeichnung (DXF, SVG) oder 3D-Teil (STEP, STL) laden – geht auch durch Hineinziehen. Beim 3D-Teil wählst du die Fläche, die oben liegt.");
                     b(ui, Icon::Sketch, "Zeichnen", "sketch", true, false, "Frästeil selbst zeichnen oder die vorhandene Skizze bearbeiten");
                     b(ui, Icon::Circle, "Kreis", "kreis", true, false, "Kreis mit Koordinaten einfügen, z. B. für eine Bohrung");
                     b(ui, Icon::Rect, "Rechteck", "rechteck", true, false, "Rechteck mit Koordinaten einfügen");

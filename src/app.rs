@@ -249,6 +249,8 @@ pub struct App {
     meas_ist_l: f64,
     upd: crate::update::UpdateSettings,
     upd_state: crate::update::Shared,
+    /// neuere Versionen für den Verlauf
+    upd_neu: crate::update::Neuere,
     /// Update-Feld neben der Leiste offen (nach „Später“ zu)
     pub upd_open: bool,
     /// von Hand gesucht: auch „aktuell“ und Fehler melden, übersprungene Version zeigen
@@ -448,6 +450,7 @@ impl App {
             meas_ist_l: 0.0,
             upd: config_path().and_then(|p| std::fs::read_to_string(p.join("update.json")).ok()).and_then(|s| serde_json::from_str::<crate::update::UpdateSettings>(&s).ok()).unwrap_or_default(),
             upd_state: Default::default(),
+            upd_neu: Default::default(),
             upd_open: true,
             upd_manual: false,
             upd_notes: false,
@@ -488,7 +491,7 @@ impl App {
         app.committed = app.snapshot();
         crate::update::cleanup();
         if app.upd.auto_check {
-            crate::update::check(app.upd_state.clone());
+            crate::update::check(app.upd_state.clone(), app.upd_neu.clone());
         }
         if let Ok(v) = std::env::var("DREHCAM_DEMO") {
             for part in v.split(',') {
@@ -4539,7 +4542,7 @@ impl App {
         self.upd_open = true;
         self.upd_manual = true;
         if !matches!(&*self.upd_state.lock().unwrap(), State::Checking | State::Downloading(..) | State::Ready(..)) {
-            crate::update::check(self.upd_state.clone());
+            crate::update::check(self.upd_state.clone(), self.upd_neu.clone());
         }
     }
 
@@ -4575,6 +4578,73 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Versionsverlauf zum Auf- und Zuklappen, mit Suche nach neueren Versionen
+    pub fn versionsverlauf(&mut self, ui: &mut egui::Ui) {
+        use crate::uikit::{LINE, MUTED, TXT};
+        use crate::update::{self, State};
+        let accent = crate::theme::accent();
+        let offen = std::env::var_os("CHIPLY_VERLAUF").is_some(); // nur für Bildschirmfotos
+        egui::CollapsingHeader::new(RichText::new("Versionsverlauf").size(14.5).strong().color(TXT)).id_salt("verlauf").default_open(offen).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let state = self.upd_state.lock().unwrap().clone();
+            ui.horizontal(|ui| {
+                if ui.add_enabled(!matches!(state, State::Checking | State::Downloading(..)), egui::Button::new("Nach neuen Versionen suchen")).clicked() {
+                    update::check(self.upd_state.clone(), self.upd_neu.clone());
+                }
+                match &state {
+                    State::Checking => {
+                        ui.spinner();
+                    }
+                    State::UpToDate(_) => {
+                        ui.label(RichText::new("Es gibt keine neuere Version.").color(MUTED));
+                    }
+                    State::Error(e) => {
+                        ui.label(RichText::new(e).color(YELLOW));
+                    }
+                    State::Downloading(_, p) => {
+                        ui.label(RichText::new(format!("Wird geladen … {:.0} %", p * 100.0)).color(MUTED));
+                    }
+                    _ => {}
+                }
+            });
+            ui.add_space(4.0);
+            let text = |ui: &mut egui::Ui, t: &[String]| {
+                for l in t {
+                    ui.label(RichText::new(l).size(13.0).color(TXT));
+                }
+            };
+            let neu = self.upd_neu.lock().unwrap().clone();
+            for (i, r) in neu.iter().enumerate() {
+                egui::CollapsingHeader::new(RichText::new(format!("Version {}  ·  neu", r.version)).strong().color(accent)).id_salt(("neu", &r.version)).default_open(i == 0).show(ui, |ui| {
+                    text(ui, &update::plain_notes(&r.notes));
+                    // installiert wird immer die neueste, sie enthält alle Änderungen dazwischen
+                    if i == 0 && matches!(state, State::Available(_)) {
+                        let direct = !r.url.is_empty();
+                        if ui.add(egui::Button::new(RichText::new(if direct { "Jetzt aktualisieren" } else { "Zum Download" }).strong().color(crate::theme::ON_ACCENT)).fill(accent)).clicked() {
+                            if direct {
+                                self.upd_open = true;
+                                self.upd_manual = true;
+                                update::download(self.upd_state.clone(), r.clone());
+                            } else {
+                                update::open_web(&r.page);
+                            }
+                        }
+                    }
+                });
+            }
+            for e in update::verlauf() {
+                let hier = e.version == update::VERSION;
+                let datum = if e.datum.is_empty() { String::new() } else { format!("  ·  {}", e.datum) };
+                let kopf = RichText::new(format!("Version {}{}{}", e.version, datum, if hier { "  ·  installiert" } else { "" })).color(TXT);
+                egui::CollapsingHeader::new(if hier { kopf.strong() } else { kopf }).id_salt(("alt", &e.version)).default_open(hier && neu.is_empty()).show(ui, |ui| text(ui, &e.text));
+            }
+            ui.add_space(4.0);
+            if ui.add(egui::Button::new(RichText::new("Alle Versionen auf GitHub").size(12.5).color(MUTED)).fill(Color32::TRANSPARENT).stroke(Stroke::new(1.0f32, LINE))).clicked() {
+                update::open_web(update::RELEASES);
+            }
+        });
     }
 
     fn save_update_settings(&self) {
@@ -4660,7 +4730,7 @@ impl App {
                         ui.label(e);
                         ui.horizontal(|ui| {
                             if small(ui, "Nochmal versuchen").clicked() {
-                                update::check(self.upd_state.clone());
+                                update::check(self.upd_state.clone(), self.upd_neu.clone());
                             }
                             if small(ui, "Zur Webseite").clicked() {
                                 update::open_web(update::RELEASES);

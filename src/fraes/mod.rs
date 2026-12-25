@@ -1,6 +1,8 @@
 //! Fräsen (früher FräsCAM): 2,5D-CAM für CNC-Fräsen
 #[cfg(not(test))]
 pub mod app;
+#[cfg(not(test))]
+pub mod teil3d;
 pub mod anordnen;
 pub mod cam;
 pub mod dxf;

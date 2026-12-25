@@ -33,6 +33,7 @@ enum ToolTab {
 #[derive(PartialEq, Clone, Copy)]
 enum SetTab {
     Aussehen,
+    Updates,
     Drehmaschine,
     Fraese,
     Sicherung,
@@ -86,7 +87,7 @@ impl Shell {
                 mill_open = false;
             }
         }
-        let arg_fcam = mill_open || std::env::args().nth(1).map_or(false, |a| a.to_lowercase().ends_with(".fcam") || a.to_lowercase().ends_with(".svg"));
+        let arg_fcam = mill_open || std::env::args().nth(1).map_or(false, |a| a.to_lowercase().ends_with(".fcam") || a.to_lowercase().ends_with(".svg") || a.to_lowercase().ends_with(".stl"));
         let page = match std::env::var("SPANCAM_SEITE").or_else(|_| std::env::var("SPANCAM_WS")).unwrap_or_default().as_str() {
             "fraesen" => Page::Fraesen,
             "skizze" => Page::Skizze,
@@ -105,6 +106,7 @@ impl Shell {
             "einstellungen-dreh" => SetTab::Drehmaschine,
             "einstellungen-fraese" => SetTab::Fraese,
             "einstellungen-sicherung" => SetTab::Sicherung,
+            "einstellungen-updates" => SetTab::Updates,
             _ => SetTab::Aussehen,
         };
         let bk_dir = crate::backup::config_dirs()
@@ -174,7 +176,7 @@ impl Shell {
                 (false, Page::Drehen, Icon::Rough, "Drehen", "Drehteile: Aufspannungen, Drehen, Stechen, Gewinde, Simulation, G-Code für grblHAL"),
                 (false, Page::Fraesen, Icon::Pocket, "Fräsen", "Frästeile: Konturen, Taschen, Bohrungen, Gravur – G-Code für grblHAL oder Estlcam"),
                 (true, Page::Werkzeuge, Icon::Tools, "Werkzeuge", "Drehwerkzeuge mit Wendeschneidplatten (ISO) und Fräswerkzeuge"),
-                (false, Page::Einstellungen, Icon::Gear, "Einstellungen", "Aussehen, Drehmaschine, Fräse, Sicherung"),
+                (false, Page::Einstellungen, Icon::Gear, "Einstellungen", "Aussehen, Drehmaschine, Fräse, Sicherung, Updates"),
             ];
             for (group, page, icon, label, tip) in items {
                 if group {
@@ -300,7 +302,7 @@ impl Shell {
             page_head(ui, "Einstellungen", "Gilt für alle Projekte und wird sofort gespeichert.");
             let acc = theme::accent();
             ui.horizontal(|ui| {
-                for (t, lbl) in [(SetTab::Aussehen, "Aussehen"), (SetTab::Drehmaschine, "Drehmaschine"), (SetTab::Fraese, "Fräse"), (SetTab::Sicherung, "Sicherung")] {
+                for (t, lbl) in [(SetTab::Aussehen, "Aussehen"), (SetTab::Drehmaschine, "Drehmaschine"), (SetTab::Fraese, "Fräse"), (SetTab::Sicherung, "Sicherung"), (SetTab::Updates, "Updates")] {
                     if pill_button(ui, lbl, self.set_tab == t, acc).clicked() {
                         self.set_tab = t;
                     }
@@ -308,12 +310,16 @@ impl Shell {
             });
             ui.add_space(10.0);
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match self.set_tab {
-                SetTab::Aussehen => {
-                    self.appearance(ui);
-                    ui.add_space(12.0);
+                SetTab::Aussehen => self.appearance(ui),
+                SetTab::Updates => {
                     card(ui, |ui| {
                         section(ui, "Updates", "Neue Versionen kommen von GitHub. Installiert wird erst, wenn du zustimmst. Übertragen wird nichts über dich oder deine Projekte.");
                         self.dreh.update_settings_ui(ui);
+                    });
+                    ui.add_space(12.0);
+                    card(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        self.dreh.versionsverlauf(ui);
                     });
                 }
                 SetTab::Drehmaschine => {

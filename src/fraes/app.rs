@@ -176,6 +176,8 @@ struct MSim {
 
 pub struct App {
     sim: Option<MSim>,
+    /// Fenster „3D-Teil“ (STEP/STL → Zeichnung)
+    teil3d: Option<Box<super::teil3d::Teil3d>>,
     /// 3D-Vorschau: Werkstück nach dem ganzen Programm (Schlüssel = Programm)
     preview_hm: Option<(String, cam::HeightMap)>,
     /// Bahnen für 3D, zusammengefasst (Schlüssel = Programm)
@@ -314,6 +316,7 @@ impl App {
         let port = ports.first().cloned().unwrap_or_default();
         let mut app = App {
             sim: None,
+            teil3d: None,
             preview_hm: None,
             bahn3: None,
             path_mesh: None,
@@ -377,6 +380,7 @@ impl App {
             for part in v.split(',') {
                 match part {
                     "3d" => app.view.d3 = true,
+                    x if x.starts_with("teil=") => app.open_3d(PathBuf::from(&x[5..])),
                     x if x.starts_with("zoom=") => {
                         let v: Vec<f64> = x[5..].split(':').filter_map(|q| q.parse().ok()).collect();
                         if v.len() == 3 {
@@ -453,30 +457,11 @@ impl App {
                 let res = if svg { crate::fraes::svg::parse_svg(&text, 0.004) } else { dxf::parse_dxf(&text, 0.002).map(|r| (r, Vec::new())) };
                 match res {
                     Ok((raw, hints)) => {
-                        let cs = build_contours(raw, self.project.settings.join_tol);
-                        let n_closed = cs.iter().filter(|c| c.closed).count();
-                        let n_circ = cs.iter().filter(|c| c.circle.is_some()).count();
-                        self.status = format!(
-                            "{}: {} Konturen ({} geschlossen, {} Kreise, {} offen)",
-                            path.file_name().unwrap_or_default().to_string_lossy(),
-                            cs.len(),
-                            n_closed,
-                            n_circ,
-                            cs.len() - n_closed
-                        );
+                        self.last_dir = path.parent().map(|p| p.to_path_buf());
+                        self.set_drawing(raw, &path);
                         for h in hints {
                             self.status += &format!(" · {}", h);
                         }
-                        self.project.contours = cs;
-                        self.project.texts.clear();
-                        self.project.ops.clear();
-                        self.project.stock = None;
-                        self.project.zero.rohteil = false;
-                        self.project.source_name = path.file_stem().unwrap_or_default().to_string_lossy().to_string();
-                        self.sel.clear();
-                        self.sel_op = None;
-                        self.view.fitted = false;
-                        self.last_dir = path.parent().map(|p| p.to_path_buf());
                     }
                     Err(e) => self.status = format!("Fehler: {}", e),
                 }
@@ -485,13 +470,65 @@ impl App {
         }
     }
 
+    /// Neue Zeichnung: Konturen ersetzen, Bearbeitungen zurücksetzen
+    fn set_drawing(&mut self, raw: Vec<dxf::RawPath>, path: &std::path::Path) {
+        let cs = build_contours(raw, self.project.settings.join_tol);
+        let n_closed = cs.iter().filter(|c| c.closed).count();
+        let n_circ = cs.iter().filter(|c| c.circle.is_some()).count();
+        self.status = format!(
+            "{}: {} Konturen ({} geschlossen, {} Kreise, {} offen)",
+            path.file_name().unwrap_or_default().to_string_lossy(),
+            cs.len(),
+            n_closed,
+            n_circ,
+            cs.len() - n_closed
+        );
+        self.project.contours = cs;
+        self.project.texts.clear();
+        self.project.ops.clear();
+        self.project.stock = None;
+        self.project.zero.rohteil = false;
+        self.project.source_name = path.file_stem().unwrap_or_default().to_string_lossy().to_string();
+        self.sel.clear();
+        self.sel_op = None;
+        self.view.fitted = false;
+    }
+
+    /// STEP/STL: Fenster zum Drehen und Fläche wählen
+    fn open_3d(&mut self, path: PathBuf) {
+        self.last_dir = path.parent().map(|p| p.to_path_buf());
+        self.teil3d = Some(Box::new(super::teil3d::Teil3d::neu(path)));
+    }
+
+    fn teil3d_fenster(&mut self, ctx: &egui::Context) {
+        use super::teil3d::Ergebnis;
+        let Some(t) = self.teil3d.as_mut() else { return };
+        match t.zeigen(ctx) {
+            Ergebnis::Offen => {}
+            Ergebnis::Zu => self.teil3d = None,
+            Ergebnis::Nehmen(d) => {
+                let p = t.pfad.clone();
+                self.teil3d = None;
+                match dxf::parse_dxf(&d, 0.002) {
+                    Ok(raw) => {
+                        self.set_drawing(raw, &p);
+                        self.mode = Mode::Cam;
+                        self.sim_on = false;
+                        self.view.d3 = false;
+                    }
+                    Err(e) => self.status = format!("Fehler: {}", e),
+                }
+            }
+        }
+    }
+
     fn open_dxf_dialog(&mut self) {
-        let mut d = rfd::FileDialog::new().add_filter("Zeichnung (DXF, SVG)", &["dxf", "DXF", "svg", "SVG"]);
+        let mut d = rfd::FileDialog::new().add_filter("Zeichnung oder 3D-Teil", &["dxf", "svg", "step", "stp", "stl", "DXF", "SVG", "STEP", "STP", "STL"]).add_filter("Zeichnung (DXF, SVG)", &["dxf", "svg", "DXF", "SVG"]).add_filter("3D-Teil (STEP, STL)", &["step", "stp", "stl", "STEP", "STP", "STL"]);
         if let Some(dir) = &self.last_dir {
             d = d.set_directory(dir);
         }
         if let Some(p) = d.pick_file() {
-            self.load_dxf(p);
+            self.open_path(p);
         }
     }
 
@@ -519,6 +556,7 @@ impl App {
         let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
         match ext.as_str() {
             "dxf" | "svg" => self.load_dxf(p),
+            "step" | "stp" | "stl" => self.open_3d(p),
             "fcam" => self.load_project(p),
             "nc" | "gcode" | "ngc" | "tap" | "txt" => {
                 if let Ok(s) = std::fs::read_to_string(&p) {
@@ -1752,7 +1790,7 @@ impl App {
         }
         let cursor = resp.hover_pos().map(|pos| v.to_world(rect, pos));
         if self.project.contours.is_empty() {
-            painter.text(rect.center(), egui::Align2::CENTER_CENTER, "DXF- oder SVG-Datei hier hineinziehen\noder unten links „Laden“", egui::FontId::proportional(20.0), Color32::from_gray(120));
+            painter.text(rect.center(), egui::Align2::CENTER_CENTER, "DXF, SVG, STEP oder STL hier hineinziehen\noder unten links „Laden“", egui::FontId::proportional(20.0), Color32::from_gray(120));
         }
         let hint = if self.sim_on {
             ""
@@ -3103,7 +3141,7 @@ impl eframe::App for App {
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
         for p in dropped {
             let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-            if ext == "dxf" || ext == "svg" || ext == "fcam" {
+            if matches!(ext.as_str(), "dxf" | "svg" | "fcam" | "step" | "stp" | "stl") {
                 self.mode = Mode::Cam;
             }
             self.open_path(p);
@@ -3150,7 +3188,7 @@ impl eframe::App for App {
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
                 ui.menu_button("Datei", |ui| {
-                    if ui.button("DXF öffnen…").clicked() {
+                    if ui.button("Zeichnung oder 3D-Teil öffnen…").clicked() {
                         ui.close();
                         self.open_dxf_dialog();
                     }
@@ -3331,6 +3369,7 @@ impl eframe::App for App {
         }
 
         self.est_window(ctx);
+        self.teil3d_fenster(ctx);
         if self.zero_open {
             let mut open = true;
             egui::Window::new("Nullpunkt (X0 Y0 Z0)").open(&mut open).resizable(false).default_pos(egui::pos2(700.0, 170.0)).show(ctx, |ui| self.zero_editor(ui));
