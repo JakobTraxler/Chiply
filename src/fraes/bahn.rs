@@ -4,7 +4,7 @@
 use super::cam::{PreviewSeg, P3};
 use super::geom::*;
 use super::model::*;
-use egui::{Color32, Pos2};
+use egui::{Color32, Pos2, Rect};
 use std::collections::HashSet;
 
 /// Punkt = Mitte + Richtung · Radius; der Radius bekommt beim Zeichnen den Rand in Pixeln dazu
@@ -19,6 +19,9 @@ struct V {
 struct Net {
     v: Vec<V>,
     i: Vec<u32>,
+    /// Umriss mit Fräserradius
+    lo: [f32; 2],
+    hi: [f32; 2],
 }
 
 impl Net {
@@ -43,23 +46,94 @@ impl Net {
             return;
         }
         let mut m = egui::Mesh::default();
-        m.vertices = self
-            .v
-            .iter()
-            .map(|v| {
-                let r = v.r * s + edge;
-                egui::epaint::Vertex { pos: Pos2::new(o.x + v.c[0] * s + v.n[0] * r, o.y - v.c[1] * s - v.n[1] * r), uv: egui::epaint::WHITE_UV, color: col }
-            })
-            .collect();
-        m.indices = self.i.clone();
+        self.add_to(&mut m, o, s, edge, col);
         p.add(egui::Shape::mesh(m));
     }
+    fn add_to(&self, m: &mut egui::Mesh, o: Pos2, s: f32, edge: f32, col: Color32) {
+        let base = m.vertices.len() as u32;
+        m.vertices.extend(self.v.iter().map(|v| {
+            let r = v.r * s + edge;
+            egui::epaint::Vertex { pos: Pos2::new(o.x + v.c[0] * s + v.n[0] * r, o.y - v.c[1] * s - v.n[1] * r), uv: egui::epaint::WHITE_UV, color: col }
+        }));
+        m.indices.extend(self.i.iter().map(|i| i + base));
+    }
+}
+
+/// Linienzug in voller Breite: runde Enden, flache Knicke mit gemeinsamen Punkten, scharfe Ecken abgerundet
+fn zug(nets: &mut Vec<Net>, path: &mut Vec<(P, f64)>) {
+    let full = std::mem::take(path);
+    // Zwischenpunkte weglassen, die weniger als 0,01 mm ausmachen
+    let mut p: Vec<(P, f64)> = Vec::with_capacity(full.len());
+    let mut from = 0;
+    for k in 0..full.len() {
+        if k > 0 && k + 1 < full.len() && k - from < 12 {
+            let (a, b) = (full[from], full[k + 1]);
+            let flat = (from + 1..=k).all(|m| dist_point_seg(full[m].0, a.0, b.0) < 0.01 && (full[m].1 - a.1).abs() < 0.005 && (b.1 - a.1).abs() < 0.005);
+            if flat || full[k].0.dist(full[from].0) < 1e-6 {
+                continue;
+            }
+        }
+        p.push(full[k]);
+        from = k;
+    }
+    let Some(&first) = p.first() else { return };
+    let mut net = Net::default();
+    let tau = std::f64::consts::TAU;
+    let half = std::f64::consts::FRAC_PI_2;
+    let mut last: Option<(P, u32, u32, f64)> = None; // Richtung, linker und rechter Punkt, Radius
+    for w in p.windows(2) {
+        let ((a, ra), (e, rb)) = (w[0], w[1]);
+        let d = e.sub(a);
+        let len = d.len();
+        if len < 1e-6 {
+            continue;
+        }
+        let d = P::new(d.x / len, d.y / len);
+        let n = P::new(-d.y, d.x);
+        let m = P::new(-n.x, -n.y);
+        let (l, r) = match last {
+            None => {
+                net.fan(a, ra, d.y.atan2(d.x) + half, std::f64::consts::PI);
+                (net.add(a, n, ra), net.add(a, m, ra))
+            }
+            Some((d0, l0, r0, rr)) => {
+                let turn = (d0.x * d.y - d0.y * d.x).atan2(d0.x * d.x + d0.y * d.y);
+                if turn.abs() < 0.15 {
+                    // flacher Knick: beide Stücke teilen sich die Randpunkte auf der Winkelhalbierenden
+                    let k = 1.0 / (turn / 2.0).cos();
+                    let h = P::polar(P::new(0.0, 0.0), k, d0.y.atan2(d0.x) + turn / 2.0 + half);
+                    for (i, h) in [(l0, h), (r0, P::new(-h.x, -h.y))] {
+                        net.v[i as usize].n = [h.x as f32, h.y as f32];
+                    }
+                    (l0, r0)
+                } else {
+                    net.fan(a, rr.max(ra), d0.y.atan2(d0.x) - half * turn.signum(), turn);
+                    (net.add(a, n, ra), net.add(a, m, ra))
+                }
+            }
+        };
+        let (l1, r1) = (net.add(e, n, rb), net.add(e, m, rb));
+        net.i.extend([l, l1, r1, l, r1, r]);
+        last = Some((d, l1, r1, rb));
+    }
+    match last {
+        Some((d, _, _, r)) => net.fan(p[p.len() - 1].0, r, d.y.atan2(d.x) - half, std::f64::consts::PI),
+        None => net.fan(first.0, p.iter().map(|q| q.1).fold(0.0, f64::max), 0.0, tau),
+    }
+    (net.lo, net.hi) = ([f32::MAX; 2], [f32::MIN; 2]);
+    for (q, r) in &p {
+        for (k, v) in [q.x, q.y].into_iter().enumerate() {
+            net.lo[k] = net.lo[k].min((v - r) as f32);
+            net.hi[k] = net.hi[k].max((v + r) as f32);
+        }
+    }
+    nets.push(net);
 }
 
 #[derive(Default)]
 pub struct Bahn {
     rest: Net,
-    ops: Vec<(Net, [u8; 3])>,
+    ops: Vec<(Vec<Net>, [u8; 3])>,
 }
 
 /// Farbe auf den Zeichnungsgrund gemischt (hell und dunkel getrennt, wird von theme.rs nicht umgerechnet)
@@ -80,6 +154,10 @@ fn half_width(t: &Tool, below: f64) -> f64 {
 }
 
 impl Bahn {
+    #[cfg(test)]
+    pub fn groesse(&self) -> (usize, usize) {
+        (self.ops.iter().map(|o| o.0.len()).sum(), self.ops.iter().flat_map(|o| o.0.iter()).map(|n| n.v.len()).sum())
+    }
     pub fn new(p: &Project, segs: &[PreviewSeg]) -> Self {
         let mut b = Bahn::default();
         for op in p.ops.iter().filter(|o| o.enabled) {
@@ -91,52 +169,31 @@ impl Bahn {
             }
         }
         for (oi, op) in p.ops.iter().enumerate() {
-            let mut net = Net::default();
+            let mut nets: Vec<Net> = Vec::new();
             if let Some(t) = p.tool(op.tool_id).filter(|_| op.enabled) {
                 // Durchgänge in verschiedenen Tiefen liegen übereinander: jede Strecke nur einmal
                 let mut seen: HashSet<[i64; 6]> = HashSet::new();
-                let mut last: Option<(P, P, f64)> = None; // Ende, Richtung, Radius
+                let mut path: Vec<(P, f64)> = Vec::new();
                 for s in segs.iter().filter(|s| !s.rapid && s.op == Some(oi)) {
                     let w = |q: &P3| half_width(t, op.z_top - q.z);
                     let (a, e) = (s.a.xy(), s.b.xy());
-                    if s.a.z.min(s.b.z) >= op.z_top - 1e-6 {
-                        last = None;
-                        continue;
-                    }
                     let q = |v: f64| (v * 500.0).round() as i64;
                     let (ra, rb) = (w(&s.a), w(&s.b));
-                    if !seen.insert([q(a.x), q(a.y), q(e.x), q(e.y), q(ra), q(rb)]) {
-                        last = None;
+                    if s.a.z.min(s.b.z) >= op.z_top - 1e-6 || !seen.insert([q(a.x), q(a.y), q(e.x), q(e.y), q(ra), q(rb)]) {
+                        zug(&mut nets, &mut path);
                         continue;
                     }
-                    let d = e.sub(a);
-                    let len = d.len();
-                    if len < 1e-6 {
-                        net.fan(e, ra.max(rb), 0.0, std::f64::consts::TAU);
-                        last = None;
-                        continue;
+                    if path.last().map_or(false, |l| l.0.dist(a) > 1e-6) || path.len() > 2000 {
+                        zug(&mut nets, &mut path);
                     }
-                    let d = P::new(d.x / len, d.y / len);
-                    let n = P::new(-d.y, d.x);
-                    let k = [net.add(a, n, ra), net.add(e, n, rb), net.add(e, P::new(-n.x, -n.y), rb), net.add(a, P::new(-n.x, -n.y), ra)];
-                    net.i.extend([k[0], k[1], k[2], k[0], k[2], k[3]]);
-                    let ang = d.y.atan2(d.x);
-                    let half = std::f64::consts::FRAC_PI_2;
-                    match last.filter(|l| l.0.dist(a) < 1e-6) {
-                        Some((_, d0, r0)) => {
-                            // Ecke außen abrunden
-                            let turn = (d0.x * d.y - d0.y * d.x).atan2(d0.x * d.x + d0.y * d.y);
-                            let from = d0.y.atan2(d0.x) - half * turn.signum();
-                            net.fan(a, r0.max(ra), from, turn);
-                        }
-                        None => net.fan(a, ra, ang + half, std::f64::consts::PI),
+                    if path.is_empty() {
+                        path.push((a, ra));
                     }
-                    // Ende immer rund: die nächste Strecke kann schon gezeichnet sein
-                    net.fan(e, rb, ang - half, std::f64::consts::PI);
-                    last = Some((e, d, rb));
+                    path.push((e, rb));
                 }
+                zug(&mut nets, &mut path);
             }
-            b.ops.push((net, op.kind.color()));
+            b.ops.push((nets, op.kind.color()));
         }
         b
     }
@@ -146,9 +203,18 @@ impl Bahn {
         crate::theme::protect_clip(r);
         let p = &p.with_clip_rect(r);
         self.rest.paint(p, o, s, 0.0, mix([255, 60, 60], 0.75));
-        for (net, c) in &self.ops {
-            net.paint(p, o, s, 1.2, mix(*c, 0.95));
-            net.paint(p, o, s, 0.0, mix(*c, 0.38));
+        for (nets, c) in &self.ops {
+            // nur was im Bild liegt, und alles in einem Netz
+            let vis: Vec<&Net> = nets.iter().filter(|n| Rect::from_two_pos(Pos2::new(o.x + n.lo[0] * s, o.y - n.lo[1] * s), Pos2::new(o.x + n.hi[0] * s, o.y - n.hi[1] * s)).expand(2.0).intersects(r)).collect();
+            for (edge, f) in [(1.2, 0.95), (0.0, 0.38)] {
+                let mut m = egui::Mesh::default();
+                for n in &vis {
+                    n.add_to(&mut m, o, s, edge, mix(*c, f));
+                }
+                if !m.is_empty() {
+                    p.add(egui::Shape::mesh(m));
+                }
+            }
         }
     }
 }

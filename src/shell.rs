@@ -60,6 +60,7 @@ pub struct Shell {
     bk_to_orig: bool,
     bk_restart: bool,
     frames: u32,
+    ui_ms: f64,
     logo: Option<egui::TextureHandle>,
     gfx_restart: bool,
 }
@@ -112,7 +113,7 @@ impl Shell {
             .and_then(|(_, p)| std::fs::read_to_string(p.join("sicherung.txt")).ok())
             .and_then(|s| s.lines().find_map(|l| l.strip_prefix("projektordner=").map(|v| PathBuf::from(v.trim()))))
             .filter(|p| !p.as_os_str().is_empty());
-        Shell { page, tool_tab, set_tab, dreh, fraes, was_sketch: false, bk_dir, bk_msg: None, bk_inspect: None, bk_to_orig: false, bk_restart: false, frames: 0, logo: None, gfx_restart: false }
+        Shell { page, tool_tab, set_tab, dreh, fraes, was_sketch: false, bk_dir, bk_msg: None, bk_inspect: None, bk_to_orig: false, bk_restart: false, frames: 0, ui_ms: 0.0, logo: None, gfx_restart: false }
     }
 
     fn save_bk_dir(&self) {
@@ -534,11 +535,19 @@ impl Shell {
 
 impl eframe::App for Shell {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        let t0 = std::time::Instant::now();
         if self.frames < 3 {
             crate::log(&format!("erstes Bild: Seite {:?}, {:.2} px/pt", self.page, ctx.pixels_per_point()));
         }
         theme::begin_frame(ctx);
         crate::gl3d::next_frame();
+        if std::env::var_os("CHIPLY_ZEIT").is_some() {
+            // Messung: dauernd neu zeichnen und die Rechenzeit je Bild ausgeben
+            ctx.request_repaint();
+            if let Some(t) = frame.info().cpu_usage {
+                eprintln!("Bild {} {:.1} ms, davon Oberfläche {:.1} ms", self.frames, t * 1000.0, self.ui_ms);
+            }
+        }
         if let Some(n) = std::env::var("CHIPLY_PRUEFBLATT").ok().and_then(|v| v.parse::<usize>().ok()) {
             if n == 0 {
                 icons::sheet(ctx);
@@ -606,6 +615,7 @@ impl eframe::App for Shell {
         self.dreh.update_card(ctx, machine, &open);
         // heller Modus: alle Farben dieses Bildes umrechnen
         theme::apply(ctx);
+        self.ui_ms = t0.elapsed().as_secs_f64() * 1000.0;
         if self.frames < 3 {
             crate::log(&format!("Bild {} fertig", self.frames + 1));
             self.frames += 1;

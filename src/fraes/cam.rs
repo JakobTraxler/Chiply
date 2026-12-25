@@ -1,5 +1,6 @@
 //! Werkzeugwege erzeugen.
 
+use std::sync::Arc;
 use crate::fraes::geom::*;
 use crate::fraes::laufweg::{order_items, order_points};
 use crate::fraes::model::*;
@@ -2067,7 +2068,7 @@ pub struct TimedSeg {
     pub rapid: bool,
     pub t0: f64,
     pub dur: f64,
-    pub tool: Option<Tool>,
+    pub tool: Option<Arc<Tool>>,
     pub op: Option<usize>,
 }
 
@@ -2075,7 +2076,7 @@ pub fn timed(moves: &[Mv], start: P3, rapid_feed: f64) -> (Vec<TimedSeg>, f64) {
     let mut out = Vec::new();
     let mut pos = start;
     let mut t = 0.0; // Sekunden
-    let mut tool: Option<Tool> = None;
+    let mut tool: Option<Arc<Tool>> = None;
     let mut op = None;
     for m in moves {
         match m {
@@ -2099,7 +2100,7 @@ pub fn timed(moves: &[Mv], start: P3, rapid_feed: f64) -> (Vec<TimedSeg>, f64) {
                 }
                 pos = *to;
             }
-            Mv::ToolChange(tl) => tool = Some(tl.clone()),
+            Mv::ToolChange(tl) => tool = Some(Arc::new(tl.clone())),
             Mv::OpStart(i) => op = Some(*i),
             Mv::Dwell(s) => t += s,
             Mv::Spindle { delay, .. } => t += delay,
@@ -2138,6 +2139,15 @@ pub struct HeightMap {
 }
 
 impl HeightMap {
+    /// Zurück zum unbearbeiteten Rohteil
+    pub fn reset(&mut self) {
+        self.h.fill(self.top as f32);
+        for v in [&mut self.sd, &mut self.zn, &mut self.sdn, &mut self.sda] {
+            v.fill(f32::INFINITY);
+        }
+        self.done_until = 0.0;
+        self.dirty = true;
+    }
     pub fn new(bb: BBox, top: f64, bottom: f64) -> Self {
         Self::with_res(bb, top, bottom, 900.0)
     }
@@ -2150,6 +2160,67 @@ impl HeightMap {
         let n = nx * ny;
         HeightMap { x0: bb.min.x, y0: bb.min.y, cell, nx, ny, top, bottom, h: vec![top as f32; n], sd: vec![f32::INFINITY; n], zn: vec![f32::INFINITY; n], sdn: vec![f32::INFINITY; n], sda: vec![f32::INFINITY; n], done_until: 0.0, dirty: true, round: None, thick: false }
     }
+    fn whole(&mut self) -> Streifen<'_> {
+        Streifen { x0: self.x0, y0: self.y0, cell: self.cell, nx: self.nx, top: self.top, from: 0, h: &mut self.h, sd: &mut self.sd, zn: &mut self.zn, sdn: &mut self.sdn, sda: &mut self.sda, dirty: false }
+    }
+    pub fn advance(&mut self, segs: &[TimedSeg], t: f64) {
+        let from = self.done_until;
+        if t <= from {
+            return;
+        }
+        // zeitlich geordnet: gleich an der richtigen Stelle anfangen
+        let k0 = segs.partition_point(|s| s.t0 + s.dur < from);
+        let k1 = k0 + segs[k0..].partition_point(|s| s.t0 <= t);
+        let segs = &segs[k0..k1];
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 16);
+        if segs.len() < 3000 || cores < 2 || self.ny < 64 {
+            let mut w = self.whole();
+            w.run(segs, from, t);
+            self.dirty |= w.dirty;
+        } else {
+            // viele Bewegungen: das Feld in Streifen teilen, jeder Kern rechnet alle Bewegungen in seinen
+            let rows = self.ny.div_ceil(cores * 4).max(8);
+            let n = rows * self.nx;
+            let (x0, y0, cell, nx, top) = (self.x0, self.y0, self.cell, self.nx, self.top);
+            let parts: Vec<Streifen> = self.h.chunks_mut(n).zip(self.sd.chunks_mut(n)).zip(self.zn.chunks_mut(n)).zip(self.sdn.chunks_mut(n)).zip(self.sda.chunks_mut(n)).enumerate()
+                .map(|(i, ((((h, sd), zn), sdn), sda))| Streifen { x0, y0, cell, nx, top, from: i * rows, h, sd, zn, sdn, sda, dirty: false })
+                .collect();
+            let queue = std::sync::Mutex::new(parts);
+            let dirty = std::sync::atomic::AtomicBool::new(false);
+            std::thread::scope(|sc| {
+                for _ in 0..cores {
+                    sc.spawn(|| loop {
+                        let Some(mut w) = queue.lock().unwrap().pop() else { break };
+                        w.run(segs, from, t);
+                        if w.dirty {
+                            dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    });
+                }
+            });
+            self.dirty |= dirty.into_inner();
+        }
+        self.done_until = t;
+    }
+}
+
+/// Zeilen `from`… des Höhenfelds, die ein Kern allein bearbeitet
+struct Streifen<'a> {
+    x0: f64,
+    y0: f64,
+    cell: f64,
+    nx: usize,
+    top: f64,
+    from: usize,
+    h: &'a mut [f32],
+    sd: &'a mut [f32],
+    zn: &'a mut [f32],
+    sdn: &'a mut [f32],
+    sda: &'a mut [f32],
+    dirty: bool,
+}
+
+impl Streifen<'_> {
     fn stamp(&mut self, tool: Option<&Tool>, p: P3) {
         if p.z >= self.top {
             return;
@@ -2157,9 +2228,9 @@ impl HeightMap {
         let d = tool.map(|t| t.diameter).unwrap_or(3.0);
         let r = d / 2.0;
         // Höhe der Schneide über der Spitze im Abstand dd von der Achse (Spitze, Kegel, Kugel, Eckenradius)
-        let shape = tool.cloned();
+        let shape = tool;
         let lift = |dd: f64| -> f64 {
-            let Some(t) = &shape else { return 0.0 };
+            let Some(t) = shape else { return 0.0 };
             if t.kind.is_vbit() || t.kind == ToolKind::Bohrer {
                 let a = if t.angle > 1.0 && t.angle < 179.0 { t.angle } else { 118.0 };
                 return (dd - t.tip_d.max(0.0) / 2.0).max(0.0) / (a / 2.0).to_radians().tan();
@@ -2175,7 +2246,7 @@ impl HeightMap {
             0.0
         };
         // Rand der Schnittfläche an der Oberfläche (bei Kegeln kleiner als der Werkzeugradius)
-        let r_edge = match &shape {
+        let r_edge = match shape {
             Some(t) if t.kind.is_vbit() || t.kind == ToolKind::Bohrer => {
                 let a = if t.angle > 1.0 && t.angle < 179.0 { t.angle } else { 118.0 };
                 (t.tip_d.max(0.0) / 2.0 + (self.top - p.z).max(0.0) * (a / 2.0).to_radians().tan()).min(r)
@@ -2186,9 +2257,9 @@ impl HeightMap {
         let rr = r + m;
         let i0 = (((p.x - rr - self.x0) / self.cell).floor().max(0.0)) as usize;
         let i1 = ((((p.x + rr - self.x0) / self.cell).ceil()) as isize).clamp(-1, self.nx as isize - 1);
-        let j0 = (((p.y - rr - self.y0) / self.cell).floor().max(0.0)) as usize;
-        let j1 = ((((p.y + rr - self.y0) / self.cell).ceil()) as isize).clamp(-1, self.ny as isize - 1);
-        if i1 < 0 || j1 < 0 {
+        let j0 = (((p.y - rr - self.y0) / self.cell).floor().max(0.0) as usize).max(self.from);
+        let j1 = (((p.y + rr - self.y0) / self.cell).ceil() as isize).min((self.from + self.h.len() / self.nx) as isize - 1);
+        if i1 < 0 || j1 < j0 as isize {
             return;
         }
         let zf = p.z as f32;
@@ -2197,7 +2268,7 @@ impl HeightMap {
             for i in i0..=(i1 as usize) {
                 let x = self.x0 + (i as f64 + 0.5) * self.cell;
                 let dd = ((x - p.x).powi(2) + (y - p.y).powi(2)).sqrt();
-                let k = j * self.nx + i;
+                let k = (j - self.from) * self.nx + i;
                 let sdv = (dd - r_edge) as f32;
                 if dd <= rr && sdv < self.sda[k] {
                     self.sda[k] = sdv;
@@ -2230,13 +2301,15 @@ impl HeightMap {
             }
         }
     }
-    pub fn advance(&mut self, segs: &[TimedSeg], t: f64) {
-        let from = self.done_until;
-        if t <= from {
-            return;
-        }
+    fn run(&mut self, segs: &[TimedSeg], from: f64, t: f64) {
+        let y_lo = self.y0 + self.from as f64 * self.cell;
+        let y_hi = y_lo + (self.h.len() / self.nx) as f64 * self.cell;
         for s in segs {
-            if s.t0 + s.dur < from || s.t0 > t || s.rapid {
+            if s.rapid {
+                continue;
+            }
+            let r = s.tool.as_ref().map_or(3.0, |t| t.diameter) / 2.0 + 3.0 * self.cell;
+            if s.a.y.max(s.b.y) + r < y_lo || s.a.y.min(s.b.y) - r > y_hi {
                 continue;
             }
             let f0 = if s.dur > 0.0 { ((from - s.t0) / s.dur).clamp(0.0, 1.0) } else { 0.0 };
@@ -2247,9 +2320,8 @@ impl HeightMap {
             let n = ((a.dist(b) / (self.cell * 0.6)).ceil() as usize).max(1);
             for k in 0..=n {
                 let q = P3::new(a.x + (b.x - a.x) * k as f64 / n as f64, a.y + (b.y - a.y) * k as f64 / n as f64, a.z + (b.z - a.z) * k as f64 / n as f64);
-                self.stamp(s.tool.as_ref(), q);
+                self.stamp(s.tool.as_deref(), q);
             }
         }
-        self.done_until = t;
     }
 }

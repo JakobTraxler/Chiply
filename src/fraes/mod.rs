@@ -5,6 +5,7 @@ pub mod anordnen;
 pub mod cam;
 pub mod dxf;
 pub mod estlcam;
+pub mod flach;
 pub mod gcode;
 pub mod geom;
 pub mod laufweg;

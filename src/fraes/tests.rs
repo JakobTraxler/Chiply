@@ -2211,3 +2211,22 @@ fn offsets_never_lose_a_loop() {
         }
     }
 }
+/// Auf mehrere Kerne verteilt kommt dasselbe Werkstück heraus wie in kleinen Schritten
+#[test]
+fn heightmap_parallel_is_identical() {
+    let p = hard_pocket(PocketStrategy::Wirbel, Entry::Helix);
+    let (ts, tot) = timed(&generate(&p).moves, P3::new(0.0, 0.0, 5.0), 3000.0);
+    assert!(ts.len() > 6000, "{}", ts.len());
+    let bb = BBox { min: P::new(-2.0, -2.0), max: P::new(82.0, 62.0) };
+    let mut a = HeightMap::with_res(bb, 0.0, -6.0, 300.0);
+    a.advance(&ts, tot + 1.0);
+    let mut b = HeightMap::with_res(bb, 0.0, -6.0, 300.0);
+    for q in ts.chunks(1000) {
+        b.advance(&ts, q.last().unwrap().t0 + q.last().unwrap().dur);
+    }
+    b.advance(&ts, tot + 1.0);
+    let d = a.h.iter().zip(&b.h).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max);
+    assert!(d < 0.02, "Unterschied {d}");
+    a.reset();
+    assert!(a.h.iter().all(|h| *h == 0.0));
+}

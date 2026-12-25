@@ -1,6 +1,7 @@
 //! Oberfläche (egui): CAM-Ansicht und Maschinensteuerung.
 
 use crate::fraes::anordnen;
+use crate::fraes::flach::{self, Flach, Strich};
 use crate::fraes::cam::{self, Mv, PreviewSeg, P3};
 use crate::fraes::dxf;
 use crate::fraes::gcode;
@@ -135,7 +136,11 @@ fn runs_from_segs(segs: &[PreviewSeg], lines: Option<&[usize]>) -> Vec<PolyRun> 
 #[allow(dead_code)]
 struct ProgCache {
     moves: Vec<Mv>,
-    runs: Vec<PolyRun>,
+    /// zeitlich aufgelöste Bahnen (gemeinsam für Anzeige, 3D-Vorschau und Simulation)
+    segs: std::sync::Arc<Vec<cam::TimedSeg>>,
+    total: f64,
+    /// Draufsicht: jede Strecke einmal
+    flach: Flach,
     time_min: f64,
     warnings: Vec<String>,
     errors: Vec<String>,
@@ -152,7 +157,7 @@ struct MachineProg {
 }
 
 struct MSim {
-    segs: Vec<cam::TimedSeg>,
+    segs: std::sync::Arc<Vec<cam::TimedSeg>>,
     total: f64,
     t: f64,
     playing: bool,
@@ -164,12 +169,17 @@ struct MSim {
     lines: Vec<String>,
     /// Zeile je Simulations-Segment
     seg_line: Vec<usize>,
+    /// Beginn jedes Arbeitsschritts: Bearbeitung, G-Code-Zeile, Zeit
+    starts: Vec<(usize, usize, f64)>,
+    tex_at: Instant,
 }
 
 pub struct App {
     sim: Option<MSim>,
     /// 3D-Vorschau: Werkstück nach dem ganzen Programm (Schlüssel = Programm)
     preview_hm: Option<(String, cam::HeightMap)>,
+    /// Bahnen für 3D, zusammengefasst (Schlüssel = Programm)
+    bahn3: Option<(String, Vec<flach::Strecke>)>,
     path_mesh: Option<(String, std::sync::Arc<crate::gl3d::MeshData>)>,
     /// 3D: Fräsbahnen über dem Werkstück zeigen
     paths3d: bool,
@@ -305,6 +315,7 @@ impl App {
         let mut app = App {
             sim: None,
             preview_hm: None,
+            bahn3: None,
             path_mesh: None,
             paths3d: true,
             mesh_res: 600.0,
@@ -563,13 +574,16 @@ impl App {
             bb.add(s.a.xy());
             bb.add(s.b.xy());
         }
+        let (timed, total) = cam::timed(&prog.moves, P3::new(0.0, 0.0, self.project.settings.safe_z), self.project.settings.rapid_feed);
         let rapid_time: f64 = segs.iter().filter(|s| s.rapid).map(|s| s.a.dist(s.b)).sum::<f64>() / self.project.settings.rapid_feed.max(1.0);
         let mut warnings = prog.warnings;
         warnings.extend(cam::check_area(&segs, &self.project, &self.area));
         let bahn = super::bahn::Bahn::new(&self.project, &segs);
         self.prog = Some(ProgCache {
             bahn,
-            runs: runs_from_segs(&segs, None),
+            flach: Flach::new(&timed),
+            segs: std::sync::Arc::new(timed),
+            total,
             moves: prog.moves,
             time_min: t + rapid_time,
             warnings,
@@ -820,8 +834,7 @@ impl App {
             return;
         }
         let Some(pc) = &self.prog else { return };
-        let start = P3::new(0.0, 0.0, self.project.settings.safe_z);
-        let (segs, total) = cam::timed(&pc.moves, start, self.project.settings.rapid_feed);
+        let (segs, total) = (pc.segs.clone(), pc.total);
         let Some(mut hm) = self.sim_stock(&segs) else { return };
         hm.advance(&segs, total + 1.0);
         self.preview_hm = Some((key, hm));
@@ -863,8 +876,7 @@ impl App {
 
     fn build_sim(&mut self) {
         let Some(pc) = &self.prog else { return };
-        let start = P3::new(0.0, 0.0, self.project.settings.safe_z);
-        let (segs, total) = cam::timed(&pc.moves, start, self.project.settings.rapid_feed);
+        let (segs, total) = (pc.segs.clone(), pc.total);
         let Some(hm) = self.sim_stock(&segs) else { return };
         let speed = self.sim.as_ref().map(|s| s.speed).unwrap_or(10.0);
         // G-Code-Zeilen den Segmenten zuordnen (Endpunkte der Reihe nach abgleichen)
@@ -898,7 +910,13 @@ impl App {
             }
             seg_line[k] = next;
         }
-        self.sim = Some(MSim { segs, total, t: 0.0, playing: false, speed, last: Instant::now(), hm, tex: None, lines, seg_line });
+        let mut starts: Vec<(usize, usize, f64)> = Vec::new();
+        for (k, g) in segs.iter().enumerate() {
+            if let Some(oi) = g.op.filter(|&o| starts.last().map_or(true, |l| l.0 != o)) {
+                starts.push((oi, seg_line[k], g.t0));
+            }
+        }
+        self.sim = Some(MSim { starts, tex_at: Instant::now(), segs, total, t: 0.0, playing: false, speed, last: Instant::now(), hm, tex: None, lines, seg_line });
     }
 
     /// aktuelles Segment und Position zur Simulationszeit
@@ -917,21 +935,20 @@ impl App {
     fn sim_steps(&self) -> (Vec<SimStep>, Option<usize>) {
         let Some(s) = self.sim.as_ref() else { return (Vec::new(), None) };
         let mut v: Vec<SimStep> = Vec::new();
-        for (k, g) in s.segs.iter().enumerate() {
-            let Some(oi) = g.op.filter(|&o| v.last().map_or(true, |l| l.op != o)) else { continue };
+        for &(oi, line, t0) in &s.starts {
             let Some(op) = self.project.ops.get(oi) else { continue };
             let t = self.project.tool(op.tool_id);
             if let Some(l) = v.last_mut() {
-                l.t1 = g.t0;
+                l.t1 = t0;
             }
             v.push(SimStep {
                 op: oi,
-                line: s.seg_line.get(k).copied().unwrap_or(0),
+                line,
                 name: op.name.clone(),
                 color: c32(op.kind.color()),
                 tool: t.map(|t| format!("T{} · Ø{}", t.id, fmt_num(t.diameter))).unwrap_or_default(),
                 code: t.map(|t| t.label()).unwrap_or_default(),
-                t0: g.t0,
+                t0,
                 t1: s.total,
             });
         }
@@ -943,12 +960,10 @@ impl App {
     fn sim_jump(&mut self, t: f64) {
         let Some(s) = self.sim.as_mut() else { return };
         s.playing = false;
-        if t < s.t {
-            self.build_sim();
+        if t < s.hm.done_until {
+            s.hm.reset();
         }
-        if let Some(s) = self.sim.as_mut() {
-            s.t = t;
-        }
+        s.t = t;
     }
 
     /// Links: Arbeitsschritte als Karten (wie beim Drehen)
@@ -1062,17 +1077,17 @@ impl App {
             }
         }
         if let Some(t) = rebuild_to {
-            let playing = s.playing;
-            self.build_sim();
-            if let Some(s2) = self.sim.as_mut() {
-                s2.t = t;
-                s2.playing = playing;
+            if t < s.hm.done_until {
+                s.hm.reset();
             }
+            s.t = t;
         }
         // Material abtragen und Textur erneuern
         if let Some(s) = self.sim.as_mut() {
             s.hm.advance(&s.segs, s.t);
-            if s.hm.dirty || s.tex.is_none() {
+            // beim Abspielen reichen etwa 25 neue Bilder des Werkstücks je Sekunde
+            if s.tex.is_none() || s.hm.dirty && (!s.playing || s.tex_at.elapsed().as_secs_f64() > 0.04) {
+                s.tex_at = Instant::now();
                 let hm = &s.hm;
                 let mut img = egui::ColorImage::new([hm.nx, hm.ny], vec![Color32::TRANSPARENT; hm.nx * hm.ny]);
                 let span = (hm.top - hm.bottom).max(0.01) as f32;
@@ -1286,46 +1301,56 @@ impl App {
         let rapid = rgb(Color32::from_rgb(178, 72, 72));
         match self.sim.as_ref().filter(|_| sim) {
             Some(s) => {
-                for g in s.segs.iter().take_while(|g| g.t0 <= s.t) {
+                for g in self.bahn3.iter().flat_map(|b| b.1.iter()).take_while(|g| g.t0 <= s.t) {
                     let f = if g.dur > 0.0 { ((s.t - g.t0) / g.dur).clamp(0.0, 1.0) } else { 1.0 };
                     let b = P3::new(g.a.x + (g.b.x - g.a.x) * f, g.a.y + (g.b.y - g.a.y) * f, g.a.z + (g.b.z - g.a.z) * f);
                     m.stroke(p3(&g.a), p3(&b), if g.rapid { rapid } else { rgb(col(g.op)) });
                 }
             }
             None => {
-                for r in self.prog.iter().flat_map(|p| p.runs.iter()).filter(|r| !r.rapid || self.show_rapids) {
-                    for w in r.pts.windows(2) {
-                        m.stroke(p3(&w[0]), p3(&w[1]), if r.rapid { rapid } else { rgb(col(r.op)) });
-                    }
+                for g in self.bahn3.iter().flat_map(|b| b.1.iter()).filter(|g| !g.rapid || self.show_rapids) {
+                    m.stroke(p3(&g.a), p3(&g.b), if g.rapid { rapid } else { rgb(col(g.op)) });
                 }
             }
         }
         m
     }
 
-    fn draw_runs(&self, painter: &egui::Painter, rect: Rect, v: &View, runs: &[PolyRun], done_line: Option<usize>) {
-        let ops = &self.project.ops;
-        for r in runs {
-            let pts: Vec<Pos2> = r.pts.iter().map(|p| v.p(rect, *p)).collect();
-            if r.rapid {
-                if self.show_rapids {
-                    painter.extend(Shape::dashed_line(&pts, Stroke::new(1.0f32, Color32::from_rgb(200, 80, 80)), 4.0, 4.0));
+    /// Programm in der Steuerung: gefahrene Zeilen grün. Zusammenhängende Stücke werden ein Linienzug.
+    fn draw_runs(&self, painter: &egui::Painter, rect: Rect, v: &View, runs: &[PolyRun], done_line: usize) {
+        let clip = rect.expand(4.0);
+        let mut cur: Vec<Pos2> = Vec::new();
+        let mut kind: Option<(bool, bool)> = None;
+        let solid = runs.iter().filter(|r| r.rapid).count() > 2000;
+        let mut flush = |cur: &mut Vec<Pos2>, kind: Option<(bool, bool)>| {
+            let pts = flach::thin(std::mem::take(cur).into_iter());
+            let Some((rapid, done)) = kind else { return };
+            if pts.len() < 2 || !Rect::from_points(&pts).intersects(clip) || rapid && !self.show_rapids {
+                return;
+            }
+            if rapid {
+                let st = Stroke::new(1.0f32, Color32::from_rgb(200, 80, 80));
+                if solid {
+                    painter.add(Shape::line(pts, st));
+                } else {
+                    painter.extend(Shape::dashed_line(&pts, st, 4.0, 4.0));
                 }
             } else {
-                let col = match (done_line, r.op.and_then(|o| ops.get(o))) {
-                    (Some(dl), _) => {
-                        if r.line <= dl {
-                            Color32::from_rgb(90, 220, 120)
-                        } else {
-                            Color32::from_rgb(110, 160, 230)
-                        }
-                    }
-                    (None, Some(op)) => c32(op.kind.color()),
-                    _ => Color32::LIGHT_BLUE,
-                };
+                let col = if done { Color32::from_rgb(90, 220, 120) } else { Color32::from_rgb(110, 160, 230) };
                 painter.add(Shape::line(pts, Stroke::new(1.2f32, col)));
             }
+        };
+        for r in runs {
+            let k = Some((r.rapid, r.line <= done_line));
+            let first = v.p(rect, r.pts[0]);
+            if k != kind || cur.len() > 1000 || cur.last().map_or(true, |l| l.distance(first) > 0.01) {
+                flush(&mut cur, kind);
+                kind = k;
+                cur.push(first);
+            }
+            cur.extend(r.pts[1..].iter().map(|p| v.p(rect, *p)));
         }
+        flush(&mut cur, kind);
     }
 
     fn cam_canvas(&mut self, ui: &mut egui::Ui) {
@@ -1582,6 +1607,9 @@ impl App {
                     Some(s) => format!("sim|{}|{}", self.hm_mesh.as_ref().map_or("", |m| m.0.as_str()), s.playing),
                     None => format!("pre|{}|{}|{}", self.hm_mesh.as_ref().map_or("", |m| m.0.as_str()), self.show_rapids, self.prog_key),
                 };
+                if self.bahn3.as_ref().map_or(true, |b| b.0 != self.prog_key) {
+                    self.bahn3 = Some((self.prog_key.clone(), self.prog.as_ref().map(|p| flach::strecken(&p.segs)).unwrap_or_default()));
+                }
                 if self.path_mesh.as_ref().map_or(true, |m| m.0 != key) {
                     let m = self.paths_mesh(sim_active);
                     self.path_mesh = Some((key, std::sync::Arc::new(m)));
@@ -1615,10 +1643,19 @@ impl App {
         self.draw_zero(&painter, rect, v);
         let op_sel_contours: BTreeSet<usize> = self.sel_op.and_then(|i| self.project.ops.get(i)).map(|o| o.contours.iter().copied().collect()).unwrap_or_default();
         let isl: Vec<usize> = self.sel_op.and_then(|i| self.project.ops.get(i)).filter(|o| o.kind == OpKind::Tasche && o.insel == Some(true)).map(|o| pocket_areas(&self.project, o).into_iter().flat_map(|a| a.1).collect()).unwrap_or_default();
+        // letzte Bearbeitung je Kontur (einmal statt für jede Kontur alle Bearbeitungen zu durchsuchen)
+        let mut op_of: Vec<Option<usize>> = vec![None; self.project.contours.len()];
+        for (oi, o) in self.project.ops.iter().enumerate() {
+            for &ci in &o.contours {
+                if let Some(x) = op_of.get_mut(ci) {
+                    *x = Some(oi);
+                }
+            }
+        }
         for (i, c) in self.project.contours.iter().enumerate() {
-            let mut pts: Vec<Pos2> = c.pts.iter().map(|p| v.to_screen(rect, p.x, p.y, 0.0)).collect();
-            if c.closed {
-                pts.push(pts[0]);
+            let pts = flach::thin(c.pts.iter().chain(c.pts.first().filter(|_| c.closed)).map(|p| v.to_screen(rect, p.x, p.y, 0.0)));
+            if pts.is_empty() || !Rect::from_points(&pts).intersects(rect.expand(4.0)) {
+                continue;
             }
             let (w, col) = if sim_active {
                 (1.2f32, Color32::from_rgba_unmultiplied(235, 238, 245, 150))
@@ -1628,7 +1665,7 @@ impl App {
                 (3.0f32, ORANGE)
             } else if op_sel_contours.contains(&i) {
                 (2.5f32, Color32::WHITE)
-            } else if let Some(oi) = self.op_of_contour(i) {
+            } else if let Some(oi) = op_of[i] {
                 (1.6f32, c32(self.project.ops[oi].kind.color()))
             } else if c.closed {
                 (1.3f32, Color32::from_rgb(200, 200, 205))
@@ -1641,19 +1678,15 @@ impl App {
         }
         if sim_active {
             let s = self.sim.as_ref().unwrap();
-            let mut cur: Option<(P3, Option<Tool>)> = None;
-            for sg in &s.segs {
-                if sg.t0 > s.t {
-                    break;
-                }
-                let f = if sg.dur > 0.0 { ((s.t - sg.t0) / sg.dur).clamp(0.0, 1.0) } else { 1.0 };
-                let b = P3::new(sg.a.x + (sg.b.x - sg.a.x) * f, sg.a.y + (sg.b.y - sg.a.y) * f, sg.a.z + (sg.b.z - sg.a.z) * f);
-                let col = if sg.rapid { Color32::from_rgba_unmultiplied(200, 80, 80, 90) } else { sg.op.and_then(|o| self.project.ops.get(o)).map_or(Color32::LIGHT_BLUE, |o| c32(o.kind.color())).gamma_multiply(0.75) };
-                if !v.d3 {
-                    painter.line_segment([v.p(rect, sg.a), v.p(rect, b)], Stroke::new(1.0f32, col));
-                }
-                cur = Some((b, sg.tool.clone()));
+            if let Some(p) = self.prog.as_ref().filter(|_| !v.d3) {
+                let ops = &self.project.ops;
+                let st = |rapid: bool, op: Option<usize>| {
+                    let c = if rapid { Color32::from_rgba_unmultiplied(200, 80, 80, 90) } else { op.and_then(|o| ops.get(o)).map_or(Color32::LIGHT_BLUE, |o| c32(o.kind.color())).gamma_multiply(0.75) };
+                    Some(Strich::new(1.0, c, false))
+                };
+                painter.extend(p.flach.shapes(rect, v.to_screen(rect, p.flach.base.x, p.flach.base.y, 0.0), v.s, Some(s.t), &st));
             }
+            let cur = self.sim_cursor().map(|(k, p)| (p, s.segs[k].tool.clone()));
             if let Some((p, tool)) = cur {
                 let d = tool.as_ref().map(|t| t.diameter).unwrap_or(3.0);
                 let c = v.p(rect, p);
@@ -1663,7 +1696,12 @@ impl App {
             }
             self.sim_overlay(&painter, rect);
         } else if let Some(p) = self.prog.as_ref().filter(|_| !v.d3) {
-            self.draw_runs(&painter, rect, v, &p.runs, None);
+            let ops = &self.project.ops;
+            let st = |rapid: bool, op: Option<usize>| match rapid {
+                true => self.show_rapids.then(|| Strich::new(1.0, Color32::from_rgb(200, 80, 80), true)),
+                false => Some(Strich::new(1.2, op.and_then(|o| ops.get(o)).map_or(Color32::LIGHT_BLUE, |o| c32(o.kind.color())), false)),
+            };
+            painter.extend(p.flach.shapes(rect, v.to_screen(rect, p.flach.base.x, p.flach.base.y, 0.0), v.s, None, &st));
         }
         if let (Some(a), Some(b)) = (self.box_start, resp.interact_pointer_pos()) {
             if resp.dragged_by(egui::PointerButton::Primary) && !v.d3 {
@@ -1815,7 +1853,8 @@ impl App {
 
     /// Änderungen als Rückgängig-Schritt merken, sobald nichts mehr gezogen oder getippt wird
     fn track_changes(&mut self, ctx: &egui::Context) {
-        if ctx.input(|i| !i.events.is_empty() || i.pointer.any_released()) {
+        // bloße Mausbewegungen ändern nichts am Projekt
+        if ctx.input(|i| i.events.iter().any(|e| !matches!(e, egui::Event::PointerMoved(_) | egui::Event::MouseMoved(_) | egui::Event::PointerGone | egui::Event::MouseWheel { .. })) || i.pointer.any_released()) {
             self.dirty_check = true;
         }
         let busy = ctx.input(|i| i.pointer.any_down()) || ctx.wants_keyboard_input();
@@ -1831,7 +1870,8 @@ impl App {
         if now != self.committed {
             let old = std::mem::replace(&mut self.committed, now);
             self.undo.push(old);
-            if self.undo.len() > 100 {
+            // große Projekte: höchstens etwa 60 MB für Rückgängig
+            while self.undo.len() > 100 || self.undo.len() > 5 && self.undo.iter().map(|u| u.len()).sum::<usize>() > 60_000_000 {
                 self.undo.remove(0);
             }
             self.redo.clear();
@@ -3006,7 +3046,7 @@ impl App {
         self.draw_grid(&painter, rect, v);
         if let Some(mp) = &self.mprog {
             let done_line = if st.stream.acked > 0 { st.stream.last_line } else { 0 };
-            self.draw_runs(&painter, rect, v, &mp.runs, Some(done_line));
+            self.draw_runs(&painter, rect, v, &mp.runs, done_line);
         } else {
             painter.text(rect.center(), egui::Align2::CENTER_CENTER, "Kein Programm geladen\n(im CAM „An Maschine“ drücken oder G-Code laden)", egui::FontId::proportional(18.0), Color32::from_gray(120));
         }
