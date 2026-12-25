@@ -9,6 +9,8 @@ CAM-Programm für die eigene CNC-Drehmaschine (grblHAL) und Fräse (grblHAL oder
 * **Einheitliches Aussehen:** Drehen und Fräsen benutzen dieselben Farben (Räumen orange, Schlichten und Konturen grün, Bohren blau, Gewinde pink, Einstechen und Gravur violett) und dieselbe Simulation: links die Arbeitsschritte zum Anklicken, oben die Position, rechts der farbige G-Code. Braun ist Rohteil, golden (2D) oder grau (3D) ist bearbeitet.
 * **Volle Fräserbreite:** Beim Fräsen siehst du die ganze Fläche, die der Fräser abträgt. Rot bleibt in einer Tasche stehen, weil der Fräser nicht in die Ecke kommt. Ausschalten: Knopf „Breite“.
 * **Rohteil einzeichnen** (links „Rohteil“): Rechteck oder Kreis wählen und in der Zeichnung aufziehen. Innen ziehen verschiebt, am Rand ziehen ändert die Größe, „Passend zum Teil“ legt es mit Rand um das Teil. Ragt das Teil hinaus, wird der Rand rot. „Nullpunkt aufs Rohteil setzen“ legt X0 Y0 auf Ecke, Kante oder Mitte. Mit eingetragener Dicke zeigt die Simulation Durchbrüche.
+* **3D-Ansicht neu:** flache Farbflächen mit Kanten, ohne Licht und Glanz. Drehmeißel, Bohrer und Fräser sind richtige Körper. Bahnen werden vom Werkstück verdeckt.
+* **Belastungstests:** Im Ordner `Testdateien/Belastung` liegen Dateien, die das Programm absichtlich quälen. Was sie prüfen, steht dort in `LIESMICH.txt`.
 * **Gewinde drehen:** Wer die Steigung ändert, behält die Gewindetiefe. Passt sie nicht zur Norm, erscheint der Knopf „Norm“ mit der passenden Tiefe.
 
 ## Neu in Version 0.7 (24.12.2026)

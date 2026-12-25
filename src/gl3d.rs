@@ -1,4 +1,5 @@
-//! 3D-Darstellung auf der Grafikkarte (OpenGL über egui_glow): Tiefenpuffer, weiche Schattierung.
+//! 3D-Darstellung auf der Grafikkarte (OpenGL über egui_glow): Tiefenpuffer, flache Farbflächen und Kanten
+//! (kein Glanz, keine Verläufe: je nach Lage der Fläche einer von vier festen Tönen).
 //! Dreiecksnetze werden als `MeshData` übergeben und in einem egui-PaintCallback gezeichnet.
 
 use crate::view3d::Cam3;
@@ -7,6 +8,9 @@ use eframe::egui_glow;
 use eframe::glow::{self, HasContext};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
+
+/// Helligkeit der Kanten gegenüber der Fläche
+const EDGE: f32 = 0.42;
 
 /// Dreiecksnetz mit Normalen und Farben je Ecke
 #[derive(Default, Clone)]
@@ -39,6 +43,23 @@ impl MeshData {
         let e = self.vertex(p[3], n, c);
         self.tri(a, b, d);
         self.tri(a, d, e);
+    }
+    /// Strich von a nach b in voller Farbe (Breite in Bildpunkten, wird vom Werkstück verdeckt)
+    pub fn stroke(&mut self, a: [f64; 3], b: [f64; 3], c: [f32; 4]) {
+        let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        if l < 1e-9 {
+            return;
+        }
+        let d = [d[0] / l, d[1] / l, d[2] / l];
+        let q = |s: f32| [c[0], c[1], c[2], s];
+        let v = [self.vertex(a, d, q(2.0)), self.vertex(a, d, q(3.0)), self.vertex(b, d, q(3.0)), self.vertex(b, d, q(2.0))];
+        self.tri(v[0], v[1], v[2]);
+        self.tri(v[0], v[2], v[3]);
+    }
+    /// Kante der Fläche mit Farbe c: gleicher Ton, dunkler
+    pub fn edge(&mut self, a: [f64; 3], b: [f64; 3], c: [f32; 4]) {
+        self.stroke(a, b, [c[0] * EDGE, c[1] * EDGE, c[2] * EDGE, 1.0]);
     }
     pub fn append(&mut self, o: &MeshData) {
         let base = (self.v.len() / 10) as u32;
@@ -80,6 +101,7 @@ struct Gpu {
     prog: glow::Program,
     u_mvp: Option<glow::UniformLocation>,
     u_nm: Option<glow::UniformLocation>,
+    u_px: Option<glow::UniformLocation>,
     a_pos: u32,
     a_nrm: u32,
     a_col: u32,
@@ -97,13 +119,14 @@ unsafe fn compile(gl: &glow::Context) -> Result<Gpu, String> {
     let head = sv.version_declaration();
     let prec = if sv.is_embedded() { "precision mediump float;\n" } else { "" };
     let (vin, vout, fin) = if new { ("in", "out", "in") } else { ("attribute", "varying", "varying") };
+    // Kanten: Deckkraft 2 bzw. 3 = Seite, die Normale ist dann die Richtung der Kante; Breite in Bildpunkten
     let vs = format!(
-        "{head}{prec}{vin} vec3 a_pos;\n{vin} vec3 a_nrm;\n{vin} vec4 a_col;\nuniform mat4 u_mvp;\nuniform mat3 u_nm;\n{vout} vec3 v_n;\n{vout} vec4 v_c;\nvoid main() {{ gl_Position = u_mvp * vec4(a_pos, 1.0); v_n = u_nm * a_nrm; v_c = a_col; }}\n"
+        "{head}{prec}{vin} vec3 a_pos;\n{vin} vec3 a_nrm;\n{vin} vec4 a_col;\nuniform mat4 u_mvp;\nuniform mat3 u_nm;\nuniform vec2 u_px;\n{vout} vec3 v_n;\n{vout} vec3 v_l;\n{vout} vec4 v_c;\nvoid main() {{\n  gl_Position = u_mvp * vec4(a_pos, 1.0);\n  v_n = u_nm * a_nrm;\n  v_l = u_nm * vec3(0.300, -0.550, 0.779);\n  v_c = a_col;\n  if (a_col.a > 1.5) {{\n    vec2 d = (u_mvp * vec4(a_nrm, 0.0)).xy / u_px;\n    float l = length(d);\n    d = l > 1e-9 ? d / l : vec2(1.0, 0.0);\n    float s = a_col.a > 2.5 ? 1.0 : -1.0;\n    gl_Position.xy += vec2(-d.y, d.x) * s * 0.75 * u_px;\n    gl_Position.z -= 0.00004;\n  }}\n}}\n"
     );
     let frag_out = if new { "out vec4 f_col;\n" } else { "" };
     let set = if new { "f_col" } else { "gl_FragColor" };
     let fs = format!(
-        "{head}{prec}{fin} vec3 v_n;\n{fin} vec4 v_c;\n{frag_out}void main() {{\n  vec3 n = normalize(v_n);\n  if (n.z > 0.0) n = -n;\n  vec3 l = normalize(vec3(-0.35, 0.6, -0.72));\n  float lam = max(dot(n, l), 0.0);\n  vec3 h = normalize(l + vec3(0.0, 0.0, -1.0));\n  float sp = pow(max(dot(n, h), 0.0), 40.0) * 0.25;\n  vec3 c = v_c.rgb * (0.32 + 0.68 * lam) + vec3(sp);\n  {set} = vec4(c, v_c.a);\n}}\n"
+        "{head}{prec}{fin} vec3 v_n;\n{fin} vec3 v_l;\n{fin} vec4 v_c;\n{frag_out}void main() {{\n  if (v_c.a > 1.5) {{ {set} = vec4(v_c.rgb, 1.0); return; }}\n  vec3 n = normalize(v_n);\n  if (n.z > 0.0) n = -n;\n  float d = dot(n, normalize(v_l));\n  float t = 0.70 + 0.10 * smoothstep(0.09, 0.11, d) + 0.10 * smoothstep(0.41, 0.43, d) + 0.10 * smoothstep(0.71, 0.73, d);\n  {set} = vec4(v_c.rgb * t, v_c.a);\n}}\n"
     );
     let prog = gl.create_program()?;
     let mut shaders = Vec::new();
@@ -131,6 +154,7 @@ unsafe fn compile(gl: &glow::Context) -> Result<Gpu, String> {
     Ok(Gpu {
         u_mvp: gl.get_uniform_location(prog, "u_mvp"),
         u_nm: gl.get_uniform_location(prog, "u_nm"),
+        u_px: gl.get_uniform_location(prog, "u_px"),
         prog,
         a_pos: 0,
         a_nrm: 1,
@@ -176,8 +200,10 @@ fn matrices(cam: &Cam3, rect: Rect) -> ([f32; 16], [f32; 9]) {
 /// Netze in `rect` zeichnen (mit Tiefenpuffer). Danach gezeichnete egui-Formen liegen darüber.
 pub fn paint(painter: &egui::Painter, rect: Rect, cam: &Cam3, meshes: Vec<Arc<MeshData>>) {
     let (mvp, nm) = matrices(cam, rect);
+    // ein Bildpunkt in Bildschirm-Koordinaten (−1…1)
+    let px = [2.0 / rect.width().max(1.0), 2.0 / rect.height().max(1.0)];
     if uses_wgpu() {
-        paint_wgpu(painter, rect, mvp, nm, meshes);
+        paint_wgpu(painter, rect, mvp, nm, px, meshes);
         return;
     }
     let cb = egui_glow::CallbackFn::new(move |_info, p| {
@@ -208,6 +234,7 @@ pub fn paint(painter: &egui::Painter, rect: Rect, cam: &Cam3, meshes: Vec<Arc<Me
             gl.use_program(Some(g.prog));
             gl.uniform_matrix_4_f32_slice(g.u_mvp.as_ref(), false, &mvp);
             gl.uniform_matrix_3_f32_slice(g.u_nm.as_ref(), false, &nm);
+            gl.uniform_2_f32(g.u_px.as_ref(), px[0], px[1]);
             for m in &meshes {
                 if m.is_empty() {
                     continue;
@@ -323,27 +350,39 @@ pub fn next_frame() {
     FRAME.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Kantenglättung (DirectX/Vulkan): 4 Messpunkte je Bildpunkt, muss zu eframe passen
+pub const MSAA: u32 = 4;
+
 const WGSL: &str = r#"
 struct U { mvp: mat4x4<f32>, nm0: vec4<f32>, nm1: vec4<f32>, nm2: vec4<f32> };
 @group(0) @binding(0) var<uniform> u: U;
-struct VO { @builtin(position) pos: vec4<f32>, @location(0) n: vec3<f32>, @location(1) c: vec4<f32> };
+struct VO { @builtin(position) pos: vec4<f32>, @location(0) n: vec3<f32>, @location(1) c: vec4<f32>, @location(2) l: vec3<f32> };
 @vertex fn vs(@location(0) p: vec3<f32>, @location(1) n: vec3<f32>, @location(2) c: vec4<f32>) -> VO {
     var o: VO;
-    let g = u.mvp * vec4<f32>(p, 1.0);
+    var g = u.mvp * vec4<f32>(p, 1.0);
+    let nm = mat3x3<f32>(u.nm0.xyz, u.nm1.xyz, u.nm2.xyz);
+    if (c.a > 1.5) {
+        // Kante: n = Richtung, Deckkraft = Seite, Breite in Bildpunkten
+        let px = vec2<f32>(u.nm0.w, u.nm1.w);
+        var d = (u.mvp * vec4<f32>(n, 0.0)).xy / px;
+        let l = length(d);
+        if (l > 1e-9) { d = d / l; } else { d = vec2<f32>(1.0, 0.0); }
+        let s = select(-1.0, 1.0, c.a > 2.5);
+        g = vec4<f32>(g.xy + vec2<f32>(-d.y, d.x) * s * 0.75 * px, g.z - 0.00004, g.w);
+    }
     o.pos = vec4<f32>(g.x, g.y, 0.5 * g.z + 0.5 * g.w, g.w);
-    o.n = mat3x3<f32>(u.nm0.xyz, u.nm1.xyz, u.nm2.xyz) * n;
+    o.n = nm * n;
+    o.l = nm * vec3<f32>(0.300, -0.550, 0.779);
     o.c = c;
     return o;
 }
 @fragment fn fs(i: VO) -> @location(0) vec4<f32> {
+    if (i.c.a > 1.5) { return vec4<f32>(i.c.rgb, 1.0); }
     var n = normalize(i.n);
     if (n.z > 0.0) { n = -n; }
-    let l = normalize(vec3<f32>(-0.35, 0.6, -0.72));
-    let lam = max(dot(n, l), 0.0);
-    let h = normalize(l + vec3<f32>(0.0, 0.0, -1.0));
-    let sp = pow(max(dot(n, h), 0.0), 40.0) * 0.25;
-    let c = i.c.rgb * (0.32 + 0.68 * lam) + vec3<f32>(sp);
-    return vec4<f32>(c, i.c.a);
+    let d = dot(n, normalize(i.l));
+    let t = 0.70 + 0.10 * smoothstep(0.09, 0.11, d) + 0.10 * smoothstep(0.41, 0.43, d) + 0.10 * smoothstep(0.71, 0.73, d);
+    return vec4<f32>(i.c.rgb * t, i.c.a);
 }
 "#;
 
@@ -405,7 +444,7 @@ pub fn init_wgpu(rs: &egui_wgpu::RenderState, depth_bits: u8) {
         },
         primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, cull_mode: None, ..Default::default() },
         depth_stencil: depth,
-        multisample: wgpu::MultisampleState::default(),
+        multisample: wgpu::MultisampleState { count: MSAA, ..Default::default() },
         fragment: Some(wgpu::FragmentState {
             module: &module,
             entry_point: Some("fs"),
@@ -474,10 +513,10 @@ impl egui_wgpu::CallbackTrait for Cb3d {
     }
 }
 
-fn paint_wgpu(painter: &egui::Painter, rect: Rect, mvp: [f32; 16], nm: [f32; 9], meshes: Vec<Arc<MeshData>>) {
+fn paint_wgpu(painter: &egui::Painter, rect: Rect, mvp: [f32; 16], nm: [f32; 9], px: [f32; 2], meshes: Vec<Arc<MeshData>>) {
     let mut u = mvp.to_vec();
     for c in 0..3 {
-        u.extend_from_slice(&[nm[c * 3], nm[c * 3 + 1], nm[c * 3 + 2], 0.0]);
+        u.extend_from_slice(&[nm[c * 3], nm[c * 3 + 1], nm[c * 3 + 2], if c < 2 { px[c] } else { 0.0 }]);
     }
     let key = [rect.min.x.round() as i32, rect.min.y.round() as i32, rect.width().round() as i32, rect.height().round() as i32];
     painter.add(egui_wgpu::Callback::new_paint_callback(rect, Cb3d { key, uniform: u, meshes }));

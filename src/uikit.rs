@@ -33,9 +33,9 @@ pub fn fbtn(ui: &mut Ui, icon: Icon, label: &str, sel: bool, enabled: bool, size
     };
     p.rect(r, theme::rounding(), bg, Stroke::new(1.0f32, line), egui::StrokeKind::Inside);
     if label.is_empty() {
-        crate::icons::paint(p, Rect::from_center_size(r.center(), Vec2::new(24.0, 19.0)), icon, fg);
+        crate::icons::paint(p, Rect::from_center_size(r.center(), Vec2::new(26.0, 21.0)), icon, fg);
     } else {
-        let ih = (size.y - 26.0).clamp(14.0, 24.0);
+        let ih = (size.y - 25.0).clamp(14.0, 25.0);
         crate::icons::paint(p, Rect::from_center_size(Pos2::new(r.center().x, r.top() + 5.0 + ih / 2.0), Vec2::new(ih * 1.25, ih)), icon, fg);
         p.text(Pos2::new(r.center().x, r.bottom() - 4.0), Align2::CENTER_BOTTOM, label, FontId::proportional(11.5), fg);
     }
@@ -95,7 +95,7 @@ pub fn sbtn(ui: &mut Ui, icon: Icon, label: &str, sel: bool, enabled: bool) -> e
         (BTN, if enabled { TXT } else { Color32::from_gray(95) }, LINE)
     };
     p.rect(r, theme::rounding(), bg, Stroke::new(1.0f32, line), egui::StrokeKind::Inside);
-    crate::icons::paint(p, Rect::from_center_size(Pos2::new(r.center().x, r.top() + 14.0), Vec2::new(21.0, 17.0)), icon, fg);
+    crate::icons::paint(p, Rect::from_center_size(Pos2::new(r.center().x, r.top() + 14.0), Vec2::new(22.0, 18.0)), icon, fg);
     p.text(Pos2::new(r.center().x, r.bottom() - 4.0), Align2::CENTER_BOTTOM, label, FontId::proportional(10.5), fg);
     resp
 }
@@ -109,4 +109,23 @@ pub fn dvk<'a>(v: &'a mut f64) -> egui::DragValue<'a> {
             let num: String = t.chars().take_while(|c| c.is_ascii_digit() || *c == '.' || *c == '-').collect();
             num.parse().ok()
         })
+}
+
+/// Knopf mit Symbol links und Text (Kopfzeile, Abspielen)
+pub fn tbtn(ui: &mut Ui, icon: Icon, label: &str, sel: bool, enabled: bool) -> egui::Response {
+    let col = if !enabled { Color32::from_gray(95) } else if sel { theme::accent() } else { TXT };
+    let g = (!label.is_empty()).then(|| ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(13.5), col));
+    let w = 26.0 + g.as_ref().map_or(0.0, |g| g.size().x + 10.0);
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 24.0), if enabled { Sense::click() } else { Sense::hover() });
+    let p = ui.painter();
+    if sel {
+        p.rect_filled(r, theme::rounding(), theme::accent_soft());
+    } else if enabled && resp.hovered() {
+        p.rect_filled(r, theme::rounding(), HOVER);
+    }
+    crate::icons::paint(p, Rect::from_center_size(Pos2::new(r.left() + 13.0, r.center().y), Vec2::splat(15.0)), icon, col);
+    if let Some(g) = g {
+        p.galley(Pos2::new(r.left() + 25.0, r.center().y - g.size().y / 2.0), g, col);
+    }
+    resp
 }

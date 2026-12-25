@@ -1,0 +1,26 @@
+Chiply – Belastungstests
+========================
+
+Diese Dateien quälen das Programm absichtlich. Sie sind NICHT zum Fertigen gedacht.
+Öffnen mit Datei > Öffnen (.dcam = Drehen, .fcam = Fräsen, .dxf = Fräsen).
+
+FRÄSEN
+------
+quaeltasche_1 … 6      dieselbe böse Tasche mit allen sechs Räumstrategien: Schlitze von 2 bis 8 mm,
+                       spitze Winkel, fünf Inseln, dazu Restmaterial mit einem Ø3-Fräser.
+                       Rote Flächen = dort kommt der Fräser nicht hin.
+quaellochplatte_1200   1200 Löcher: bohren, M8 fräsen, Kreistaschen, Innenkonturen.
+                       Über 900 000 Bewegungen – die Simulation braucht Geduld.
+quaelringe_verschachtelt   14 Ringe ineinander, abwechselnd Tasche und Insel, dazu 60 winzige Inseln
+quaelformen_entartet   Nadeln, doppelte Punkte, Kreise genau so groß wie der Fräser, 6000-Punkte-Zahnrad,
+                       alles 12 Meter vom Nullpunkt entfernt
+quaelblumen_vcarve     V-Carving mit drei Blüten und Sternen
+quaeleinstellungen_falsch  alles falsch eingestellt (falsches Werkzeug, Starttiefe in der Luft, Teil ragt
+                       über das Rohteil): Es müssen Hinweise kommen, aber kein Absturz.
+quaelzeichnung_kaputt.dxf  Lücken, doppelte und leere Linien, unendliche Zahlen, abgeschnittenes Ende
+
+DREHEN
+------
+quaelwelle_70_stufen   70 Absätze mit Kegeln, Hohlkehlen und kleinen Radien
+quaelnadel_300mm       Ø6 aus Ø60 auf 300 mm Länge, kleine Zustellung (so in echt viel zu dünn!)
+quaelteil_hinterschnitte   Schwalbenschwanz, V-Nut und ein Schlitz schmaler als der Stechstahl

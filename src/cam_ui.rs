@@ -127,7 +127,7 @@ impl App {
             (Fun::Gewinde, Icon::ThreadOut, "Gewinde", "Außen- und Innengewinde, Freistich"),
             (Fun::Bohren, Icon::Drill, "Bohren", LOpKind::Bohren.help()),
             (Fun::Null, Icon::Zero, "Nullpunkt", "Werkstück-Nullpunkt Z0 festlegen (X0 = Drehachse)"),
-            (Fun::Spannen, Icon::Width, "Spannen", "Rohteil, Werkstoff, Ausspannung und Futter"),
+            (Fun::Spannen, Icon::Chuck, "Spannen", "Rohteil, Werkstoff, Ausspannung und Futter"),
             (Fun::Vorschau, Icon::Play, "Vorschau", "Programm abspielen und den Abtrag ansehen"),
         ];
         let bh = ((rect.height() - 36.0) / list.len() as f32 - 5.0).clamp(36.0, 58.0);
@@ -163,7 +163,7 @@ impl App {
             let subs: Vec<(Icon, &str, LOpKind, bool)> = match f {
                 Fun::Schruppen => vec![(Icon::Rough, "Außen", LOpKind::SchruppenAussen, false), (Icon::RoughIn, "Innen", LOpKind::SchruppenInnen, false), (Icon::Groove, "Stechstahl", LOpKind::SchruppenAussen, true)],
                 Fun::Schlichten => vec![(Icon::Finish, "Außen", LOpKind::SchlichtenAussen, false), (Icon::FinishIn, "Innen", LOpKind::SchlichtenInnen, false)],
-                Fun::Stechen => vec![(Icon::Gear, "Automatisch", LOpKind::Einstechen, false), (Icon::Groove, "Von Hand", LOpKind::Einstechen, true)],
+                Fun::Stechen => vec![(Icon::Auto, "Automatisch", LOpKind::Einstechen, false), (Icon::Groove, "Von Hand", LOpKind::Einstechen, true)],
                 _ => vec![(Icon::ThreadOut, "Außen", LOpKind::GewindeAussen, true), (Icon::ThreadIn, "Innen", LOpKind::GewindeInnen, true), (Icon::Relief, "Freistich", LOpKind::Freistich, true)],
             };
             let mut go: Option<(LOpKind, bool)> = None;
@@ -940,12 +940,12 @@ impl App {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.4;
             let has_range = !matches!(k, LOpKind::GewindeAussen | LOpKind::GewindeInnen | LOpKind::Freistich);
-            if fbtn(ui, Icon::Width, "Von – bis", false, has_range, sz).on_hover_text("Bereich, Lage und Trennlinie").clicked() {
+            if fbtn(ui, Icon::Range, "Von – bis", false, has_range, sz).on_hover_text("Bereich, Lage und Trennlinie").clicked() {
                 open = Some(DlgTab::Bereich);
             }
             let can_ex = matches!(k, LOpKind::SchlichtenAussen | LOpKind::SchlichtenInnen | LOpKind::SchruppenAussen);
             let ex = !self.p.ops[i].exclude.is_empty();
-            if fbtn(ui, Icon::Pocket, "Auslassen", self.cu.pick == Pick::Auslassen || ex, can_ex, sz).on_hover_text("Flächen, die dieser Schritt nicht bearbeitet").clicked() {
+            if fbtn(ui, Icon::Skip, "Auslassen", self.cu.pick == Pick::Auslassen || ex, can_ex, sz).on_hover_text("Flächen, die dieser Schritt nicht bearbeitet").clicked() {
                 self.cu.pick = if self.cu.pick == Pick::Auslassen { Pick::Nichts } else { Pick::Auslassen };
                 if self.cu.pick == Pick::Auslassen && !self.sel_faces.is_empty() {
                     self.exclude_faces();
@@ -967,7 +967,7 @@ impl App {
             if fbtn(ui, Icon::Drop, "Kühlung", c, true, sz).on_hover_text("Kühlmittel ein (M8)").clicked() {
                 self.p.ops[i].coolant = !c;
             }
-            if fbtn(ui, Icon::Gear, "Erweitert", false, true, sz).on_hover_text("Alle Einstellungen dieses Schritts").clicked() {
+            if fbtn(ui, Icon::More, "Erweitert", false, true, sz).on_hover_text("Alle Einstellungen dieses Schritts").clicked() {
                 open = Some(if self.p.ops[i].thread.is_some() || self.p.ops[i].relief.is_some() { DlgTab::Gewinde } else { DlgTab::Schnittdaten });
             }
         });

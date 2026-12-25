@@ -2033,3 +2033,97 @@ fn thread_depth_stays_when_pitch_changes() {
     assert!((thread_depth(&t, false) - h).abs() < 1e-3);
     assert!((norm_depth(&t, false) - 0.6134).abs() < 1e-6);
 }
+
+// ------------------------------------------------------------------ Belastungstests: Testdateien/Belastung
+
+fn stress_lathe(mut p: LProject, name: &str, limit_s: f64) {
+    let mats = default_materials();
+    p.name = name.into();
+    p.mat = mats.iter().find(|m| m.name == p.material).cloned().unwrap_or_default();
+    let t0 = std::time::Instant::now();
+    for setup in [1u8, 2] {
+        if !p.ops.iter().any(|o| o.setup == setup) {
+            continue;
+        }
+        let prog = generate(&p, setup);
+        println!("{} Aufspannung {}: {} Sätze, Fehler {:?}\n  Hinweise {:?}", name, setup, prog.moves.len(), prog.errors, prog.warnings);
+        assert!(prog.moves.iter().all(|m| match m { LMv::Feed(q, ..) | LMv::Rapid(q) => q.x.is_finite() && q.y.is_finite(), _ => true }));
+        if prog.errors.is_empty() {
+            check_no_gouge(&p, setup);
+        }
+    }
+    let t = t0.elapsed().as_secs_f64();
+    println!("  {:.2} s", t);
+    assert!(t < limit_s, "{}: zu langsam ({:.1} s)", name, t);
+    if std::env::var_os("DREHCAM_WRITE_EXAMPLES").is_some() {
+        std::fs::write(input(&format!("Belastung/{}.dcam", name)), serde_json::to_string(&p).unwrap()).unwrap();
+    }
+}
+
+fn all_outside(css: bool) -> Vec<LOp> {
+    let mut fin = LOp::new(LOpKind::SchlichtenAussen, 1, 2);
+    fin.css = css;
+    vec![LOp::new(LOpKind::Plandrehen, 1, 1), LOp::new(LOpKind::SchruppenAussen, 1, 1), fin, named(LOp::new(LOpKind::Einstechen, 1, 3), "Einstechen (automatisch)"), LOp::new(LOpKind::Abstechen, 1, 3)]
+}
+
+/// Welle mit 70 Absätzen: Nuten, Kegel, Hohlkehlen, Kugeln, winzige Stufen
+#[test]
+fn stress_lathe_many_steps() {
+    let n = _C::None;
+    let pt = |z: f64, r: f64, c: _C| SkPt { z, r, corner: c };
+    let mut v = vec![pt(0.0, 0.0, n), pt(0.0, 8.0, _C::Fase(0.5))];
+    let mut z = 0.0;
+    let mut arcs = Vec::new();
+    for k in 0..35 {
+        let r = 9.0 + 8.0 * ((k * 5 % 11) as f64 / 11.0);
+        let r2 = if k % 4 == 1 { r + 2.0 } else { r };
+        z -= 0.4 + (k % 3) as f64 * 0.3;
+        v.push(pt(z, r, n));
+        z -= 2.2 + (k % 5) as f64;
+        if k % 6 == 3 {
+            arcs.push((v.len() - 1, -12.0));
+        }
+        v.push(pt(z, r2, if k % 7 == 2 { _C::Radius(0.2) } else { n }));
+    }
+    v.push(pt(z - 2.0, 18.0, n));
+    v.push(pt(z - 10.0, 18.0, n));
+    v.push(pt(z - 10.0, 0.0, n));
+    let sk = sk_from(v, &arcs, false);
+    let prof = sk.to_profile().unwrap();
+    let mut p = LProject { base: prof, tools: default_tools(), sketch: Some(sk), ..Default::default() };
+    p.stock.diameter = 40.0;
+    p.split = 1000.0;
+    p.material = "Aluminium".into();
+    p.ops = all_outside(true);
+    stress_lathe(p, "quaelwelle_70_stufen", 25.0);
+}
+
+/// Nadel: 300 mm lang, Ø6 aus Ø60 – viel Material, dünner Rest
+#[test]
+fn stress_lathe_needle() {
+    let n = _C::None;
+    let pt = |z: f64, r: f64| SkPt { z, r, corner: n };
+    let sk = sk_from(vec![pt(0.0, 0.0), pt(-1.0, 0.2), pt(-40.0, 3.0), pt(-300.0, 3.0), pt(-300.0, 28.0), pt(-310.0, 28.0), pt(-310.0, 0.0)], &[], false);
+    let prof = sk.to_profile().unwrap();
+    let mut p = LProject { base: prof, tools: default_tools(), sketch: Some(sk), ..Default::default() };
+    p.stock.diameter = 60.0;
+    p.split = 1000.0;
+    p.material = "Baustahl".into();
+    p.ops = all_outside(true);
+    p.ops[1].doc = 0.25;
+    stress_lathe(p, "quaelnadel_300mm", 25.0);
+}
+
+/// Schwalbenschwanz und Hinterschnitte, in die kein Meißel hineinkommt
+#[test]
+fn stress_lathe_undercuts() {
+    let pt = |z: f64, r: f64| SkPt { z, r, corner: _C::None };
+    let sk = sk_from(vec![pt(0.0, 0.0), pt(0.0, 15.0), pt(-6.0, 15.0), pt(-2.0, 8.0), pt(-14.0, 8.0), pt(-10.0, 15.0), pt(-20.0, 15.0), pt(-20.0, 5.0), pt(-20.8, 5.0), pt(-20.8, 15.0), pt(-30.0, 15.0), pt(-36.0, 6.0), pt(-42.0, 15.0), pt(-55.0, 15.0), pt(-55.0, 0.0)], &[], false);
+    let prof = sk.to_profile().unwrap();
+    let mut p = LProject { base: prof, tools: default_tools(), sketch: Some(sk), ..Default::default() };
+    p.stock.diameter = 32.0;
+    p.split = 1000.0;
+    p.material = "Edelstahl".into();
+    p.ops = all_outside(false);
+    stress_lathe(p, "quaelteil_hinterschnitte", 15.0);
+}

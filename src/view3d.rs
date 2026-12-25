@@ -145,7 +145,34 @@ pub fn revolve(out: &mut MeshData, loop_pts: &[(f64, f64)], a0: f64, a1: f64, ns
             out.tri(a, cc, d);
         }
     }
+    // Kanten dort, wo die Kontur knickt
+    let dir = |i: usize| {
+        let (a, b) = (loop_pts[i % n], loop_pts[(i + 1) % n]);
+        let l = (b.0 - a.0).hypot(b.1 - a.1);
+        (l > 1e-9).then(|| ((b.0 - a.0) / l, (b.1 - a.1) / l))
+    };
+    for i in 0..n {
+        let j = (i + 1) % n;
+        let (z, r) = loop_pts[j];
+        let (Some(d0), Some(d1)) = (dir(i), dir(j)) else { continue };
+        if r < 1e-6 || (d0.0 * d1.1 - d0.1 * d1.0).atan2(d0.0 * d1.0 + d0.1 * d1.1).abs() < 0.3 {
+            continue;
+        }
+        let c = rgba(if col_of(i).a() > 0 { col_of(i) } else { col_of(j) });
+        if c[3] < 0.5 {
+            continue;
+        }
+        for w in angs.windows(2) {
+            out.edge(rev_pt(z, r, w[0]), rev_pt(z, r, w[1]), c);
+        }
+    }
     if !full {
+        for th in [a0, a1] {
+            for i in 0..n {
+                let (a, b) = (loop_pts[i], loop_pts[(i + 1) % n]);
+                out.edge(rev_pt(a.0, a.1, th), rev_pt(b.0, b.1, th), rgba(cut_col));
+            }
+        }
         let tris = triangulate(loop_pts);
         let cc = rgba(cut_col);
         for (th, sgn) in [(a0, -1.0), (a1, 1.0)] {
@@ -279,6 +306,10 @@ pub fn boxed(out: &mut MeshData, lo: V3, hi: V3, col: Color32) {
     out.flat_quad([p(0, 1, 0), p(1, 1, 0), p(1, 1, 1), p(0, 1, 1)], [0.0, 1.0, 0.0], c);
     out.flat_quad([p(0, 0, 0), p(1, 0, 0), p(1, 1, 0), p(0, 1, 0)], [0.0, 0.0, -1.0], c);
     out.flat_quad([p(0, 0, 1), p(0, 1, 1), p(1, 1, 1), p(1, 0, 1)], [0.0, 0.0, 1.0], c);
+    for (a, b) in [(0, 1), (0, 2), (0, 4), (1, 3), (1, 5), (2, 3), (2, 6), (3, 7), (4, 5), (4, 6), (5, 7), (6, 7)] {
+        let q = |k: usize| p(k >> 2 & 1, k >> 1 & 1, k & 1);
+        out.edge(q(a), q(b), c);
+    }
 }
 
 /// Quader, um die X-Achse auf Winkel θ gedreht (Backen des Futters)
@@ -308,6 +339,16 @@ pub fn extrude(out: &mut MeshData, poly: &[(f64, f64)], t: f64, col: Color32, ma
     for (w, sg) in [(t / 2.0, 1.0), (-t / 2.0, -1.0)] {
         for [a, b, cc] in &tris {
             out.flat_tri([map(poly[*a].0, poly[*a].1, w), map(poly[*b].0, poly[*b].1, w), map(poly[*cc].0, poly[*cc].1, w)], [nw[0] * sg, nw[1] * sg, nw[2] * sg], c);
+        }
+    }
+    for i in 0..n {
+        let (a, b, e) = (poly[i], poly[(i + 1) % n], poly[(i + 2) % n]);
+        for w in [-t / 2.0, t / 2.0] {
+            out.edge(map(a.0, a.1, w), map(b.0, b.1, w), c);
+        }
+        let turn = ((b.0 - a.0) * (e.1 - b.1) - (b.1 - a.1) * (e.0 - b.0)).atan2((b.0 - a.0) * (e.0 - b.0) + (b.1 - a.1) * (e.1 - b.1));
+        if turn.abs() > 0.3 {
+            out.edge(map(b.0, b.1, -t / 2.0), map(b.0, b.1, t / 2.0), c);
         }
     }
     let ccw = area2(poly) > 0.0;
@@ -343,6 +384,9 @@ mod tests {
             revolve(&mut m, &pts, 0.0, std::f64::consts::TAU, 16, &|_| Color32::WHITE, Color32::WHITE);
             for k in 0..m.v.len() / 10 {
                 let o = k * 10;
+                if m.v[o + 9] > 1.5 {
+                    continue; // Kante: dort steht die Richtung
+                }
                 let (p, n) = ([m.v[o] as f64, m.v[o + 1] as f64, m.v[o + 2] as f64], [m.v[o + 3] as f64, m.v[o + 4] as f64, m.v[o + 5] as f64]);
                 let radial = p[1] * n[1] + p[2] * n[2];
                 let on_face = n[0].abs() > 0.5;
@@ -361,5 +405,125 @@ mod tests {
         let rs: Vec<f64> = (0..m.v.len() / 10).map(|k| ((m.v[k * 10 + 1] as f64).powi(2) + (m.v[k * 10 + 2] as f64).powi(2)).sqrt()).collect();
         let (lo, hi) = rs.iter().fold((f64::MAX, 0.0f64), |a, r| (a.0.min(*r), a.1.max(*r)));
         assert!((hi - 10.0).abs() < 1e-3 && (lo - (10.0 - 0.92)).abs() < 1e-2, "{} {}", lo, hi);
+    }
+}
+
+/// Hintergrund der 3D-Ansicht
+pub const BG3: Color32 = Color32::from_rgb(38, 43, 52);
+
+/// Kontur (z, r) vereinfachen: Rasterstufen der Simulation werden wieder glatte Zylinder und Kegel.
+/// Farbe je Kante; geglättet wird nur innerhalb gleicher Farbe.
+pub fn smooth_profile(pts: &[(f64, f64)], col: &[Color32], tol: f64) -> (Vec<(f64, f64)>, Vec<Color32>) {
+    let mut p = Vec::new();
+    let mut c = Vec::new();
+    let mut i = 0;
+    while i < pts.len() {
+        let mut j = i;
+        while j + 1 < pts.len() && col[j + 1] == col[i] {
+            j += 1;
+        }
+        // Punkte i..=j+1 mit gleicher Kantenfarbe
+        let end = (j + 1).min(pts.len() - 1);
+        let mut keep = vec![i, end];
+        let mut stack = vec![(i, end)];
+        while let Some((a, b)) = stack.pop() {
+            let (d, l) = ((pts[b].0 - pts[a].0, pts[b].1 - pts[a].1), (pts[b].0 - pts[a].0).hypot(pts[b].1 - pts[a].1).max(1e-12));
+            let far = (a + 1..b).map(|k| (((pts[k].0 - pts[a].0) * d.1 - (pts[k].1 - pts[a].1) * d.0).abs() / l, k)).max_by(|x, y| x.0.total_cmp(&y.0));
+            if let Some((e, k)) = far.filter(|f| f.0 > tol) {
+                let _ = e;
+                keep.push(k);
+                stack.push((a, k));
+                stack.push((k, b));
+            }
+        }
+        keep.sort();
+        keep.dedup();
+        for k in keep {
+            if k < end || end == pts.len() - 1 && j == end {
+                p.push(pts[k]);
+                c.push(col[i]);
+            }
+        }
+        i = j + 1;
+    }
+    (p, c)
+}
+
+#[test]
+fn smooth_profile_removes_steps() {
+    let a = Color32::RED;
+    let b = Color32::BLUE;
+    // Kegel mit Rasterstufen, dann Zylinder in anderer Farbe
+    let mut pts: Vec<(f64, f64)> = (0..100).map(|k| (k as f64 * 0.1, 5.0 + (k as f64 * 0.05 / 0.1).floor() * 0.1)).collect();
+    let mut col = vec![a; 100];
+    pts.extend([(10.0, 10.0), (20.0, 10.0), (20.0, 0.0), (0.0, 0.0)]);
+    col.extend([b; 4]);
+    let (p, c) = smooth_profile(&pts, &col, 0.12);
+    assert_eq!(p.len(), c.len());
+    assert!(p.len() < 10, "{:?}", p);
+    assert_eq!((p[0], *p.last().unwrap()), (pts[0], *pts.last().unwrap()));
+}
+
+/// Prisma zwischen zwei gleich langen Umrissen (oben bei w0, unten bei w1), z. B. Platte mit Freiwinkel
+pub fn prism(out: &mut MeshData, top: &[(f64, f64)], bot: &[(f64, f64)], w0: f64, w1: f64, col: Color32, map: &dyn Fn(f64, f64, f64) -> V3) {
+    let n = top.len();
+    if n < 3 || bot.len() != n {
+        return;
+    }
+    let c = rgba(col);
+    let sub = |a: V3, b: V3| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let cross = |a: V3, b: V3| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    let norm = |a: V3| {
+        let l = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt().max(1e-12);
+        [a[0] / l, a[1] / l, a[2] / l]
+    };
+    let up = norm(sub(map(0.0, 0.0, w0), map(0.0, 0.0, w1)));
+    for (p, w, s) in [(top, w0, 1.0), (bot, w1, -1.0)] {
+        for [a, b, d] in triangulate(p) {
+            out.flat_tri([map(p[a].0, p[a].1, w), map(p[b].0, p[b].1, w), map(p[d].0, p[d].1, w)], [up[0] * s, up[1] * s, up[2] * s], c);
+        }
+    }
+    // Normale nach außen
+    let mid = top.iter().fold((0.0, 0.0), |m, q| (m.0 + q.0 / n as f64, m.1 + q.1 / n as f64));
+    for i in 0..n {
+        let j = (i + 1) % n;
+        let q = [map(top[i].0, top[i].1, w0), map(top[j].0, top[j].1, w0), map(bot[j].0, bot[j].1, w1), map(bot[i].0, bot[i].1, w1)];
+        let mut nn = norm(cross(sub(q[1], q[0]), sub(q[3], q[0])));
+        let o = sub(q[0], map(mid.0, mid.1, w0));
+        if nn[0] * o[0] + nn[1] * o[1] + nn[2] * o[2] < 0.0 {
+            nn = [-nn[0], -nn[1], -nn[2]];
+        }
+        out.flat_quad(q, nn, c);
+        out.edge(q[0], q[1], c);
+        out.edge(q[3], q[2], c);
+        let k = (j + 1) % n;
+        let (a, b, e) = (top[i], top[j], top[k]);
+        if ((b.0 - a.0) * (e.1 - b.1) - (b.1 - a.1) * (e.0 - b.0)).atan2((b.0 - a.0) * (e.0 - b.0) + (b.1 - a.1) * (e.1 - b.1)).abs() > 0.3 {
+            out.edge(q[1], q[2], c);
+        }
+    }
+}
+
+/// Spiralnut auf einem Werkzeug entlang der X-Achse: dunkles Band mit Kanten, von z0 bis z1
+pub fn flute(out: &mut MeshData, r_at: &dyn Fn(f64) -> f64, z0: f64, z1: f64, phase: f64, width: f64, lead: f64, col: Color32) {
+    let n = (((z1 - z0) / lead.max(0.1) * 40.0).ceil() as usize).clamp(8, 400);
+    let c = rgba(col);
+    let at = |k: usize, d: f64| {
+        let z = z0 + (z1 - z0) * k as f64 / n as f64;
+        let a = phase + (z - z0) / lead * std::f64::consts::TAU + d;
+        (rev_pt(z, r_at(z) * 1.004 + 0.01, a), [0.0, a.cos(), a.sin()])
+    };
+    const M: usize = 4;
+    for k in 0..n {
+        for m in 0..M {
+            let (d0, d1) = (width * m as f64 / M as f64, width * (m + 1) as f64 / M as f64);
+            let q = [at(k, d0), at(k, d1), at(k + 1, d1), at(k + 1, d0)];
+            let v = q.map(|q| out.vertex(q.0, q.1, c));
+            out.tri(v[0], v[1], v[2]);
+            out.tri(v[0], v[2], v[3]);
+        }
+        for d in [0.0, width] {
+            out.edge(at(k, d).0, at(k + 1, d).0, c);
+        }
     }
 }

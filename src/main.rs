@@ -74,6 +74,7 @@ fn main() -> eframe::Result<()> {
             .with_drag_and_drop(true)
             .with_icon(std::sync::Arc::new(egui::IconData { rgba: include_bytes!("../assets/icon_256.rgba").to_vec(), width: 256, height: 256 })),
         depth_buffer: 24,
+        multisampling: if gl3d::want_opengl() { 0 } else { gl3d::MSAA as u16 },
         hardware_acceleration: eframe::HardwareAcceleration::Preferred,
         renderer: if gl3d::want_opengl() { eframe::Renderer::Glow } else { eframe::Renderer::Wgpu },
         ..Default::default()

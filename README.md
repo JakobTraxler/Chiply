@@ -24,6 +24,8 @@ Teil laden, Bearbeitungen anklicken, Programm speichern. Chiply erzeugt aus STEP
 | **Simulation mit Materialabtrag** | **Werkzeugliste** |
 | ![Simulation](docs/bilder/simulation.png) | ![Werkzeuge](docs/bilder/werkzeuge.png) |
 
+![Drehen in 3D](docs/bilder/drehen_3d.png)
+
 ## Fräsen
 
 ![Fräsen: Tasche mit Inseln](docs/bilder/fraesen.png)
@@ -39,9 +41,9 @@ Teil laden, Bearbeitungen anklicken, Programm speichern. Chiply erzeugt aus STEP
 - **Anordnen:** verschieben (auch mit der Maus), drehen, spiegeln, skalieren, vervielfältigen im Raster oder im Kreis.
 - Laden aus DXF und SVG oder selbst zeichnen. Einstellungen als Vorlage speichern.
 - Ausschnitte mit Haltestegen, Bohren, Kreistaschen, Gewindefräsen, Gravuren, Fasen.
-- 2D- und 3D-Ansicht, Simulation, Übergabe an Estlcam CNC mit einem Knopf (noch in Erprobung).
+- 2D- und 3D-Ansicht (flache Farbflächen, frei drehbar), Simulation, Übergabe an Estlcam CNC mit einem Knopf (noch in Erprobung).
 
-| Fertiges Werkstück in 3D | Schild mit V-Carving |
+| Simulation in 3D | Schild mit V-Carving |
 |---|---|
 | ![Fräsen in 3D](docs/bilder/fraesen_3d.png) | ![Schild](docs/bilder/schild_3d.png) |
 

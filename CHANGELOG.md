@@ -10,6 +10,10 @@ Der Abschnitt zur aktuellen Version erscheint auf GitHub und in Chiply unter „
 - **Drehen und Fräsen sehen gleich aus:** gleiche Farben je Bearbeitung, gleiche Simulation mit farbigen Arbeitsschritten, Anzeige und farbigem G-Code.
 - **Volle Fräserbreite:** Die Zeichnung zeigt die ganze Fläche, die der Fräser abträgt. Was in den Ecken einer Tasche stehen bleibt, ist rot.
 - **Rohteil einzeichnen:** Rechteck oder Kreis über die Zeichnung ziehen, sehen ob das Teil hineinpasst, Nullpunkt aufs Rohteil setzen. Die Simulation benutzt dieses Rohteil.
+- **Neue 3D-Ansicht:** klare Farbflächen mit sauberen Kanten statt Licht und Glanz. Drehmeißel mit Platte, Spannfinger und Schraube, Bohrer und Fräser mit Spannuten. Bahnen hinter dem Werkstück sind verdeckt.
+- **Alle Symbole neu gezeichnet**, in einem einheitlichen Stil.
+- **Behoben:** Zick-Zack-Räumen konnte in seltenen Fällen eine Insel anschneiden. Kaputte DXF-Dateien mit ungültigen Zahlen werden abgefangen.
+- Belastungstests im Ordner `Testdateien/Belastung`.
 - **Gewinde drehen:** Eine andere Steigung macht das Gewinde nicht mehr tiefer. Die Normtiefe gibt es auf Knopfdruck.
 - Statt Build-Nummern gibt es überall normale Versionsnummern. Quelle und Token sind aus den Einstellungen verschwunden.
 

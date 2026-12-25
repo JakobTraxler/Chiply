@@ -540,7 +540,11 @@ impl eframe::App for Shell {
         theme::begin_frame(ctx);
         crate::gl3d::next_frame();
         if let Some(n) = std::env::var("CHIPLY_PRUEFBLATT").ok().and_then(|v| v.parse::<usize>().ok()) {
-            crate::app::tool_sheet(ctx, n.max(1));
+            if n == 0 {
+                icons::sheet(ctx);
+            } else {
+                crate::app::tool_sheet(ctx, n);
+            }
             return;
         }
         // Anfragen aus den Apps (z. B. „Werkzeug bearbeiten“ im Schritt-Dialog)
@@ -674,7 +678,7 @@ fn nav_item(ui: &mut egui::Ui, icon: Icon, label: &str, sub: Option<&str>, sel: 
         ui.painter().rect_filled(r, rr, Color32::from_rgb(32, 35, 42));
     }
     let col = if sel { acc } else if resp.hovered() { TEXT } else { Color32::from_rgb(175, 181, 192) };
-    let ir = egui::Rect::from_center_size(egui::pos2(r.center().x, r.top() + 21.0), Vec2::new(28.0, 21.0));
+    let ir = egui::Rect::from_center_size(egui::pos2(r.center().x, r.top() + 21.0), Vec2::new(30.0, 23.0));
     icons::paint(ui.painter(), ir, icon, col);
     ui.painter().text(egui::pos2(r.center().x, r.bottom() - 7.0), egui::Align2::CENTER_BOTTOM, label, egui::FontId::proportional(12.0), if sel { TEXT } else { col });
     if sub.is_some() {
@@ -776,18 +780,7 @@ fn sun_moon(ui: &mut egui::Ui, light: bool) -> egui::Response {
     ui.painter().rect(r, theme::rounding() + 4.0, fill, Stroke::new(1.0f32, CARD_LINE), egui::StrokeKind::Inside);
     let c = egui::pos2(r.center().x, r.top() + 16.0);
     ui.painter().text(egui::pos2(r.center().x, r.bottom() - 5.0), egui::Align2::CENTER_BOTTOM, if light { "Dunkel" } else { "Hell" }, egui::FontId::proportional(11.5), Color32::from_rgb(175, 181, 192));
-    let col = Color32::from_rgb(200, 205, 214);
-    if light {
-        // Mond (zum Umschalten auf dunkel)
-        ui.painter().circle_filled(c, 7.0, col);
-        ui.painter().circle_filled(c + Vec2::new(3.5, -2.5), 6.0, fill);
-    } else {
-        ui.painter().circle_filled(c, 4.5, Color32::from_rgb(255, 200, 80));
-        for i in 0..8 {
-            let a = i as f32 * std::f32::consts::FRAC_PI_4;
-            let d = Vec2::new(a.cos(), a.sin());
-            ui.painter().line_segment([c + d * 7.0, c + d * 10.0], Stroke::new(1.6f32, Color32::from_rgb(255, 200, 80)));
-        }
-    }
+    let (icon, col) = if light { (Icon::Moon, Color32::from_rgb(200, 205, 214)) } else { (Icon::Sun, Color32::from_rgb(255, 200, 80)) };
+    icons::paint(ui.painter(), egui::Rect::from_center_size(c, Vec2::splat(20.0)), icon, col);
     resp
 }

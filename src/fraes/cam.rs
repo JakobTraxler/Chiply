@@ -777,6 +777,22 @@ fn run_plan(em: &mut Em, op: &Operation, tool: &Tool, steps: &[Step], zs: &[f64]
     }
 }
 
+/// Freie Stücke einer Zeile zwischen den Schnittpunkten `xs`. Jedes Stück wird in seiner Mitte geprüft:
+/// Berühren sich Teile der Bahnbegrenzung, stimmt das bloße Abzählen der Schnittpunkte nicht mehr.
+fn row_spans(xs: &[f64], ok: &dyn Fn(f64) -> bool) -> Vec<(f64, f64)> {
+    let mut out: Vec<(f64, f64)> = Vec::new();
+    for w in xs.windows(2) {
+        if w[1] - w[0] <= 1e-6 || !ok(0.5 * (w[0] + w[1])) {
+            continue;
+        }
+        match out.last_mut() {
+            Some(l) if (l.1 - w[0]).abs() < 1e-6 && ok(w[0]) => l.1 = w[1],
+            _ => out.push((w[0], w[1])),
+        }
+    }
+    out
+}
+
 /// Zick-Zack-Zeilen innerhalb der Bahnbegrenzung `bnd` (Werkzeugmitte), Winkel in Grad
 fn zigzag_chains(bnd: &[Vec<P>], angle_deg: f64, stepover: f64, safe: &dyn Fn(P, P) -> bool) -> Vec<Vec<P>> {
     let (sa, ca) = angle_deg.to_radians().sin_cos();
@@ -811,7 +827,7 @@ fn zigzag_chains(bnd: &[Vec<P>], angle_deg: f64, stepover: f64, safe: &dyn Fn(P,
             }
         }
         xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        rows.push(xs.chunks(2).filter(|c| c.len() == 2 && c[1] - c[0] > 1e-6).map(|c| (c[0], c[1])).collect());
+        rows.push(row_spans(&xs, &|x| { let q = unrot(P::new(x, y)); safe(q, q) }));
     }
     let mut used: Vec<Vec<bool>> = rows.iter().map(|r| vec![false; r.len()]).collect();
     let mut chains = Vec::new();
@@ -947,7 +963,7 @@ fn troch_path(em: &mut Em, path: &[P], closed: bool, zs: &[f64], op: &Operation,
 }
 
 /// Zeilen, alle in derselben Richtung (Gleichlauf: Material rechts), Winkel in Grad
-fn oneway_rows(bnd: &[Vec<P>], angle_deg: f64, stepover: f64, climb: bool) -> Vec<Vec<P>> {
+fn oneway_rows(bnd: &[Vec<P>], angle_deg: f64, stepover: f64, climb: bool, safe: &dyn Fn(P, P) -> bool) -> Vec<Vec<P>> {
     let (sa, ca) = angle_deg.to_radians().sin_cos();
     let rot = |p: P| P::new(p.x * ca + p.y * sa, -p.x * sa + p.y * ca);
     let unrot = |p: P| P::new(p.x * ca - p.y * sa, p.x * sa + p.y * ca);
@@ -979,10 +995,10 @@ fn oneway_rows(bnd: &[Vec<P>], angle_deg: f64, stepover: f64, climb: bool) -> Ve
             }
         }
         xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        for c in xs.chunks(2).filter(|c| c.len() == 2 && c[1] - c[0] > 1e-6) {
+        for c in row_spans(&xs, &|x| { let q = unrot(P::new(x, y)); safe(q, q) }) {
             // Zeilen werden von unten nach oben abgearbeitet: noch stehendes Material liegt bei +y.
             // Gleichlauf = Material rechts der Fahrtrichtung → in −x fahren.
-            let (a, b) = if climb { (c[1], c[0]) } else { (c[0], c[1]) };
+            let (a, b) = if climb { (c.1, c.0) } else { (c.0, c.1) };
             out.push(vec![unrot(P::new(a, y)), unrot(P::new(b, y))]);
         }
     }
@@ -1369,7 +1385,7 @@ fn op_pocket(em: &mut Em, p: &Project, op: &Operation, tool: &Tool, warn: &mut V
                     warn.push(format!("{}: Werkzeug Ø{} zu groß für Tasche ({})", op.name, fmt_num(tool.diameter), c.describe()));
                     continue;
                 }
-                for row in oneway_rows(&bnd, op.line_angle, stepover, op.climb) {
+                for row in oneway_rows(&bnd, op.line_angle, stepover, op.climb, &safe_link) {
                     cur = row[1];
                     seq.push(Cut::Row(row));
                 }

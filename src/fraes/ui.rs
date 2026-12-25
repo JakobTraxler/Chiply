@@ -1140,15 +1140,15 @@ impl App {
             if fbtn(ui, Icon::Finish, "Schlichten", op.finish_pass && wall, wall, sz).on_hover_text("Zum Schluss die Wand in voller Tiefe mit einer eigenen Bahn schlichten (Zugabe unter „Erweitert“)").clicked() {
                 op.finish_pass = !op.finish_pass;
             }
-            if fbtn(ui, Icon::Relief, "Haltestege", op.tabs && cont, cont, sz).on_hover_text("Stege, die das Teil bis zum Schluss festhalten").clicked() {
+            if fbtn(ui, Icon::Tab, "Haltestege", op.tabs && cont, cont, sz).on_hover_text("Stege, die das Teil bis zum Schluss festhalten").clicked() {
                 op.tabs = !op.tabs;
             }
             let ce = cont || k == OpKind::Tasche;
-            if fbtn(ui, Icon::Corner, "Ecken", op.corners && ce, ce, sz).on_hover_text("Innenecken ausräumen (Dogbone), damit eckige Gegenstücke hineinpassen").clicked() {
+            if fbtn(ui, Icon::CornerCut, "Ecken", op.corners && ce, ce, sz).on_hover_text("Innenecken ausräumen (Dogbone), damit eckige Gegenstücke hineinpassen").clicked() {
                 op.corners = !op.corners;
             }
             let tr = cont || k == OpKind::AufLinie;
-            if fbtn(ui, Icon::Gear, "Wirbeln", op.troch && tr, tr, sz).on_hover_text("Wirbelfräsen: breitere Nut aus kleinen Kreisen, volle Tiefe mit wenig Belastung").clicked() {
+            if fbtn(ui, Icon::Troch, "Wirbeln", op.troch && tr, tr, sz).on_hover_text("Wirbelfräsen: breitere Nut aus kleinen Kreisen, volle Tiefe mit wenig Belastung").clicked() {
                 op.troch = !op.troch;
             }
             if fbtn(ui, Icon::Zero, "Start", op.start_pt.is_some(), i.is_some() && !matches!(k, OpKind::Bohren | OpKind::VCarve) && !k.is_thread(), sz).on_hover_text("Startpunkt auf der Kontur setzen (nochmal = automatisch)").clicked() {
@@ -1156,7 +1156,7 @@ impl App {
                     start = true;
                 }
             }
-            if fbtn(ui, Icon::Wrench, "Erweitert", false, i.is_some(), sz).on_hover_text("Alle Einstellungen dieses Schritts").clicked() {
+            if fbtn(ui, Icon::More, "Erweitert", false, i.is_some(), sz).on_hover_text("Alle Einstellungen dieses Schritts").clicked() {
                 open = true;
             }
         });

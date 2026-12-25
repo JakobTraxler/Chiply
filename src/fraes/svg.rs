@@ -204,7 +204,7 @@ fn arc(out: &mut Vec<P>, p0: P, rx: f64, ry: f64, phi: f64, large: bool, sweep: 
 }
 
 /// Pfaddaten in Linienzüge (Punkte, geschlossen) in Zeichnungseinheiten
-fn path(d: &str, tol: f64) -> Vec<(Vec<P>, bool)> {
+pub(crate) fn path(d: &str, tol: f64) -> Vec<(Vec<P>, bool)> {
     let mut n = Num { b: d.as_bytes(), i: 0 };
     let mut out: Vec<(Vec<P>, bool)> = Vec::new();
     let mut cur: Vec<P> = Vec::new();

@@ -21,7 +21,7 @@ struct Entity {
 
 impl Entity {
     fn f(&self, code: i32) -> Option<f64> {
-        self.codes.iter().find(|(c, _)| *c == code).and_then(|(_, v)| v.trim().parse().ok())
+        self.codes.iter().find(|(c, _)| *c == code).and_then(|(_, v)| v.trim().parse().ok().filter(|x: &f64| x.is_finite() && x.abs() < 1e7))
     }
     fn fd(&self, code: i32, def: f64) -> f64 {
         self.f(code).unwrap_or(def)
@@ -37,7 +37,7 @@ impl Entity {
         self.codes.iter().find(|(c, _)| *c == code).map(|(_, v)| v.trim().to_string()).unwrap_or_default()
     }
     fn all(&self, code: i32) -> Vec<f64> {
-        self.codes.iter().filter(|(c, _)| *c == code).filter_map(|(_, v)| v.trim().parse().ok()).collect()
+        self.codes.iter().filter(|(c, _)| *c == code).filter_map(|(_, v)| v.trim().parse().ok().filter(|x: &f64| x.is_finite() && x.abs() < 1e7)).collect()
     }
 }
 
@@ -252,7 +252,7 @@ fn entity_paths(
             let mut verts: Vec<(P, f64)> = Vec::new();
             let mut cx: Option<f64> = None;
             for (c, v) in &e.codes {
-                let val: f64 = v.trim().parse().unwrap_or(0.0);
+                let val: f64 = v.trim().parse().ok().filter(|x: &f64| x.is_finite() && x.abs() < 1e7).unwrap_or(0.0);
                 match c {
                     10 => cx = Some(val),
                     20 => {

@@ -8,8 +8,8 @@ pub const ROH: Color32 = Color32::from_rgb(158, 92, 58);
 pub const FERTIG: Color32 = Color32::from_rgb(222, 178, 84);
 pub const SCHRAFFUR: Color32 = Color32::from_rgb(178, 136, 52);
 /// 3D: Rohmaterial, bearbeitet
-pub const ROH3: Color32 = Color32::from_rgb(205, 152, 92);
-pub const FERTIG3: Color32 = Color32::from_rgb(186, 194, 208);
+pub const ROH3: Color32 = Color32::from_rgb(222, 156, 100);
+pub const FERTIG3: Color32 = Color32::from_rgb(214, 221, 232);
 
 /// Arbeitsschritt in der Simulation
 pub struct SimStep {

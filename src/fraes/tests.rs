@@ -1930,3 +1930,253 @@ fn stock_zero_and_margin() {
     p.zero = Zero { rohteil: true, ..Zero::default() };
     assert_eq!(p.zero_xyz().0, P::new(10.0, 10.0));
 }
+
+// ---------------------------------------------------------------------------
+// Belastungstests: Testdateien/Belastung
+// ---------------------------------------------------------------------------
+
+fn free_form(pts: Vec<P>) -> Contour {
+    Contour { pts, closed: true, circle: None, depth: 0, parent: None, from_sketch: false, group: 0 }
+}
+
+/// Projekt durchrechnen, Zeit messen, Wege prüfen und in Testdateien/Belastung ablegen
+fn stress(mut p: Project, name: &str, limit_s: f64, gouge: bool) {
+    p.source_name = name.into();
+    analyze_nesting(&mut p.contours);
+    let t0 = std::time::Instant::now();
+    let prog = generate(&p);
+    let t_gen = t0.elapsed().as_secs_f64();
+    assert!(prog.moves.iter().all(|m| match m {
+        Mv::Rapid(to) => to.x.is_finite() && to.y.is_finite() && to.z.is_finite(),
+        Mv::Feed { to, f } => to.x.is_finite() && to.y.is_finite() && to.z.is_finite() && *f > 0.0,
+        Mv::Arc { to, c, f, .. } => to.x.is_finite() && to.y.is_finite() && to.z.is_finite() && c.x.is_finite() && c.y.is_finite() && *f > 0.0,
+        _ => true,
+    }), "{}: ungültige Zahl im Programm", name);
+    let t1 = std::time::Instant::now();
+    let (segs, _, _) = preview(&prog.moves, P3::new(0.0, 0.0, p.settings.safe_z));
+    let _ = crate::fraes::bahn::Bahn::new(&p, &segs);
+    let t_draw = t1.elapsed().as_secs_f64();
+    let out = gcode::write(&prog.moves, &p.settings, name);
+    let bad = gcode::parse(&out.files[0].1).errors;
+    assert!(bad.is_empty(), "{}: {:?}", name, bad.first());
+    println!("{:<28} {:>5} Konturen {:>7} Sätze  rechnen {:>6.2} s  zeichnen {:>5.2} s  Fehler {} Hinweise {}", name, p.contours.len(), prog.moves.len(), t_gen, t_draw, prog.errors.len(), prog.warnings.len());
+    for w in prog.errors.iter().chain(prog.warnings.iter()).take(4) {
+        println!("    {}", w);
+    }
+    if gouge {
+        // Taschen und Innenkonturen: Fräser bleibt in der Fläche und hält Abstand
+        for (oi, op) in p.ops.iter().enumerate().filter(|(_, o)| o.enabled && o.kind == OpKind::Tasche && !o.corners) {
+            let r = p.tool(op.tool_id).unwrap().diameter / 2.0;
+            let region: Vec<Vec<P>> = pocket_areas(&p, op).into_iter().flat_map(|(c, i)| std::iter::once(c).chain(i)).map(|c| p.contours[c].pts.clone()).collect();
+            let idx = EdgeIndex::new(&region, 2.0);
+            for s in segs.iter().filter(|s| s.op == Some(oi) && !s.rapid) {
+                for k in 0..=2 {
+                    let z = s.a.z + (s.b.z - s.a.z) * k as f64 / 2.0;
+                    let q = s.a.xy().lerp(s.b.xy(), k as f64 / 2.0);
+                    if z < op.z_top - 1e-6 {
+                        assert!(idx.inside(q) && idx.min_dist(q) >= r - 0.02, "{} „{}“: Fräser außerhalb bei {:?} (Abstand {:.3}, Radius {}), Strecke {:?} → {:?}", name, op.name, q, idx.min_dist(q), r, s.a, s.b);
+                    }
+                }
+            }
+        }
+    }
+    assert!(t_gen + t_draw < limit_s, "{}: zu langsam ({:.1} s)", name, t_gen + t_draw);
+    if std::env::var_os("DREHCAM_WRITE_EXAMPLES").is_some() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Testdateien/Belastung");
+        std::fs::write(dir.join(format!("{}.fcam", name)), serde_json::to_string(&p).unwrap()).unwrap();
+    }
+}
+
+fn stress_project(contours: Vec<Contour>, ops: Vec<Operation>) -> Project {
+    let mut contours = contours;
+    analyze_nesting(&mut contours);
+    Project { contours, ops, tools: tools_with(&[(6, "HSS-Bohrer Ø6,8 (M8)", ToolKind::Bohrer, 6.8), (7, "Gewindefräser Ø5 Einzahn", ToolKind::Gewindefraeser, 5.0), (8, "VHM Ø1", ToolKind::Schaftfraeser, 1.0)]), settings: Settings::default(), ..Default::default() }
+}
+
+/// Labyrinth: Schlitze, die für den Fräser gerade noch oder nicht mehr passen, spitze Winkel, schräge Arme
+fn nasty_shape(ox: f64, oy: f64) -> Vec<Contour> {
+    let p = |x: f64, y: f64| P::new(ox + x, oy + y);
+    let mut v = vec![p(0.0, 0.0), p(90.0, 0.0), p(90.0, 20.0), p(60.0, 20.0), p(60.0, 26.1), p(90.0, 26.1), p(90.0, 40.0)];
+    // Kamm mit Schlitzen 2 … 8 mm
+    let mut x = 88.0;
+    for k in 0..6 {
+        let w = 2.0 + 1.2 * k as f64;
+        v.extend([p(x, 40.0), p(x - 0.3, 62.0), p(x - w, 62.0), p(x - w, 40.0)]);
+        x -= w + 2.5;
+    }
+    v.extend([p(30.0, 40.0), p(30.0, 70.0), p(16.0, 70.0), p(14.0, 44.0), p(12.0, 70.0), p(0.0, 70.0), p(0.0, 30.0), p(22.0, 24.0), p(0.0, 21.0)]);
+    let mut out = vec![free_form(v)];
+    for (i, (x, y)) in [(38.0, 10.0), (52.0, 9.0), (46.0, 31.0), (66.0, 9.5), (6.0, 60.0)].iter().enumerate() {
+        out.push(if i % 2 == 0 { circ(ox + x, oy + y, 2.5 + i as f64) } else { star(ox + x, oy + y, 4.0, 1.6, 5) });
+    }
+    out
+}
+
+#[test]
+fn stress_pockets() {
+    for (k, st) in PocketStrategy::ALL.into_iter().enumerate() {
+        let mut o = Operation::new(OpKind::Tasche, 2, vec![0]);
+        o.name = st.label().into();
+        o.strategy = st;
+        o.insel = Some(true);
+        o.islands = (1..6).collect();
+        o.depth = 6.0;
+        o.entry = [Entry::Helix, Entry::Rampe, Entry::Senkrecht][k % 3];
+        let mut rest = o.clone();
+        rest.name = "Restmaterial Ø3".into();
+        rest.strategy = PocketStrategy::Konturparallel;
+        rest.tool_id = 1;
+        rest.rest_tool = 2;
+        let mut p = stress_project(nasty_shape(0.0, 0.0), vec![o, rest]);
+        p.stock = Some(p.stock_around(false));
+        stress(p, &format!("quaeltasche_{}_{:?}", k + 1, st).to_lowercase(), 12.0, true);
+    }
+}
+
+#[test]
+fn stress_many_holes() {
+    let mut cs = Vec::new();
+    for j in 0..30 {
+        for i in 0..40 {
+            cs.push(circ(8.0 + i as f64 * 12.0 + if j % 2 == 0 { 6.0 } else { 0.0 }, 8.0 + j as f64 * 11.0, [5.0, 6.8, 8.0, 10.0][(i * 7 + j * 3) % 4]));
+        }
+    }
+    let of = |d: f64| cs.iter().enumerate().filter(|(_, c)| circ_d(c, d)).map(|x| x.0).collect::<Vec<_>>();
+    let mut dr = Operation::new(OpKind::Bohren, 3, of(5.0));
+    dr.depth = 12.0;
+    dr.peck = 4.0;
+    let mut m8 = Operation::new(OpKind::Bohren, 6, of(6.8));
+    m8.depth = 12.0;
+    let mut th = Operation::new(OpKind::GewindeInnen, 7, of(6.8));
+    set_thread(&mut th, 6.8, true);
+    th.depth = 10.0;
+    let mut kr = Operation::new(OpKind::Kreistasche, 2, of(8.0));
+    kr.depth = 6.0;
+    let mut inn = Operation::new(OpKind::KonturInnen, 2, of(10.0));
+    inn.depth = 12.0;
+    let mut p = stress_project(cs, vec![dr, m8, th, kr, inn]);
+    p.stock = Some(p.stock_around(false));
+    stress(p, "quaellochplatte_1200", 20.0, false);
+}
+
+#[test]
+fn stress_nested_islands() {
+    // 14 Ringe ineinander, versetzt, dazu 60 kleine Inseln
+    let mut cs: Vec<Contour> = (0..14).map(|k| { let r = 100.0 - 7.0 * k as f64; circ(0.5 * (k % 3) as f64, 0.4 * (k % 2) as f64, 2.0 * r) }).collect();
+    for k in 0..60 {
+        let a = k as f64 * std::f64::consts::TAU / 60.0;
+        cs.push(circ(96.5 * a.cos(), 96.5 * a.sin(), 0.8 + 0.01 * k as f64));
+    }
+    let mut o = Operation::new(OpKind::Tasche, 1, (0..14).collect());
+    o.insel = Some(true);
+    o.islands = (14..74).collect();
+    o.depth = 2.0;
+    stress(stress_project(cs, vec![o]), "quaelringe_verschachtelt", 20.0, true);
+}
+
+#[test]
+fn stress_degenerate_shapes() {
+    // doppelte Punkte, Nadelspitzen, winzige und sehr große Formen, weit weg vom Nullpunkt
+    let (ox, oy) = (12000.0, -8500.0);
+    let at = |x: f64, y: f64| P::new(ox + x, oy + y);
+    let mut cs = vec![
+        free_form(vec![at(0.0, 0.0), at(0.0, 0.0), at(40.0, 0.0), at(40.0, 0.0), at(40.0, 20.0), at(20.0, 20.0), at(20.0, 60.0), at(19.999, 20.0), at(0.0, 20.0)]),
+        free_form(vec![at(60.0, 0.0), at(61.0, 80.0), at(62.0, 0.0)]),
+        circ(ox + 80.0, oy + 10.0, 0.05),
+        circ(ox + 80.0, oy + 20.0, 5.999),
+        circ(ox + 80.0, oy + 30.0, 6.0),
+        circ(ox + 80.0, oy + 40.0, 6.001),
+        free_form(vec![at(100.0, 0.0), at(140.0, 0.0), at(140.0, 0.01), at(100.0, 0.01)]),
+        // Sanduhr: berührt sich fast in der Mitte
+        free_form(vec![at(100.0, 10.0), at(140.0, 10.0), at(120.02, 30.0), at(140.0, 50.0), at(100.0, 50.0), at(119.98, 30.0)]),
+    ];
+    // Zahnrad mit 6000 Punkten und Rauschen
+    cs.push(free_form((0..6000).map(|k| { let a = k as f64 * std::f64::consts::TAU / 6000.0; let r = 40.0 + 5.0 * (a * 24.0).sin() + 0.02 * ((k * 7919 % 101) as f64 / 101.0); at(200.0 + r * a.cos(), 30.0 + r * a.sin()) }).collect()));
+    let n = cs.len();
+    let all: Vec<usize> = (0..n).collect();
+    let mut t = Operation::new(OpKind::Tasche, 2, all.clone());
+    t.depth = 3.0;
+    let mut i = Operation::new(OpKind::KonturInnen, 1, all.clone());
+    i.depth = 3.0;
+    i.corners = true;
+    let mut k = Operation::new(OpKind::Kreistasche, 2, vec![2, 3, 4, 5]);
+    k.depth = 3.0;
+    let mut a = Operation::new(OpKind::KonturAussen, 2, all.clone());
+    a.depth = 4.0;
+    a.tabs = true;
+    a.finish_pass = true;
+    let mut l = Operation::new(OpKind::AufLinie, 4, all);
+    l.depth = 0.2;
+    let mut tr = Operation::new(OpKind::KonturAussen, 1, vec![8]);
+    tr.troch = true;
+    tr.depth = 3.0;
+    stress(stress_project(cs, vec![t, i, k, l, tr, a]), "quaelformen_entartet", 25.0, true);
+}
+
+#[test]
+fn stress_vcarve_flower() {
+    let mut cs = Vec::new();
+    for (j, n) in [(0, 5usize), (1, 9), (2, 16)] {
+        let c = P::new(45.0 + 80.0 * j as f64, 45.0);
+        cs.push(free_form((0..720).map(|k| { let a = k as f64 * std::f64::consts::TAU / 720.0; P::polar(c, 22.0 + 17.0 * (a * n as f64).cos(), a) }).collect()));
+        cs.push(star(c.x, c.y, 4.0, 1.5, 7));
+    }
+    let v = Operation::new(OpKind::VCarve, 4, (0..6).collect());
+    stress(stress_project(cs, vec![v]), "quaelblumen_vcarve", 25.0, false);
+}
+
+/// Alles falsch eingestellt: es muss Hinweise geben, aber keinen Absturz
+#[test]
+fn stress_wrong_settings() {
+    let cs = vec![rect(0.0, 0.0, 80.0, 50.0), rect(10.0, 10.0, 30.0, 30.0), circ(60.0, 25.0, 4.0)];
+    let mk = |k: OpKind, t: u32, c: Vec<usize>, d: f64| { let mut o = Operation::new(k, t, c); o.depth = d; o };
+    let mut deep = mk(OpKind::Tasche, 2, vec![1], 60.0);
+    deep.z_top = -10.0;
+    deep.stepdown = 0.01;
+    let mut isl = mk(OpKind::Tasche, 2, vec![1], 3.0);
+    isl.insel = Some(true);
+    let ops = vec![deep, isl, mk(OpKind::Tasche, 3, vec![1], 3.0), mk(OpKind::Kreistasche, 2, vec![2], 3.0), mk(OpKind::GewindeInnen, 5, vec![2], 3.0), mk(OpKind::VCarve, 2, vec![1], 3.0), mk(OpKind::Bohren, 4, vec![2], 0.0), mk(OpKind::KonturAussen, 99, vec![0], 5.0), mk(OpKind::KonturInnen, 2, vec![], 5.0)];
+    let mut p = stress_project(cs, ops);
+    p.stock = Some(Rohteil { rund: true, c: P::new(20.0, 20.0), w: 40.0, h: 40.0, z: 5.0 });
+    analyze_nesting(&mut p.contours);
+    let prog = generate(&p);
+    assert!(prog.errors.len() + prog.warnings.len() >= 6, "{:?} {:?}", prog.errors, prog.warnings);
+    assert!(p.stock_margin().unwrap() < -30.0);
+    stress(p, "quaeleinstellungen_falsch", 15.0, false);
+}
+
+/// Kaputte DXF: Lücken, doppelte und leere Linien, unbekannte Elemente, abgeschnittenes Ende
+#[test]
+fn stress_broken_dxf() {
+    use std::fmt::Write as _;
+    let mut d = String::from("999\nabsichtlich kaputt\n0\nSECTION\n2\nENTITIES\n");
+    let mut line = |a: (f64, f64), b: (f64, f64)| { let _ = write!(d, "0\nLINE\n8\nEbene Ä\n10\n{}\n20\n{}\n11\n{}\n21\n{}\n", a.0, a.1, b.0, b.1); };
+    // Rechteck mit 0,01 mm Lücken, falschen Richtungen und doppelten Linien
+    line((0.0, 0.0), (50.0, 0.0));
+    line((50.01, 30.0), (50.0, 0.01));
+    line((50.0, 30.0), (0.0, 30.0));
+    line((0.0, 0.0), (0.0, 29.99));
+    line((0.0, 0.0), (50.0, 0.0));
+    line((20.0, 10.0), (20.0, 10.0));
+    // offene Kontur mit echter Lücke
+    line((60.0, 0.0), (90.0, 0.0));
+    line((90.0, 0.0), (90.0, 30.0));
+    line((90.0, 30.0), (62.0, 30.0));
+    dxf_circle(&mut d, 25.0, 15.0, 0.0);
+    dxf_circle(&mut d, 25.0, 15.0, 10.0);
+    dxf_circle(&mut d, 25.0, 15.0, 10.0);
+    d += "0\nHATCH\n8\n0\n10\nabc\n0\nLWPOLYLINE\n90\n3\n70\n1\n10\n1\n20\n1\n0\nARC\n10\n5\n20\n5\n40\n3\n50\n0\n51\n360\n0\nSPLINE\n70\n8\n71\n3\n0\nCIRCLE\n10\n1e999\n20\n5\n40\n5\n0\nLINE\n10\n1";
+    if std::env::var_os("DREHCAM_WRITE_EXAMPLES").is_some() {
+        std::fs::write(concat!(env!("CARGO_MANIFEST_DIR"), "/Testdateien/Belastung/quaelzeichnung_kaputt.dxf"), &d).unwrap();
+    }
+    let raw = dxf::parse_dxf(&d, 0.002).unwrap();
+    let cs = build_contours(raw, 0.02);
+    println!("{} Konturen: {:?}", cs.len(), cs.iter().map(|c| (c.closed, c.pts.len())).collect::<Vec<_>>());
+    assert!(cs.iter().all(|c| c.pts.iter().all(|p| p.x.is_finite() && p.y.is_finite())), "Unendlich in der Zeichnung");
+    assert!(cs.iter().any(|c| c.closed && (area(&c.pts).abs() - 1500.0).abs() < 3.0), "Rechteck nicht geschlossen");
+    let n = cs.len();
+    let mut p = stress_project(cs, vec![Operation::new(OpKind::Tasche, 1, (0..n).collect()), Operation::new(OpKind::KonturAussen, 1, (0..n).collect())]);
+    analyze_nesting(&mut p.contours);
+    let prog = generate(&p);
+    assert!(gcode::parse(&gcode::write(&prog.moves, &p.settings, "x").files[0].1).errors.is_empty());
+}

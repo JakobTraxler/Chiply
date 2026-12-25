@@ -67,6 +67,32 @@ pub fn build_contours(raw: Vec<RawPath>, join_tol: f64) -> Vec<Contour> {
     // Endpunkte in Raster einsortieren
     let cell = join_tol.max(1e-6) * 2.0;
     let key = |p: P| ((p.x / cell).floor() as i64, (p.y / cell).floor() as i64);
+    // leere und doppelt gezeichnete Linien weglassen (auch in Gegenrichtung) – sonst schließt sich die Kontur nicht
+    let mut seen: HashMap<(i64, i64), Vec<(P, P, P, f64)>> = HashMap::new();
+    open.retain(|o| {
+        let len = perimeter(o, false);
+        if len <= join_tol {
+            return false;
+        }
+        let (a, b) = (o[0], o[o.len() - 1]);
+        // Punkt auf halber Länge, damit gleiche Enden mit anderem Bogen nicht als doppelt gelten
+        let (mut rest, mut mid) = (len / 2.0, a);
+        for w in o.windows(2) {
+            let d = w[0].dist(w[1]);
+            if rest <= d {
+                mid = w[0].lerp(w[1], if d > 0.0 { rest / d } else { 0.0 });
+                break;
+            }
+            rest -= d;
+        }
+        let near = |p: P, q: P| p.dist(q) <= join_tol;
+        let (kx, ky) = key(mid);
+        let double = (-1..=1).flat_map(|x| (-1..=1).map(move |y| (kx + x, ky + y))).filter_map(|k| seen.get(&k)).flatten().any(|s| near(s.2, mid) && (s.3 - len).abs() <= 2.0 * join_tol && (near(s.0, a) && near(s.1, b) || near(s.0, b) && near(s.1, a)));
+        if !double {
+            seen.entry((kx, ky)).or_default().push((a, b, mid, len));
+        }
+        !double
+    });
     let mut grid: HashMap<(i64, i64), Vec<(usize, bool)>> = HashMap::new();
     for (i, p) in open.iter().enumerate() {
         grid.entry(key(p[0])).or_default().push((i, false));

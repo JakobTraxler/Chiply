@@ -200,3 +200,10 @@ fn fill_has_right_area() {
     }).sum();
     assert!((a - (area(&l).abs() - 16.0)).abs() < 1e-3, "{}", a);
 }
+
+/// Dreiecke einer Fläche mit Löchern (für die Symbole)
+pub fn triangles(rings: &[&[P]]) -> Vec<[f32; 2]> {
+    let mut n = Net::default();
+    fill(&mut n, rings);
+    n.i.iter().map(|&k| n.v[k as usize].c).collect()
+}

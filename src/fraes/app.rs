@@ -170,6 +170,7 @@ pub struct App {
     sim: Option<MSim>,
     /// 3D-Vorschau: Werkstück nach dem ganzen Programm (Schlüssel = Programm)
     preview_hm: Option<(String, cam::HeightMap)>,
+    path_mesh: Option<(String, std::sync::Arc<crate::gl3d::MeshData>)>,
     /// 3D: Fräsbahnen über dem Werkstück zeigen
     paths3d: bool,
     /// Feinheit des Höhenfelds (Zellen über die längste Seite) für 3D und Simulation
@@ -304,6 +305,7 @@ impl App {
         let mut app = App {
             sim: None,
             preview_hm: None,
+            path_mesh: None,
             paths3d: true,
             mesh_res: 600.0,
             hm_mesh_at: Instant::now(),
@@ -1027,17 +1029,17 @@ impl App {
         }
         let mut rebuild_to: Option<f64> = None;
         ui.horizontal(|ui| {
-            if ui.button("⏮").on_hover_text("Zum Anfang").clicked() {
+            if crate::uikit::tbtn(ui, crate::icons::Icon::First, "", false, true).on_hover_text("Zum Anfang").clicked() {
                 rebuild_to = Some(0.0);
             }
-            let label = if s.playing { "⏸ Pause" } else { "▶ Abspielen" };
-            if ui.button(RichText::new(label).strong()).clicked() {
+            let (ic, label) = if s.playing { (Icon::Halt, "Pause") } else { (Icon::Play, "Abspielen") };
+            if crate::uikit::tbtn(ui, ic, label, true, true).clicked() {
                 if s.t >= s.total {
                     rebuild_to = Some(0.0);
                 }
                 s.playing = !s.playing;
             }
-            if ui.button("⏭").on_hover_text("Zum Ende").clicked() {
+            if crate::uikit::tbtn(ui, crate::icons::Icon::Last, "", false, true).on_hover_text("Zum Ende").clicked() {
                 s.t = s.total;
                 s.playing = false;
             }
@@ -1106,7 +1108,7 @@ impl App {
     // ------------------------------------------------------------------ Zeichnen
 
     fn draw_grid(&self, painter: &egui::Painter, rect: Rect, v: &View) {
-        painter.rect_filled(rect, 0.0, Color32::from_rgb(24, 26, 30));
+        painter.rect_filled(rect, 0.0, if v.d3 { crate::view3d::BG3 } else { Color32::from_rgb(24, 26, 30) });
         if !v.d3 {
             // Raster mit passender Teilung
             let mut step = 1.0;
@@ -1267,6 +1269,38 @@ impl App {
             self.mu.griff = None;
             self.mu.griff_alt = None;
         }
+    }
+
+    fn paths_mesh(&self, sim: bool) -> crate::gl3d::MeshData {
+        let mut m = crate::gl3d::MeshData::default();
+        let rgb = |c: Color32| crate::gl3d::rgba(c);
+        let p3 = |p: &P3| [p.x, p.y, p.z];
+        for c in &self.project.contours {
+            let n = c.pts.len();
+            for k in 0..if c.closed { n } else { n.saturating_sub(1) } {
+                let (a, b) = (c.pts[k], c.pts[(k + 1) % n]);
+                m.stroke([a.x, a.y, 0.02], [b.x, b.y, 0.02], rgb(Color32::from_rgb(250, 246, 238)));
+            }
+        }
+        let col = |op: Option<usize>| op.and_then(|o| self.project.ops.get(o)).map_or(Color32::LIGHT_BLUE, |o| c32(o.kind.color()));
+        let rapid = rgb(Color32::from_rgb(178, 72, 72));
+        match self.sim.as_ref().filter(|_| sim) {
+            Some(s) => {
+                for g in s.segs.iter().take_while(|g| g.t0 <= s.t) {
+                    let f = if g.dur > 0.0 { ((s.t - g.t0) / g.dur).clamp(0.0, 1.0) } else { 1.0 };
+                    let b = P3::new(g.a.x + (g.b.x - g.a.x) * f, g.a.y + (g.b.y - g.a.y) * f, g.a.z + (g.b.z - g.a.z) * f);
+                    m.stroke(p3(&g.a), p3(&b), if g.rapid { rapid } else { rgb(col(g.op)) });
+                }
+            }
+            None => {
+                for r in self.prog.iter().flat_map(|p| p.runs.iter()).filter(|r| !r.rapid || self.show_rapids) {
+                    for w in r.pts.windows(2) {
+                        m.stroke(p3(&w[0]), p3(&w[1]), if r.rapid { rapid } else { rgb(col(r.op)) });
+                    }
+                }
+            }
+        }
+        m
     }
 
     fn draw_runs(&self, painter: &egui::Painter, rect: Rect, v: &View, runs: &[PolyRun], done_line: Option<usize>) {
@@ -1528,7 +1562,7 @@ impl App {
                 }
                 meshes.push(self.hm_mesh.as_ref().unwrap().1.clone());
                 if let Some((p, Some(t))) = self.sim_cursor().map(|(k, p)| (p, self.sim.as_ref().unwrap().segs[k].tool.clone())) {
-                    meshes.push(std::sync::Arc::new(mill_tool_mesh(&t, p)));
+                    meshes.push(std::sync::Arc::new(mill_tool_mesh(&t, p, true)));
                 }
             } else if self.prog.is_some() {
                 // Vorschau: fertiges Werkstück nach allen Bearbeitungen
@@ -1541,6 +1575,18 @@ impl App {
                     }
                     meshes.push(self.hm_mesh.as_ref().unwrap().1.clone());
                 }
+            }
+            if self.paths3d {
+                // Bahnen und Konturen als Striche im Raum: hinter dem Werkstück sind sie verdeckt
+                let key = match self.sim.as_ref().filter(|_| sim_active) {
+                    Some(s) => format!("sim|{}|{}", self.hm_mesh.as_ref().map_or("", |m| m.0.as_str()), s.playing),
+                    None => format!("pre|{}|{}|{}", self.hm_mesh.as_ref().map_or("", |m| m.0.as_str()), self.show_rapids, self.prog_key),
+                };
+                if self.path_mesh.as_ref().map_or(true, |m| m.0 != key) {
+                    let m = self.paths_mesh(sim_active);
+                    self.path_mesh = Some((key, std::sync::Arc::new(m)));
+                }
+                meshes.push(self.path_mesh.as_ref().unwrap().1.clone());
             }
             let v = &self.view;
             let cam = crate::view3d::Cam3 { yaw: v.yaw, elev: std::f64::consts::FRAC_PI_2 - v.tilt, s: v.s, c: [v.c.x, v.c.y, v.zc], pan: Vec2::ZERO, fitted: true };
@@ -1589,7 +1635,9 @@ impl App {
             } else {
                 (1.3f32, Color32::from_rgb(150, 150, 150))
             };
-            painter.add(Shape::line(pts, Stroke::new(w, col)));
+            if !v.d3 || self.sel.contains(&i) || op_sel_contours.contains(&i) {
+                painter.add(Shape::line(pts, Stroke::new(w, col)));
+            }
         }
         if sim_active {
             let s = self.sim.as_ref().unwrap();
@@ -1601,7 +1649,7 @@ impl App {
                 let f = if sg.dur > 0.0 { ((s.t - sg.t0) / sg.dur).clamp(0.0, 1.0) } else { 1.0 };
                 let b = P3::new(sg.a.x + (sg.b.x - sg.a.x) * f, sg.a.y + (sg.b.y - sg.a.y) * f, sg.a.z + (sg.b.z - sg.a.z) * f);
                 let col = if sg.rapid { Color32::from_rgba_unmultiplied(200, 80, 80, 90) } else { sg.op.and_then(|o| self.project.ops.get(o)).map_or(Color32::LIGHT_BLUE, |o| c32(o.kind.color())).gamma_multiply(0.75) };
-                if !v.d3 || self.paths3d {
+                if !v.d3 {
                     painter.line_segment([v.p(rect, sg.a), v.p(rect, b)], Stroke::new(1.0f32, col));
                 }
                 cur = Some((b, sg.tool.clone()));
@@ -1614,7 +1662,7 @@ impl App {
                 }
             }
             self.sim_overlay(&painter, rect);
-        } else if let Some(p) = self.prog.as_ref().filter(|_| !v.d3 || self.paths3d) {
+        } else if let Some(p) = self.prog.as_ref().filter(|_| !v.d3) {
             self.draw_runs(&painter, rect, v, &p.runs, None);
         }
         if let (Some(a), Some(b)) = (self.box_start, resp.interact_pointer_pos()) {
@@ -2342,7 +2390,7 @@ impl App {
                         if resp.double_clicked() {
                             self.tool_cam.fitted = false;
                         }
-                        let m = mill_tool_mesh(&t, P3::new(0.0, 0.0, 0.0));
+                        let m = mill_tool_mesh(&t, P3::new(0.0, 0.0, 0.0), false);
                         crate::gl3d::paint(&painter, rect, &self.tool_cam, vec![std::sync::Arc::new(m)]);
                         painter.text(rect.left_bottom() + Vec2::new(6.0, -6.0), egui::Align2::LEFT_BOTTOM, "3D · ziehen = drehen · Doppelklick = einpassen", egui::FontId::proportional(10.5), Color32::GRAY);
                     });
@@ -3089,11 +3137,11 @@ impl eframe::App for App {
                     }
                 });
                 ui.menu_button("Bearbeiten", |ui| {
-                    if ui.add_enabled(!self.undo.is_empty(), egui::Button::new("⟲ Rückgängig").shortcut_text("Strg+Z")).clicked() {
+                    if ui.add_enabled(!self.undo.is_empty(), egui::Button::new("Rückgängig").shortcut_text("Strg+Z")).clicked() {
                         ui.close();
                         self.do_undo();
                     }
-                    if ui.add_enabled(!self.redo.is_empty(), egui::Button::new("⟳ Wiederholen").shortcut_text("Strg+Y")).clicked() {
+                    if ui.add_enabled(!self.redo.is_empty(), egui::Button::new("Wiederholen").shortcut_text("Strg+Y")).clicked() {
                         ui.close();
                         self.do_redo();
                     }
@@ -3118,27 +3166,27 @@ impl eframe::App for App {
                     }
                 });
                 ui.separator();
-                if ui.add_enabled(!self.undo.is_empty(), egui::Button::new("⟲")).on_hover_text("Rückgängig (Strg+Z)").clicked() {
+                if crate::uikit::tbtn(ui, crate::icons::Icon::Undo, "", false, !self.undo.is_empty()).on_hover_text("Rückgängig (Strg+Z)").clicked() {
                     self.do_undo();
                 }
-                if ui.add_enabled(!self.redo.is_empty(), egui::Button::new("⟳")).on_hover_text("Wiederholen (Strg+Y)").clicked() {
+                if crate::uikit::tbtn(ui, crate::icons::Icon::Redo, "", false, !self.redo.is_empty()).on_hover_text("Wiederholen (Strg+Y)").clicked() {
                     self.do_redo();
                 }
                 ui.separator();
                 let cam = self.mode == Mode::Cam && !self.sim_on;
-                if ui.selectable_label(cam, RichText::new("✏ CAM").strong()).clicked() {
+                if crate::uikit::tbtn(ui, crate::icons::Icon::Pen, "CAM", cam, true).clicked() {
                     self.mode = Mode::Cam;
                     self.sim_on = false;
                 }
                 let sim = self.mode == Mode::Cam && self.sim_on;
-                if ui.selectable_label(sim, RichText::new("▶ Simulation").strong()).on_hover_text("Programm abspielen und Materialabtrag ansehen").clicked() {
+                if crate::uikit::tbtn(ui, crate::icons::Icon::Play, "Simulation", sim, true).on_hover_text("Programm abspielen und Materialabtrag ansehen").clicked() {
                     self.mode = Mode::Cam;
                     if !self.sim_on {
                         self.sim_on = true;
                         self.build_sim();
                     }
                 }
-                if ui.selectable_label(self.mode == Mode::Maschine, RichText::new("⚙ Steuerung").strong()).on_hover_text("Eingebauter grblHAL-Sender: verbinden, nullen, verfahren, Programm abfahren").clicked() {
+                if crate::uikit::tbtn(ui, crate::icons::Icon::Control, "Steuerung", self.mode == Mode::Maschine, true).on_hover_text("Eingebauter grblHAL-Sender: verbinden, nullen, verfahren, Programm abfahren").clicked() {
                     self.mode = Mode::Maschine;
                 }
                 if self.mode == Mode::Cam {
@@ -3177,7 +3225,7 @@ impl eframe::App for App {
                             }
                         }
                     }
-                    if self.view.d3 && ui.small_button("Ansicht zurücksetzen").clicked() {
+                    if self.view.d3 && crate::uikit::tbtn(ui, crate::icons::Icon::Swap, "", false, true).on_hover_text("Ansicht zurücksetzen").clicked() {
                         self.view.yaw = -0.6;
                         self.view.tilt = 0.9;
                         self.view.fitted = false;
@@ -3559,6 +3607,10 @@ fn heightmap_mesh(hm: &cam::HeightMap) -> crate::gl3d::MeshData {
         let hs = [h(a.0, a.1), h(b.0, b.1), h(cc.0, cc.1)];
         let hmax = hs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         let hmin = hs.iter().copied().fold(f64::INFINITY, f64::min);
+        // ganz durchgefräst: offen
+        if hm.thick && hmax <= hm.bottom + 1e-4 {
+            return;
+        }
         if hmax - hmin < steep {
             let v = |q: (usize, usize)| (q.1 * nx + q.0) as u32;
             m.tri(v(a), v(b), v(cc));
@@ -3580,19 +3632,24 @@ fn heightmap_mesh(hm: &cam::HeightMap) -> crate::gl3d::MeshData {
         let x1 = if high[lone] { cross(p1, pl) } else { cross(pl, p1) };
         let x2 = if high[lone] { cross(p2, pl) } else { cross(pl, p2) };
         let pos = |q: (usize, usize), z: f64| [xy(q.0, q.1)[0], xy(q.0, q.1)[1], z];
+        let open = |z: f64| hm.thick && z <= hm.bottom + 1e-4;
         // allein stehende Ecke
         let cl = col_at(hl);
-        let a0 = m.vertex(pos(pl, hl), up, cl);
-        let a1 = m.vertex([x1[0], x1[1], hl], up, cl);
-        let a2 = m.vertex([x2[0], x2[1], hl], up, cl);
-        m.tri(a0, a1, a2);
+        if !open(hl) {
+            let a0 = m.vertex(pos(pl, hl), up, cl);
+            let a1 = m.vertex([x1[0], x1[1], hl], up, cl);
+            let a2 = m.vertex([x2[0], x2[1], hl], up, cl);
+            m.tri(a0, a1, a2);
+        }
         // die beiden anderen
+        if !open(h1.max(h2)) {
         let b1 = m.vertex([x1[0], x1[1], h1], up, col_at(h1));
         let b2 = m.vertex(pos(p1, h1), up, col_at(h1));
         let b3 = m.vertex(pos(p2, h2), up, col_at(h2));
         let b4 = m.vertex([x2[0], x2[1], h2], up, col_at(h2));
         m.tri(b1, b2, b3);
         m.tri(b1, b3, b4);
+        }
         // senkrechte Wand zwischen den Schnittpunkten, Normale zur tieferen Seite
         let d = [x2[0] - x1[0], x2[1] - x1[1]];
         let l = (d[0] * d[0] + d[1] * d[1]).sqrt();
@@ -3609,6 +3666,9 @@ fn heightmap_mesh(hm: &cam::HeightMap) -> crate::gl3d::MeshData {
             let w3 = m.vertex([x1[0], x1[1], h1], n, wc);
             m.tri(w0, w1, w2);
             m.tri(w0, w2, w3);
+            let ec = col_at(hl.max(h1).max(h2));
+            m.edge([x1[0], x1[1], hl], [x2[0], x2[1], hl], ec);
+            m.edge([x1[0], x1[1], h1], [x2[0], x2[1], h2], ec);
         }
     };
     for j in 0..ny - 1 {
@@ -3643,9 +3703,12 @@ fn heightmap_mesh(hm: &cam::HeightMap) -> crate::gl3d::MeshData {
             let v = [m.vertex([p.0, p.1, p.2], nn(p.3), wall), m.vertex([q.0, q.1, q.2], nn(q.3), wall), m.vertex([q.0, q.1, bot], nn(q.3), wall), m.vertex([p.0, p.1, bot], nn(p.3), wall)];
             m.tri(v[0], v[1], v[2]);
             m.tri(v[0], v[2], v[3]);
+            m.edge([p.0, p.1, p.2], [q.0, q.1, q.2], wall);
+            m.edge([p.0, p.1, bot], [q.0, q.1, bot], wall);
             let b = [m.vertex([p.0, p.1, bot], [0.0, 0.0, -1.0], wall), m.vertex([q.0, q.1, bot], [0.0, 0.0, -1.0], wall)];
             m.tri(mid, b[1], b[0]);
         }
+        shadow(&mut m, &(0..60).map(|k| k as f64 / 60.0 * std::f64::consts::TAU).map(|a| [c0.x + r * a.cos(), c0.y + r * a.sin()]).collect::<Vec<_>>(), bot, hm.top - bot);
         return m;
     }
     let edges: [(Vec<(usize, usize)>, [f64; 3]); 4] = [
@@ -3661,20 +3724,73 @@ fn heightmap_mesh(hm: &cam::HeightMap) -> crate::gl3d::MeshData {
             m.flat_quad([[xs(i0), ys(j0), h(i0, j0)], [xs(i1), ys(j1), h(i1, j1)], [xs(i1), ys(j1), bot], [xs(i0), ys(j0), bot]], *n, wall);
         }
     }
-    m.flat_quad([[xs(0), ys(0), bot], [xs(nx - 1), ys(0), bot], [xs(nx - 1), ys(ny - 1), bot], [xs(0), ys(ny - 1), bot]], [0.0, 0.0, -1.0], wall);
+    let cs = [[xs(0), ys(0)], [xs(nx - 1), ys(0)], [xs(nx - 1), ys(ny - 1)], [xs(0), ys(ny - 1)]];
+    for (pts, _) in edges.iter() {
+        // Oberkante: lange gerade Stücke zusammenfassen
+        let mut a = 0;
+        for k in 1..pts.len() {
+            let z = |q: usize| h(pts[q].0, pts[q].1);
+            if k + 1 == pts.len() || (z(k + 1) - z(a)).abs() > 1e-6 {
+                m.edge([xs(pts[a].0), ys(pts[a].1), z(a)], [xs(pts[k].0), ys(pts[k].1), z(k)], wall);
+                a = k;
+            }
+        }
+        let (p, q) = (pts[0], pts[pts.len() - 1]);
+        m.edge([xs(p.0), ys(p.1), bot], [xs(q.0), ys(q.1), bot], wall);
+    }
+    for (i, j) in [(0, 0), (nx - 1, 0), (nx - 1, ny - 1), (0, ny - 1)] {
+        m.edge([xs(i), ys(j), h(i, j)], [xs(i), ys(j), bot], wall);
+    }
+    shadow(&mut m, &cs, bot, hm.top - bot);
     m
 }
 
+/// Einfarbiger Schlagschatten auf dem Tisch: Umriss in Lichtrichtung verschoben
+fn shadow(m: &mut crate::gl3d::MeshData, outline: &[[f64; 2]], z: f64, height: f64) {
+    let bg = crate::view3d::BG3;
+    let k = if crate::theme::is_light() { 2.9 } else { 0.68 };
+    let c = crate::gl3d::rgba(Color32::from_rgb((bg.r() as f32 * k + 45.0 * (k - 0.68)) as u8, (bg.g() as f32 * k + 45.0 * (k - 0.68)) as u8, (bg.b() as f32 * k + 30.0 * (k - 0.68)) as u8));
+    // Töne gelten auch für den Boden (Faktor 1 von oben)
+    let d = height.clamp(4.0, 25.0);
+    let (dx, dy) = (-0.55 * d, 0.9 * d);
+    let n = outline.len();
+    let up = [0.0, 0.0, 1.0];
+    let p = |q: [f64; 2], s: f64| [q[0] + dx * s, q[1] + dy * s, z - 0.05];
+    for i in 0..n {
+        let (a, b) = (outline[i], outline[(i + 1) % n]);
+        m.flat_quad([p(a, 0.0), p(b, 0.0), p(b, 1.0), p(a, 1.0)], up, c);
+        if i > 0 && i + 1 < n {
+            m.flat_tri([p(outline[0], 1.0), p(a, 1.0), p(b, 1.0)], up, c);
+        }
+    }
+}
+
 /// Fräser als 3D-Körper (Schneide hell, Schaft dunkler), Spitze bei p
-fn mill_tool_mesh(t: &Tool, p: P3) -> crate::gl3d::MeshData {
+fn mill_tool_mesh(t: &Tool, p: P3, holder: bool) -> crate::gl3d::MeshData {
     use crate::gl3d::MeshData;
     let prof = t.profile();
     let fl = t.flute_len_eff();
     let mut m = MeshData::default();
-    let cut = Color32::from_rgb(222, 205, 150);
-    let shank = Color32::from_rgb(150, 156, 168);
+    let cut = Color32::from_rgb(240, 184, 72);
+    let shank = Color32::from_rgb(196, 206, 222);
     let pp = prof.clone();
     crate::view3d::revolve(&mut m, &prof, 0.0, std::f64::consts::TAU, 48, &|e| if pp.get(e).map_or(false, |q| q.0 < fl - 1e-6) { cut } else { shank }, shank);
+    // Spiralnuten als dunkle Bänder auf der Schneide
+    let r = t.diameter / 2.0;
+    let r_at = |z: f64| prof.windows(2).find(|w| z >= w[0].0 && z <= w[1].0 && w[1].0 > w[0].0).map_or(r, |w| w[0].1 + (w[1].1 - w[0].1) * (z - w[0].0) / (w[1].0 - w[0].0));
+    let n = t.flutes.clamp(1, 6) as f64;
+    for k in 0..n as usize {
+        crate::view3d::flute(&mut m, &r_at, 0.0, fl, std::f64::consts::TAU * k as f64 / n, 2.6 / n.max(2.0), 6.2 * r.max(0.3), Color32::from_rgb(150, 104, 38));
+    }
+    // Spannmutter und Spindel darüber
+    if holder {
+        let top = prof.iter().map(|q| q.0).fold(0.0, f64::max);
+        let b = (1.5 * t.diameter).clamp(8.0, 26.0);
+        let nut = Color32::from_rgb(118, 130, 152);
+        crate::view3d::revolve(&mut m, &[(top - 1.0, 0.0), (top - 1.0, b * 0.72), (top + b * 0.25, b), (top + b * 1.1, b), (top + b * 1.1, 0.0)], 0.0, std::f64::consts::TAU, 48, &|_| nut, nut);
+        let body = Color32::from_rgb(84, 96, 116);
+        crate::view3d::revolve(&mut m, &[(top + b * 1.1, 0.0), (top + b * 1.1, b * 1.25), (top + b * 3.2, b * 1.25), (top + b * 3.2, 0.0)], 0.0, std::f64::consts::TAU, 48, &|_| body, body);
+    }
     // Achse X → Z drehen und an die Spitze setzen
     m.transform(|q| [p.x + q[1], p.y + q[2], p.z + q[0]], |n| [n[1], n[2], n[0]]);
     m

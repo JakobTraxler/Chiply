@@ -1918,13 +1918,18 @@ impl App {
         let ch = &self.p.chuck;
         let (a0, a1) = self.rev_range();
         let body = [(jz - ch.jaw_w - ch.body_len, 0.0), (jz - ch.jaw_w, 0.0), (jz - ch.jaw_w, ch.diameter / 2.0), (jz - ch.jaw_w - ch.body_len, ch.diameter / 2.0)];
-        revolve(&mut out, &body, a0, a1, self.seg3, &|_| Color32::from_rgb(78, 84, 98), Color32::from_rgb(60, 65, 76));
+        let (z0, z1, r) = (body[0].0, body[1].0, ch.diameter / 2.0);
+        let (f, sp) = (r * 0.05, r * 0.72);
+        // Futterkörper mit Fasen, dahinter die Spindelnase
+        let body = [(z0, 0.0), (z1, 0.0), (z1, r - f), (z1 - f, r), (z0 + f, r), (z0, r - f)];
+        revolve(&mut out, &body, a0, a1, self.seg3, &|_| Color32::from_rgb(96, 108, 128), Color32::from_rgb(78, 88, 106));
+        revolve(&mut out, &[(z0 - r * 0.6, 0.0), (z0, 0.0), (z0, sp), (z0 - r * 0.6, sp)], a0, a1, self.seg3, &|_| Color32::from_rgb(72, 82, 99), Color32::from_rgb(60, 69, 84));
         for k in 0..3 {
             let th = std::f64::consts::FRAC_PI_2 + k as f64 * std::f64::consts::TAU / 3.0;
             if self.half3 && th.cos() < -1e-6 {
                 continue;
             }
-            let jc = Color32::from_rgb(170, 178, 195);
+            let jc = Color32::from_rgb(158, 172, 196);
             boxed_rot(&mut out, [jz - ch.jaw_w, -ch.jaw_w * 0.4, clamp_r], [jz, ch.jaw_w * 0.4, clamp_r + ch.jaw_h * 0.5], th - std::f64::consts::FRAC_PI_2, jc);
             boxed_rot(&mut out, [jz - ch.jaw_w, -ch.jaw_w * 0.4, clamp_r + ch.jaw_h * 0.5], [jz - ch.jaw_w * 0.45, ch.jaw_w * 0.4, clamp_r + ch.jaw_h], th - std::f64::consts::FRAC_PI_2, jc);
         }
@@ -1958,7 +1963,7 @@ impl App {
         let (a0, a1) = self.rev_range();
         let zones = self.thread_zones(setup);
         let mut out = MeshData::default();
-        let body = Color32::from_rgb(186, 194, 208);
+        let body = simkit::FERTIG3;
         let cut = Color32::from_rgb(120, 170, 220);
         let thr = Color32::from_rgb(120, 215, 225);
         for l in &prof.loops {
@@ -2024,25 +2029,100 @@ impl App {
     fn tool_mesh(&self, t: &LTool, pos: P) -> crate::view3d::MeshData {
         use crate::view3d::*;
         let mut out = MeshData::default();
-        // Werkzeugkoordinaten (z, r) → Welt (x = z, y = Dicke, z = r)
+        // Werkzeugkoordinaten (z, r) → Welt (x = z, z = r); w = Tiefe hinter der Spanfläche (Spitze auf Mitte)
         let map = |u: f64, v: f64, w: f64| -> [f64; 3] { [pos.x + u, w, pos.y + v] };
+        let steel = Color32::from_rgb(112, 126, 150);
+        let dark = Color32::from_rgb(82, 94, 116);
         if t.kind == LToolKind::Bohrer {
             let rr = (t.diameter / 2.0).max(0.2);
             let tip_len = if t.tip_angle > 1.0 && t.tip_angle < 179.0 { rr / (t.tip_angle / 2.0).to_radians().tan() } else { 0.0 };
-            let len = t.max_depth.max(t.diameter * 4.0) + 20.0;
-            let prof = [(pos.x, 0.0), (pos.x + tip_len, rr), (pos.x + len, rr), (pos.x + len, 0.0)];
-            revolve(&mut out, &prof, 0.0, std::f64::consts::TAU, self.seg3.min(64), &|k| if k == 0 { Color32::from_rgb(230, 200, 90) } else { Color32::from_rgb(200, 205, 215) }, Color32::GRAY);
-            return out;
+            let len = t.max_depth.max(t.diameter * 4.0) + 10.0;
+            let body = Color32::from_rgb(206, 214, 226);
+            let mut d = MeshData::default();
+            revolve(&mut d, &[(0.0, 0.0), (tip_len, rr), (len, rr), (len, 0.0)], 0.0, std::f64::consts::TAU, 48, &|k| if k == 0 { Color32::from_rgb(240, 184, 72) } else { body }, body);
+            for k in 0..2 {
+                flute(&mut d, &|z| if z < tip_len { rr * z / tip_len.max(1e-9) } else { rr }, tip_len * 0.15, len * 0.82, k as f64 * std::f64::consts::PI, 1.35, 6.5 * rr.max(0.5) * 1.9, Color32::from_rgb(120, 134, 158));
+            }
+            // Bohrfutter dahinter
+            let b = (2.2 * rr).max(9.0);
+            revolve(&mut d, &[(len - 2.0, 0.0), (len - 2.0, rr * 1.25), (len + b * 0.7, b), (len + b * 2.0, b), (len + b * 2.0, 0.0)], 0.0, std::f64::consts::TAU, 48, &|_| dark, dark);
+            d.transform(|q| [q[0] + pos.x, q[1], q[2]], |n| n);
+            return d;
         }
         let ins: Vec<(f64, f64)> = t.shape().iter().map(|q| (q.x, q.y)).collect();
+        if ins.len() < 3 {
+            return out;
+        }
         let th = if t.thick > 0.0 { t.thick } else { 4.76 };
-        extrude(&mut out, &ins, th, INSERT_COL, &map);
-        let hw = if t.shank_h > 0.0 { t.shank_h } else { 12.0 };
-        for h in t.holder() {
+        let n = ins.len() as f64;
+        let c = (ins.iter().map(|q| q.0).sum::<f64>() / n, ins.iter().map(|q| q.1).sum::<f64>() / n);
+        let size = ins.iter().map(|q| (q.0 - c.0).hypot(q.1 - c.1)).fold(0.0, f64::max).max(0.5);
+        let scaled = |k: f64| -> Vec<(f64, f64)> { ins.iter().map(|q| (c.0 + (q.0 - c.0) * k, c.1 + (q.1 - c.1) * k)).collect() };
+        // Platte: nach unten mit Freiwinkel schmäler, oben Spanbrecher als abgesetzte Mulde
+        let taper = (1.0 - th * t.clearance.clamp(0.0, 30.0).to_radians().tan() / size * 1.3).clamp(0.6, 1.0);
+        prism(&mut out, &ins, &scaled(taper), 0.0, th, INSERT_COL, &map);
+        let inner = scaled(0.76);
+        for [a, b, d] in triangulate(&inner) {
+            out.flat_tri([a, b, d].map(|k| map(inner[k].0, inner[k].1, -0.02)), [0.0, -1.0, 0.0], rgba(Color32::from_rgb(214, 118, 30)));
+        }
+        for k in 0..inner.len() {
+            let (a, b) = (inner[k], inner[(k + 1) % inner.len()]);
+            out.edge(map(a.0, a.1, -0.03), map(b.0, b.1, -0.03), rgba(INSERT_COL));
+        }
+        // Schraubenkopf mit Innenstern
+        let screw = |out: &mut MeshData, z: f64, r: f64, rad: f64, w: f64| {
+            let ring = |k: f64, m: usize| -> Vec<(f64, f64)> { (0..m).map(|i| i as f64 / m as f64 * std::f64::consts::TAU).map(|a| (z + rad * k * a.cos(), r + rad * k * a.sin())).collect() };
+            prism(out, &ring(0.86, 24), &ring(1.0, 24), w, w + rad * 0.35, Color32::from_rgb(176, 188, 206), &map);
+            let star: Vec<(f64, f64)> = (0..12).map(|i| (i as f64 / 12.0 * std::f64::consts::TAU, if i % 2 == 0 { 0.56 } else { 0.34 })).map(|(a, k)| (z + rad * k * a.cos(), r + rad * k * a.sin())).collect();
+            for [a, b, d] in triangulate(&star) {
+                out.flat_tri([a, b, d].map(|k| map(star[k].0, star[k].1, w - 0.03)), [0.0, -1.0, 0.0], rgba(Color32::from_rgb(40, 46, 58)));
+            }
+        };
+        let hole = t.insert_hole();
+        if let Some((h, rad)) = hole {
+            screw(&mut out, h.x, h.y, rad.max(0.6) * 0.95, -0.12 * th);
+        }
+        let inside = matches!(t.kind, LToolKind::Innen | LToolKind::GewindeInnen);
+        let hw = if t.shank_h > 0.0 { t.shank_h } else if t.shank > 0.0 { t.shank } else { 16.0 };
+        let bodies = t.holder();
+        for (k, h) in bodies.iter().enumerate() {
             let poly: Vec<(f64, f64)> = h.iter().map(|q| (q.x, q.y)).collect();
-            let mut hm = MeshData::default();
-            extrude(&mut hm, &poly, hw, Color32::from_rgb(110, 118, 135), &|u, v, w| map(u, v, w - hw / 2.0 - th / 2.0 + hw / 2.0));
-            out.append(&hm);
+            let (x0, x1) = (poly.iter().map(|q| q.0).fold(f64::INFINITY, f64::min), poly.iter().map(|q| q.0).fold(f64::NEG_INFINITY, f64::max));
+            let (y0, y1) = (poly.iter().map(|q| q.1).fold(f64::INFINITY, f64::min), poly.iter().map(|q| q.1).fold(f64::NEG_INFINITY, f64::max));
+            if inside {
+                let rr = bodies.last().map_or(4.0, |b| {
+                    let ys = b.iter().map(|q| q.y);
+                    (ys.clone().fold(f64::NEG_INFINITY, f64::max) - ys.fold(f64::INFINITY, f64::min)) / 2.0
+                });
+                if k == 0 {
+                    // Kopf: unter der Platte, oben auf Mitte abgefräst
+                    prism(&mut out, &poly, &poly, 0.35 * th, rr.max(th + 1.0), steel, &map);
+                } else {
+                    // runde Bohrstange
+                    let mut b = MeshData::default();
+                    revolve(&mut b, &[(x0, 0.0), (x0, rr * 0.92), (x0 + 0.12 * rr, rr), (x1, rr), (x1, 0.0)], 0.0, std::f64::consts::TAU, 48, &|_| steel, dark);
+                    let ym = (y0 + y1) / 2.0;
+                    b.transform(|q| [q[0] + pos.x, q[1], q[2] + pos.y + ym], |n| n);
+                    out.append(&b);
+                }
+            } else {
+                // Kopf und Schaft: Oberseite etwas unter der Spanfläche, damit die Platte sitzt wie im echten Halter
+                let w0 = if k == 0 { 0.4 * th } else { 0.4 * th - 0.01 };
+                prism(&mut out, &poly, &poly, w0, w0 + hw, if k == 0 { steel } else { dark }, &map);
+                if k == 1 && t.kind == LToolKind::Aussen && !matches!(t.insert, Insert::V35 | Insert::R) && t.clearance < 1.0 {
+                    if let Some((h, rad)) = hole {
+                        // Spannfinger für negative Platten: vom Halter bis zur Plattenmitte
+                        let (cx, cy) = ((x0 + x1) / 2.0, y0 + 0.28 * (x1 - x0));
+                        let (dx, dy) = (cx - h.x, cy - h.y);
+                        let l = dx.hypot(dy).max(1e-6);
+                        let (ux, uy) = (dx / l, dy / l);
+                        let (a, b) = (1.05 * rad.max(0.8), 2.0 * rad.max(0.8));
+                        let f = [(h.x - uy * a, h.y + ux * a), (h.x - ux * a, h.y - uy * a), (h.x + uy * a, h.y - ux * a), (cx + uy * b, cy - ux * b), (cx + ux * b, cy + uy * b), (cx - uy * b, cy + ux * b)];
+                        prism(&mut out, &f, &f, -0.55 * th, 0.41 * th, Color32::from_rgb(150, 163, 186), &map);
+                        screw(&mut out, cx, cy, 1.5 * rad.max(0.8), -0.75 * th);
+                    }
+                }
+            }
         }
         out
     }
@@ -2050,7 +2130,7 @@ impl App {
     fn cam_canvas_3d(&mut self, ui: &mut egui::Ui, resp: &egui::Response, painter: &egui::Painter, prof: &Profile) {
         use crate::view3d::*;
         let rect = resp.rect;
-        painter.rect_filled(rect, 0.0, Color32::from_rgb(24, 26, 30));
+        painter.rect_filled(rect, 0.0, crate::view3d::BG3);
         if !self.cam3.fitted {
             self.fit_cam3(rect, self.setup);
         }
@@ -2108,7 +2188,7 @@ impl App {
     fn sim_canvas_3d(&mut self, ui: &mut egui::Ui, resp: &egui::Response, painter: &egui::Painter, prof: &Profile, setup: u8, cur: Option<(usize, P)>, tools: &[LTool]) {
         use crate::view3d::*;
         let rect = resp.rect;
-        painter.rect_filled(rect, 0.0, Color32::from_rgb(24, 26, 30));
+        painter.rect_filled(rect, 0.0, crate::view3d::BG3);
         if !self.cam3.fitted {
             self.fit_cam3(rect, setup);
         }
@@ -2185,7 +2265,7 @@ impl App {
                     pts.push((if ci == c - 1 { z_end(ci) } else { z_mid(ci) }, ri));
                     colv.push(gray);
                 }
-                let cv = colv.clone();
+                let (pts, cv) = smooth_profile(&pts, &colv, 1.2 * g.cell);
                 revolve(&mut mesh, &pts, a0, a1, self.seg3, &|e| cv.get(e).copied().unwrap_or(gray), Color32::from_rgb(160, 135, 105));
             }
             self.sim_mesh3 = Some((key, std::sync::Arc::new(mesh)));
@@ -5735,17 +5815,17 @@ impl App {
                     }
                 }
                 ui.separator();
-                if ui.button("⏮").on_hover_text("Zum Anfang").clicked() {
+                if crate::uikit::tbtn(ui, crate::icons::Icon::First, "", false, true).on_hover_text("Zum Anfang").clicked() {
                     restart = Some(s.setup);
                 }
-                let label = if s.playing { "⏸ Pause" } else { "▶ Abspielen" };
-                if ui.button(RichText::new(label).strong()).clicked() {
+                let (ic, label) = if s.playing { (crate::icons::Icon::Halt, "Pause") } else { (crate::icons::Icon::Play, "Abspielen") };
+                if crate::uikit::tbtn(ui, ic, label, true, true).clicked() {
                     if s.t >= s.prog.total {
                         restart = Some(s.setup);
                     }
                     s.playing = !s.playing;
                 }
-                if ui.button("⏭").on_hover_text("Zum Ende").clicked() {
+                if crate::uikit::tbtn(ui, crate::icons::Icon::Last, "", false, true).on_hover_text("Zum Ende").clicked() {
                     s.t = s.prog.total;
                     s.playing = false;
                 }
@@ -6714,11 +6794,11 @@ impl eframe::App for App {
                     }
                 });
                 ui.menu_button("Bearbeiten", |ui| {
-                    if ui.add_enabled(!self.undo.is_empty(), egui::Button::new("⟲ Rückgängig").shortcut_text("Strg+Z")).clicked() {
+                    if ui.add_enabled(!self.undo.is_empty(), egui::Button::new("Rückgängig").shortcut_text("Strg+Z")).clicked() {
                         ui.close();
                         self.do_undo();
                     }
-                    if ui.add_enabled(!self.redo.is_empty(), egui::Button::new("⟳ Wiederholen").shortcut_text("Strg+Y")).clicked() {
+                    if ui.add_enabled(!self.redo.is_empty(), egui::Button::new("Wiederholen").shortcut_text("Strg+Y")).clicked() {
                         ui.close();
                         self.do_redo();
                     }
@@ -6742,21 +6822,25 @@ impl eframe::App for App {
                         ui.close();
                     }
                 });
-                if ui.add_enabled(!self.undo.is_empty(), egui::Button::new("⟲")).on_hover_text("Rückgängig (Strg+Z)").clicked() {
+                if crate::uikit::tbtn(ui, crate::icons::Icon::Undo, "", false, !self.undo.is_empty()).on_hover_text("Rückgängig (Strg+Z)").clicked() {
                     self.do_undo();
                 }
-                if ui.add_enabled(!self.redo.is_empty(), egui::Button::new("⟳")).on_hover_text("Wiederholen (Strg+Y)").clicked() {
+                if crate::uikit::tbtn(ui, crate::icons::Icon::Redo, "", false, !self.redo.is_empty()).on_hover_text("Wiederholen (Strg+Y)").clicked() {
                     self.do_redo();
                 }
                 ui.separator();
-                ui.selectable_value(&mut self.mode, Mode::Cam, RichText::new("✏ CAM").strong()).on_hover_text("Teil, Skizze und Bearbeitungsschritte");
-                if ui.selectable_label(self.mode == Mode::Sim, RichText::new("▶ Simulation").strong()).on_hover_text("Programm abspielen, schneller/langsamer, Materialabtrag ansehen").clicked() {
+                if crate::uikit::tbtn(ui, crate::icons::Icon::Pen, "CAM", self.mode == Mode::Cam, true).on_hover_text("Teil, Skizze und Bearbeitungsschritte").clicked() {
+                    self.mode = Mode::Cam;
+                }
+                if crate::uikit::tbtn(ui, crate::icons::Icon::Play, "Simulation", self.mode == Mode::Sim, true).on_hover_text("Programm abspielen, schneller/langsamer, Materialabtrag ansehen").clicked() {
                     if self.sim.is_none() {
                         self.start_sim(self.setup);
                     }
                     self.mode = Mode::Sim;
                 }
-                ui.selectable_value(&mut self.mode, Mode::Maschine, RichText::new("⚙ Steuerung").strong()).on_hover_text("grblHAL verbinden, ankratzen, Programm abfahren");
+                if crate::uikit::tbtn(ui, crate::icons::Icon::Control, "Steuerung", self.mode == Mode::Maschine, true).on_hover_text("grblHAL verbinden, ankratzen, Programm abfahren").clicked() {
+                    self.mode = Mode::Maschine;
+                }
                 if self.mode != Mode::Maschine && !self.sk_mode && (self.d3 || self.mode == Mode::Sim) {
                     ui.separator();
                     if ui.selectable_label(!self.d3, RichText::new("2D").strong()).on_hover_text("Ansicht als Zeichnung (Schnitt)").clicked() {
@@ -6777,7 +6861,7 @@ impl eframe::App for App {
                                 ui.selectable_value(&mut self.seg3, n, format!("{}", n));
                             }
                         });
-                        if ui.small_button("Ansicht zurücksetzen").clicked() {
+                        if crate::uikit::tbtn(ui, crate::icons::Icon::Swap, "", false, true).on_hover_text("Ansicht zurücksetzen").clicked() {
                             self.cam3 = crate::view3d::Cam3::default();
                         }
                     }
