@@ -338,6 +338,45 @@ impl EdgeIndex {
         self.edges.iter().map(|(a, b)| dist_point_seg(p, *a, *b)).fold(f64::INFINITY, f64::min)
     }
 
+    /// Wie `clear_of`, prüft aber zuerst die Kante, die beim letzten Punkt im Weg war –
+    /// Nachbarpunkte scheitern fast immer an derselben Kante (viel schneller bei vielen Kanten).
+    fn clear_hint(&self, p: P, d: f64, hint: &mut usize) -> bool {
+        let hits = |i: usize| {
+            let (a, b) = self.edges[i];
+            let (ab, ap) = (b.sub(a), p.sub(a));
+            let l2 = ab.dot(ab);
+            let t = if l2 > 0.0 { (ap.dot(ab) / l2).clamp(0.0, 1.0) } else { 0.0 };
+            let e = ap.sub(ab.mul(t));
+            e.dot(e) < d * d
+        };
+        if self.edges.get(*hint).is_some() && hits(*hint) {
+            return false;
+        }
+        let cell = |v: f64, o: f64| ((v - o) / self.cell).floor() as i64;
+        let (x0, x1) = (cell(p.x - d, self.origin.x), cell(p.x + d, self.origin.x));
+        let (y0, y1) = (cell(p.y - d, self.origin.y), cell(p.y + d, self.origin.y));
+        if (x1 - x0 + 1) * (y1 - y0 + 1) > 40000 {
+            return match (0..self.edges.len()).find(|&i| hits(i)) {
+                Some(i) => {
+                    *hint = i;
+                    false
+                }
+                None => true,
+            };
+        }
+        for gx in x0..=x1 {
+            for gy in y0..=y1 {
+                for &i in self.grid.get(&(gx, gy)).into_iter().flatten() {
+                    if hits(i as usize) {
+                        *hint = i as usize;
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
     /// gerade/ungerade über alle Schleifen -> Punkt liegt im Bereich
     pub fn inside(&self, p: P) -> bool {
         let r = ((p.y - self.origin.y) / self.row_h).floor() as i64;
@@ -426,10 +465,29 @@ fn seg_intersect(p: P, p2: P, q: P, q2: P) -> Option<(f64, f64)> {
 /// d > 0: Bereich schrumpft (Werkzeug innen), d < 0: Bereich wächst (Werkzeug außen).
 /// Ergebnis: Schleifen, Inneres des neuen Bereichs links.
 pub fn offset_region(loops: &[Vec<P>], d: f64, tol: f64) -> Vec<Vec<P>> {
+    let (mut best, mut lost) = offset_try(loops, d, tol);
+    // Sonderfälle (Wände genau 2·d auseinander, Berührungen): mit winzig anderem Abstand noch einmal.
+    // Der Unterschied liegt unter der Bahntoleranz.
+    let limit = (20.0 * tol).max(0.05);
+    for k in [0.05, -0.05, 0.3, -0.3] {
+        if lost <= limit {
+            break;
+        }
+        let (l, v) = offset_try(loops, d + k * tol, tol);
+        if v < lost - 1e-9 {
+            best = l;
+            lost = v;
+        }
+    }
+    best
+}
+
+/// Ein Versuch; dazu die Länge der Bahnstücke, die keine Schleife ergeben haben
+fn offset_try(loops: &[Vec<P>], d: f64, tol: f64) -> (Vec<Vec<P>>, f64) {
     let loops: Vec<Vec<P>> = loops.iter().map(|l| simplify(l, true, 1e-6)).filter(|l| l.len() >= 3).collect();
     let loops = orient_region(&loops);
     if loops.is_empty() || d.abs() < 1e-9 {
-        return loops;
+        return (loops, 0.0);
     }
     let ad = d.abs();
     let sgn = d.signum();
@@ -533,6 +591,7 @@ pub fn offset_region(loops: &[Vec<P>], d: f64, tol: f64) -> Vec<Vec<P>> {
     let index = EdgeIndex::new(&loops, ad.max(0.5));
     let eps = 1e-7 * ad.max(1.0);
     let mut kept: Vec<(P, P)> = Vec::new();
+    let mut hint = usize::MAX;
     for i in 0..nraw {
         let s = raw[i];
         let mut ts = splits[i].clone();
@@ -551,7 +610,7 @@ pub fn offset_region(loops: &[Vec<P>], d: f64, tol: f64) -> Vec<Vec<P>> {
                 // auf den echten Bogen projizieren
                 m = c.add(m.sub(c).norm().mul(ad));
             }
-            if !index.clear_of(m, ad - eps) {
+            if !index.clear_hint(m, ad - eps, &mut hint) {
                 continue;
             }
             let ins = index.inside(m);
@@ -563,71 +622,127 @@ pub fn offset_region(loops: &[Vec<P>], d: f64, tol: f64) -> Vec<Vec<P>> {
     }
 
     // 4) Zu Schleifen verketten
-    chain_segments(&kept, tol)
+    let ok = |a: P, b: P| {
+        let n = (a.dist(b) / tol.max(0.001)).ceil().clamp(1.0, 40.0) as usize;
+        (0..=n).all(|i| {
+            let m = a.lerp(b, i as f64 / n as f64);
+            index.clear_of(m, ad - 2.0 * tol) && index.inside(m) == (d > 0.0)
+        })
+    };
+    let (loops, lost) = chain_segments(&kept, tol, &ok);
+    let loops = loops
         .into_iter()
         .map(|l| simplify(&l, true, tol * 0.2))
         .filter(|l| l.len() >= 3 && area(l).abs() > tol * tol)
-        .collect()
+        .collect();
+    (loops, lost)
 }
 
-/// Verkettet gerichtete Segmente zu geschlossenen Schleifen
-fn chain_segments(segs: &[(P, P)], tol: f64) -> Vec<Vec<P>> {
+/// Verkettet gerichtete Segmente zu geschlossenen Schleifen.
+/// Fehlt durch Rundung ein winziges Stück (Bogensehne trifft fast tangential), bleibt ein Ende ohne
+/// Anfang übrig. Solche Paare werden überbrückt, wenn `ok` die Verbindung erlaubt – sonst ginge die
+/// ganze Bahn verloren.
+fn chain_segments(segs: &[(P, P)], tol: f64, ok: &dyn Fn(P, P) -> bool) -> (Vec<Vec<P>>, f64) {
     let q = (tol * 0.05).max(1e-6);
+    let bridge = (tol * 200.0).clamp(0.1, 1.0);
     let key = |p: P| ((p.x / q).round() as i64, (p.y / q).round() as i64);
-    let mut starts: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
-    for (i, s) in segs.iter().enumerate() {
-        starts.entry(key(s.0)).or_default().push(i);
-    }
-    let mut used = vec![false; segs.len()];
-    let mut loops = Vec::new();
-    let find_next = |p: P, used: &Vec<bool>, starts: &HashMap<(i64, i64), Vec<usize>>| -> Option<usize> {
+    type Map = HashMap<(i64, i64), Vec<usize>>;
+    let near = |p: P, map: &Map, at: &dyn Fn(usize) -> Option<P>| -> Option<usize> {
         let (kx, ky) = key(p);
         let mut best: Option<(usize, f64)> = None;
-        for dx in -1..=1 {
-            for dy in -1..=1 {
-                if let Some(v) = starts.get(&(kx + dx, ky + dy)) {
-                    for &j in v {
-                        if used[j] {
-                            continue;
-                        }
-                        let dd = segs[j].0.dist(p);
-                        if dd < q * 2.0 && best.map_or(true, |b| dd < b.1) {
-                            best = Some((j, dd));
-                        }
+        for dx in -2..=2 {
+            for dy in -2..=2 {
+                for &j in map.get(&(kx + dx, ky + dy)).into_iter().flatten() {
+                    let Some(o) = at(j) else { continue };
+                    let dd = o.dist(p);
+                    if dd < q * 2.0 && best.map_or(true, |b| dd < b.1) {
+                        best = Some((j, dd));
                     }
                 }
             }
         }
         best.map(|b| b.0)
     };
+    let mut segs: Vec<(P, P)> = segs.to_vec();
+    let mut starts: Map = HashMap::new();
+    let mut ends: Map = HashMap::new();
+    for (i, s) in segs.iter().enumerate() {
+        starts.entry(key(s.0)).or_default().push(i);
+        ends.entry(key(s.1)).or_default().push(i);
+    }
+    // lose Enden und Anfänge paaren, kürzeste Lücke zuerst
+    let loose_e: Vec<P> = segs.iter().map(|s| s.1).filter(|p| near(*p, &starts, &|j| Some(segs[j].0)).is_none()).collect();
+    let mut loose_s: Vec<P> = segs.iter().map(|s| s.0).filter(|p| near(*p, &ends, &|j| Some(segs[j].1)).is_none()).collect();
+    loose_s.sort_by(|a, b| a.x.total_cmp(&b.x));
+    let mut pairs: Vec<(f64, usize, usize)> = Vec::new();
+    for (i, e) in loose_e.iter().enumerate() {
+        let from = loose_s.partition_point(|s| s.x < e.x - bridge);
+        for (j, s) in loose_s.iter().enumerate().skip(from).take_while(|(_, s)| s.x <= e.x + bridge) {
+            let dd = s.dist(*e);
+            if dd < bridge {
+                pairs.push((dd, i, j));
+            }
+        }
+    }
+    pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let (mut ue, mut us) = (vec![false; loose_e.len()], vec![false; loose_s.len()]);
+    for (_, i, j) in pairs {
+        if !ue[i] && !us[j] && ok(loose_e[i], loose_s[j]) {
+            ue[i] = true;
+            us[j] = true;
+            starts.entry(key(loose_e[i])).or_default().push(segs.len());
+            segs.push((loose_e[i], loose_s[j]));
+        }
+    }
+    let mut used = vec![false; segs.len()];
+    let mut loops = Vec::new();
     for i in 0..segs.len() {
         if used[i] {
             continue;
         }
         used[i] = true;
-        let start = segs[i].0;
         let mut pts = vec![segs[i].0];
+        // Punkte des laufenden Zugs, um auch mitten im Zug zu schließen (Anfang war nur ein Stummel)
+        let mut seen: Map = HashMap::new();
+        seen.entry(key(pts[0])).or_default().push(0);
         let mut cur = segs[i].1;
-        let mut closed = false;
-        for _ in 0..segs.len() {
-            if cur.dist(start) < q * 2.0 {
-                closed = true;
-                break;
-            }
-            match find_next(cur, &used, &starts) {
-                Some(j) => {
-                    used[j] = true;
-                    pts.push(segs[j].0);
-                    cur = segs[j].1;
+        loop {
+            if let Some(k) = near(cur, &seen, &|j| pts.get(j).copied()) {
+                let l = pts.split_off(k);
+                cur = l[0];
+                for p in &l {
+                    if let Some(v) = seen.get_mut(&key(*p)) {
+                        v.retain(|&j| j < k);
+                    }
                 }
-                None => break,
+                if l.len() >= 3 {
+                    loops.push(l);
+                }
+                if k == 0 {
+                    break;
+                }
             }
-        }
-        if closed && pts.len() >= 3 {
-            loops.push(pts);
+            let free = |p: P| near(p, &starts, &|j| (!used[j]).then(|| segs[j].0));
+            let mut next = free(cur);
+            // Sackgasse (überstehendes Stückchen): zurück bis zur letzten Abzweigung
+            while next.is_none() {
+                let Some(p) = pts.pop() else { break };
+                if let Some(v) = seen.get_mut(&key(p)) {
+                    v.retain(|&j| j < pts.len());
+                }
+                next = free(p);
+            }
+            let Some(j) = next else { break };
+            used[j] = true;
+            seen.entry(key(segs[j].0)).or_default().push(pts.len());
+            pts.push(segs[j].0);
+            cur = segs[j].1;
         }
     }
-    loops
+    // was in keiner Schleife gelandet ist
+    let len = |l: &Vec<P>| (0..l.len()).map(|k| l[k].dist(l[(k + 1) % l.len()])).sum::<f64>();
+    let lost = segs.iter().map(|s| s.0.dist(s.1)).sum::<f64>() - loops.iter().map(len).sum::<f64>();
+    (loops, lost)
 }
 
 /// Dreht eine geschlossene Schleife so, dass sie beim Punkt startet, der `p` am nächsten liegt

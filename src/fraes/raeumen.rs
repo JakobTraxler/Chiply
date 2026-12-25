@@ -864,7 +864,8 @@ pub fn nachraeumen(seq: &mut Vec<Cut>, bb: BBox, r: f64, sp: f64, loops: &dyn Fn
         frei.stamp_path(&c.closed_pts());
     }
     let eps = ((0.01 * r * r / (frei.h * frei.h)) as usize).max(4);
-    for part in [2.0, 4.0] {
+    // letzter Durchgang nimmt auch einzelne stehen gebliebene Spitzen mit
+    for (part, eps) in [(2.0, eps), (4.0, 0)] {
         let sp = sp / part;
         for k in 0..3000 {
             let lev = loops(k as f64 * sp);

@@ -2,6 +2,12 @@
 
 Der Abschnitt zur aktuellen Version erscheint auf GitHub und in Chiply unter „Was ist neu?“.
 
+## 0.8.1
+
+- **Wichtig – fehlende Fräsbahnen:** Bei manchen Abständen ging in Taschen und Konturen eine ganze Bahn verloren und es blieb Material stehen. Behoben, beim Drehen vorsorglich ebenfalls.
+- Sehr feine Konturen (tausende Punkte) werden vollständig gerechnet.
+- Wirbelfräsen nimmt auch einzelne stehen gebliebene Spitzen mit.
+
 ## 0.8.0 (25.12.2026)
 
 - **Installer:** Chiply wird jetzt mit `Chiply-Setup.exe` installiert, mit Symbol im Startmenü und auf Wunsch am Desktop. Administratorrechte sind nicht nötig.

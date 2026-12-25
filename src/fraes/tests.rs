@@ -2180,3 +2180,34 @@ fn stress_broken_dxf() {
     let prog = generate(&p);
     assert!(gcode::parse(&gcode::write(&prog.moves, &p.settings, "x").files[0].1).errors.is_empty());
 }
+
+/// Versatzbahnen dürfen bei keinem Abstand verschwinden: Die Fläche schrumpft stetig.
+/// (Vor 0.8.1 fiel in schmalen Bereichen, z. B. bei 2,878 mm, die ganze Hauptbahn weg.)
+#[test]
+fn offsets_never_lose_a_loop() {
+    let ring: Vec<Vec<P>> = [circ(0.0, 0.0, 200.0), circ(0.5, 0.4, 186.0)]
+        .into_iter()
+        .chain((0..20).map(|k| {
+            let a = k as f64 * std::f64::consts::TAU / 20.0;
+            circ(96.5 * a.cos(), 96.5 * a.sin(), 0.8 + 0.03 * k as f64)
+        }))
+        .map(|c| c.pts)
+        .collect();
+    let nasty: Vec<Vec<P>> = nasty_shape(0.0, 0.0).into_iter().map(|c| c.pts).collect();
+    let sum = |r: &[Vec<P>]| r.iter().map(|l| area(l)).sum::<f64>();
+    let per = |r: &[Vec<P>]| r.iter().flat_map(|l| (0..l.len()).map(move |i| l[i].dist(l[(i + 1) % l.len()]))).sum::<f64>();
+    for (name, region, n) in [("nasty", nasty, 1500), ("ring", ring, 300)] {
+        for sgn in [1.0, -1.0] {
+            let step = 6.0 / n as f64;
+            let mut last = offset_region(&region, sgn * 0.2, 0.005);
+            for i in 1..n {
+                let d = 0.2 + i as f64 * step;
+                let r = offset_region(&region, sgn * d, 0.005);
+                // dA/dd = Umfang
+                let (da, want) = ((sum(&last) - sum(&r)) * sgn, step * per(&last).max(per(&r)));
+                assert!(da > -0.3 && da < want * 1.3 + 0.8, "{name} Abstand {}: Fläche springt um {da:.2} (höchstens {want:.2})", sgn * d);
+                last = r;
+            }
+        }
+    }
+}
