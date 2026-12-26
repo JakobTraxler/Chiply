@@ -2163,3 +2163,20 @@ fn auto_lathe_program_is_clean() {
         assert!(e.rest <= rest, "{datei}: {} mm² bleiben stehen", e.rest);
     }
 }
+
+/// Rotationsflächen mit einem Kreisbogen als Erzeugende (bauchige Bohrung): Profil geschlossen, Volumen stimmt
+#[test]
+fn step_revolved_arc_closes_the_profile() {
+    let mut dateien = vec!["Testdateien/test_dreh_bauchige_bohrung.step".to_string()];
+    dateien.extend(std::env::var("DREHSTEP"));
+    for d in dateien {
+        let t = std::fs::read_to_string(&d).unwrap();
+        let r = crate::step::import_step(&t).unwrap();
+        assert_eq!(r.ignored_faces, 0, "{d}");
+        // Guldin: Volumen des Profils um die Achse
+        let v: f64 = r.profile.loops.iter().map(|l| (0..l.len()).map(|i| (l[i], l[(i + 1) % l.len()])).map(|(p, q)| (q.x - p.x) * (p.y * p.y + p.y * q.y + q.y * q.y) / 3.0).sum::<f64>()).sum::<f64>().abs() * std::f64::consts::PI;
+        let k = crate::step::koerper::lies_step(&t).unwrap().volumen().abs();
+        println!("== {d}: Profil {v:.0} mm³, Körper {k:.0} mm³");
+        assert!((v / k - 1.0).abs() < 0.004, "{d}: {v} gegen {k}");
+    }
+}

@@ -250,6 +250,10 @@ pub struct App {
     mode: Mode,
     tab: RightTab,
     prog_key: String,
+    /// 3D-Bahnen werden im Hintergrund gerechnet: Schlüssel, Ergebnis, Beginn
+    rechnet: Option<(String, std::sync::mpsc::Receiver<ProgCache>, Instant)>,
+    /// Simulation öffnen, sobald das Programm fertig gerechnet ist
+    sim_dann: bool,
     prog: Option<ProgCache>,
     dialog: Option<Dialog>,
     status: String,
@@ -389,6 +393,8 @@ impl App {
             mode: Mode::Cam,
             tab: RightTab::Bearbeitung,
             prog_key: String::new(),
+            rechnet: None,
+            sim_dann: false,
             prog: None,
             dialog: None,
             est_info: None,
@@ -497,6 +503,9 @@ impl App {
                     "sim" => app.sim_on = true,
                     x if x.starts_with("t=") => {
                         app.refresh_program();
+                        while let Some(r) = app.rechnet.take() {
+                            app.prog = r.1.recv().ok(); // nur für Bildschirmfotos
+                        }
                         app.build_sim();
                         if let (Ok(f), Some(s)) = (x[2..].parse::<f64>(), app.sim.as_mut()) {
                             s.t = s.total * f;
@@ -595,15 +604,29 @@ impl App {
                 let n = self.project.ops.len();
                 self.status = format!("G-Code automatisch: {} Bearbeitungen angelegt", n);
                 let min = e.minuten;
-                self.auto_bericht = Some((format!("{} Bearbeitungen · {} {} · rund {}:{:02} min", n, e.werkzeuge + 1, if e.werkzeuge == 0 { "Werkzeug" } else { "Werkzeugeinsätze" }, min as i64, ((min - min.floor()) * 60.0) as i64), e.hinweise));
+                self.auto_bericht = Some((format!("{} Bearbeitungen · {} {} · rund {}:{:02} min", n, e.werkzeuge, if e.werkzeuge == 1 { "Werkzeug" } else { "Werkzeugeinsätze" }, min as i64, ((min - min.floor()) * 60.0) as i64), e.hinweise));
             }
-            Ergebnis::Nehmen(d) => {
+            Ergebnis::Nehmen(d, netz) => {
                 let p = t.pfad.clone();
                 let teil = self.teil3d.take();
                 match dxf::parse_dxf(&d, 0.002) {
                     Ok(raw) => {
                         let allein = !self.lade.dazu;
+                        let vorher = if allein { 0 } else { self.project.contours.len() };
                         self.aufnehmen(raw, &p);
+                        if let Some((netz, lo)) = netz {
+                            // Netz an die Umrisse hängen, passend zur Lage der neuen Konturen
+                            let mut bb = BBox::empty();
+                            for q in self.project.contours.iter().skip(vorher).flat_map(|c| c.pts.iter()) {
+                                bb.add(*q);
+                            }
+                            if bb.is_valid() {
+                                let lage = anordnen::Abb::schieben(P::new(bb.min.x - lo[0], bb.min.y - lo[1]));
+                                for c in self.project.contours.iter_mut().skip(vorher).filter(|c| c.closed && c.depth == 0) {
+                                    c.relief = Some(super::relief::Relief { netz, lage, z0: 0.0, grenze: false });
+                                }
+                            }
+                        }
                         if allein {
                             self.modell = teil;
                         }
@@ -661,8 +684,12 @@ impl App {
         let (sim, zu) = crate::uikit::auto_bericht(ctx, "auto_bericht", kopf, "Das Programm wurde simuliert und mit den Vorgaben verglichen.", hin, "Spannpratzen und Schraubstock kennt Chiply nicht. Vor dem Start immer die Simulation ansehen.");
         if sim {
             self.refresh_program();
-            self.build_sim();
-            self.sim_on = true;
+            if self.rechnet.is_some() {
+                self.sim_dann = true;
+            } else {
+                self.build_sim();
+                self.sim_on = true;
+            }
         }
         if zu {
             self.auto_bericht = None;
@@ -689,7 +716,7 @@ impl App {
             d = d.set_directory(dir);
         }
         if let Some(p) = d.save_file() {
-            match serde_json::to_string(&self.project) {
+            match super::relief::projekt_text(&self.project) {
                 Ok(s) => match std::fs::write(&p, s) {
                     Ok(_) => self.status = format!("Projekt gespeichert: {}", p.display()),
                     Err(e) => self.status = format!("Fehler beim Speichern: {}", e),
@@ -729,13 +756,14 @@ impl App {
         {
             match std::fs::read_to_string(&p).map_err(|e| e.to_string()).and_then(|s| serde_json::from_str::<Project>(&s).map_err(|e| e.to_string())) {
                 Ok(mut pr) => {
+                    let fehlt = super::relief::netze_laden(&mut pr);
                     analyze_nesting(&mut pr.contours);
                     fix_islands(&mut pr);
                     self.project = pr;
                     self.sel.clear();
                     self.sel_op = None;
                     self.view.fitted = false;
-                    self.status = format!("Projekt geladen: {}", p.display());
+                    self.status = format!("Projekt geladen: {}{}", p.display(), if fehlt > 0 { " · 3D-Fläche unlesbar, das Teil bitte neu laden" } else { "" });
                     self.merge_tool_library();
                     self.last_dir = p.parent().map(|x| x.to_path_buf());
                 }
@@ -745,37 +773,75 @@ impl App {
     }
 
     fn refresh_program(&mut self) {
-        let key = serde_json::to_string(&(&self.project.ops, &self.project.tools, &self.project.settings, self.project.contours.len(), &self.area))
-            .unwrap_or_default();
-        if key == self.prog_key {
+        // fertig gerechnetes Programm abholen
+        if let Some((key, rx, _)) = &self.rechnet {
+            match rx.try_recv() {
+                Ok(p) => {
+                    if *key == self.prog_key {
+                        self.prog = Some(p);
+                        self.sim = None;
+                        // Vorschau und Bahnen im Raum gehören noch zum alten Programm
+                        (self.preview_hm, self.bahn3, self.path_mesh) = (None, None, None);
+                    }
+                    self.rechnet = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.rechnet = None;
+                    self.status = "Fehler: Die 3D-Bahnen ließen sich nicht berechnen.".into();
+                }
+            }
+        }
+        let key = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            for c in &self.project.contours {
+                c.pts.iter().for_each(|q| (q.x.to_bits(), q.y.to_bits()).hash(&mut h));
+                c.relief.as_ref().map(|r| (r.netz, r.lage.t.x.to_bits(), r.lage.t.y.to_bits(), r.lage.m.map(f64::to_bits))).hash(&mut h);
+            }
+            serde_json::to_string(&(&self.project.ops, &self.project.tools, &self.project.settings, self.project.contours.len(), h.finish(), &self.area)).unwrap_or_default()
+        };
+        if key == self.prog_key || self.rechnet.is_some() {
             return;
         }
-        self.prog_key = key;
+        let gleich = self.prog.is_some() && self.project.ops.iter().any(|o| o.enabled && o.kind.ist_3d());
+        self.prog_key = key.clone();
         self.sim = None;
-        let prog = cam::generate(&self.project);
-        let (segs, t, _) = cam::preview(&prog.moves, P3::new(0.0, 0.0, self.project.settings.safe_z));
-        let mut bb = BBox::empty();
-        for s in &segs {
-            bb.add(s.a.xy());
-            bb.add(s.b.xy());
+        if !self.project.ops.iter().any(|o| o.enabled && o.kind.ist_3d()) {
+            self.prog = Some(programm(&self.project, &self.area));
+            return;
         }
-        let (timed, total) = cam::timed(&prog.moves, P3::new(0.0, 0.0, self.project.settings.safe_z), self.project.settings.rapid_feed);
-        let rapid_time: f64 = segs.iter().filter(|s| s.rapid).map(|s| s.a.dist(s.b)).sum::<f64>() / self.project.settings.rapid_feed.max(1.0);
-        let mut warnings = prog.warnings;
-        warnings.extend(cam::check_area(&segs, &self.project, &self.area));
-        let bahn = super::bahn::Bahn::new(&self.project, &segs);
-        self.prog = Some(ProgCache {
-            bahn,
-            flach: Flach::new(&timed),
-            segs: std::sync::Arc::new(timed),
-            total,
-            moves: prog.moves,
-            stege: prog.stege,
-            teile: prog.teile,
-            time_min: t + rapid_time,
-            warnings,
-            errors: prog.errors,
-            bbox: bb,
+        // 3D-Bahnen dauern länger: im Hintergrund, bis dahin bleibt das alte Bild stehen
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (p, a) = (self.project.clone(), self.area.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(programm(&p, &a));
+        });
+        // schon einmal gerechnete Bahnen sind sofort da
+        match rx.recv_timeout(std::time::Duration::from_millis(60)) {
+            Ok(p) => self.prog = Some(p),
+            Err(_) => {
+                if !gleich {
+                    self.prog = None;
+                }
+                self.rechnet = Some((key, rx, Instant::now()));
+            }
+        }
+    }
+
+    /// Hinweis im Bild, solange die 3D-Bahnen gerechnet werden
+    fn rechnet_anzeige(&self, ctx: &egui::Context, rect: Rect) {
+        let Some((_, _, t0)) = &self.rechnet else { return };
+        if t0.elapsed().as_secs_f64() < 0.3 {
+            return;
+        }
+        egui::Area::new(egui::Id::new("rechnet3d")).order(egui::Order::Foreground).pivot(egui::Align2::CENTER_TOP).fixed_pos(rect.center_top() + Vec2::new(0.0, 14.0)).interactable(false).show(ctx, |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(RichText::new(format!("3D-Bahnen werden gerechnet … {:.0} s", t0.elapsed().as_secs_f64())).size(14.0));
+                });
+            });
         });
     }
 
@@ -793,7 +859,18 @@ impl App {
         Some(gcode::write(&mv, &s, &title).files)
     }
 
+    /// Programm noch in Arbeit? Dann gibt es weder G-Code noch Simulation.
+    fn noch_am_rechnen(&mut self) -> bool {
+        if self.rechnet.is_some() {
+            self.status = "Die 3D-Bahnen werden noch gerechnet – gleich noch einmal versuchen.".into();
+        }
+        self.rechnet.is_some()
+    }
+
     fn export_gcode(&mut self) {
+        if self.noch_am_rechnen() {
+            return;
+        }
         if let Some(p) = &self.prog {
             if !p.errors.is_empty() {
                 self.status = "Programm hat Fehler – bitte zuerst beheben (siehe links unten).".into();
@@ -834,6 +911,9 @@ impl App {
     /// „Mit Estlcam CNC fräsen“: Programm im Estlcam-Format speichern und in der Estlcam-Steuerung öffnen.
     /// Es fährt nichts von selbst los – Nullpunkt und Start bleiben in Estlcam.
     fn mill_with_estlcam(&mut self, ctx: &egui::Context) {
+        if self.noch_am_rechnen() {
+            return;
+        }
         let Some(p) = &self.prog else {
             self.status = "Noch keine Bearbeitung angelegt.".into();
             return;
@@ -943,6 +1023,9 @@ impl App {
     }
 
     fn send_to_machine(&mut self) {
+        if self.noch_am_rechnen() {
+            return;
+        }
         if let Some(p) = &self.prog {
             if !p.errors.is_empty() {
                 self.status = "Programm hat Fehler – bitte zuerst beheben.".into();
@@ -997,6 +1080,12 @@ impl App {
                 }
             }
             op.name = format!("{} {}", kind.label(), op.thread.standard);
+        }
+        if kind.ist_3d() {
+            match super::relief::tiefe(&self.project, contours[0]) {
+                Some(t) => op.depth = ((t + op.z_top) * 1000.0).round() / 1000.0,
+                None => self.status = "3D-Fräsen braucht ein 3D-Teil: STEP oder STL laden, in die Zeichnung übernehmen und den Umriss anklicken.".into(),
+            }
         }
         // Außenkonturen bleiben am Schluss, damit das Teil bis dahin fest ist
         let mut at = self.project.ops.len();
@@ -2695,7 +2784,7 @@ impl App {
             return None;
         }
         let name = format!("{}.fcam", if self.project.source_name.is_empty() { "fraesteil" } else { &self.project.source_name });
-        serde_json::to_string(&self.project).ok().map(|s| (name, s.into_bytes(), None))
+        super::relief::projekt_text(&self.project).ok().map(|s| (name, s.into_bytes(), None))
     }
 
     pub fn tool_library(&mut self, ui: &mut egui::Ui) {
@@ -3495,7 +3584,16 @@ impl eframe::App for App {
             }
         }
         self.track_changes(ctx);
-        self.refresh_program();
+        // beim Ziehen von Konturen erst nach dem Loslassen neu rechnen
+        if self.mu.grab.is_none() {
+            self.refresh_program();
+        }
+        if self.rechnet.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(80));
+        } else if std::mem::take(&mut self.sim_dann) {
+            self.build_sim();
+            self.sim_on = true;
+        }
         let st = self.sender.snapshot();
 
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
@@ -3577,8 +3675,12 @@ impl eframe::App for App {
                 if crate::uikit::tbtn(ui, crate::icons::Icon::Play, "Simulation", sim, true).on_hover_text("Programm abspielen und Materialabtrag ansehen").clicked() {
                     self.mode = Mode::Cam;
                     if !self.sim_on {
-                        self.sim_on = true;
-                        self.build_sim();
+                        if self.rechnet.is_some() {
+                            self.sim_dann = true;
+                        } else {
+                            self.sim_on = true;
+                            self.build_sim();
+                        }
                     }
                 }
                 if crate::uikit::tbtn(ui, crate::icons::Icon::Control, "Steuerung", self.mode == Mode::Maschine, true).on_hover_text("Eingebauter grblHAL-Sender: verbinden, nullen, verfahren, Programm abfahren").clicked() {
@@ -3741,7 +3843,7 @@ impl eframe::App for App {
                         ui.horizontal(|ui| {
                             if ui.button("Einfügen").clicked() {
                                 let c = P::new(*x, *y);
-                                add = Some(Contour { pts: circle_points(c, *d / 2.0, 0.002), closed: true, circle: Some((c, *d / 2.0)), depth: 0, parent: None, from_sketch: false, group: 0 });
+                                add = Some(Contour { pts: circle_points(c, *d / 2.0, 0.002), closed: true, circle: Some((c, *d / 2.0)), depth: 0, parent: None, from_sketch: false, group: 0, relief: None });
                             }
                             if ui.button("Schließen").clicked() {
                                 close = true;
@@ -3766,6 +3868,7 @@ impl eframe::App for App {
                                     depth: 0,
                                     parent: None,
                                     from_sketch: false,
+                                    relief: None,
                                     group: 0,
                                 });
                             }
@@ -3814,6 +3917,24 @@ GEWINDE: Kreis der Bohrung (bzw. des Zapfens) wählen, dann „Gewinde innen/au�
 MASCHINE: grblHAL-Controller per USB verbinden. Nullpunkt setzen (X0/Y0/Z0), Programm starten. Bei M6 hält das Programm an, damit du das Werkzeug wechseln und Z neu nullen kannst.";
 
 
+/// Programm erzeugen und alles vorbereiten, was Anzeige und Simulation davon brauchen
+fn programm(project: &Project, area: &WorkArea) -> ProgCache {
+    let start = P3::new(0.0, 0.0, project.settings.safe_z);
+    let prog = cam::generate(project);
+    let (segs, t, _) = cam::preview(&prog.moves, start);
+    let mut bb = BBox::empty();
+    for s in &segs {
+        bb.add(s.a.xy());
+        bb.add(s.b.xy());
+    }
+    let (timed, total) = cam::timed(&prog.moves, start, project.settings.rapid_feed);
+    let rapid_time: f64 = segs.iter().filter(|s| s.rapid).map(|s| s.a.dist(s.b)).sum::<f64>() / project.settings.rapid_feed.max(1.0);
+    let mut warnings = prog.warnings;
+    warnings.extend(cam::check_area(&segs, project, area));
+    let bahn = super::bahn::Bahn::new(project, &segs);
+    ProgCache { bahn, flach: Flach::new(&timed), segs: std::sync::Arc::new(timed), total, moves: prog.moves, stege: prog.stege, teile: prog.teile, time_min: t + rapid_time, warnings, errors: prog.errors, bbox: bb }
+}
+
 fn op_icon(k: OpKind) -> Icon {
     match k {
         OpKind::KonturAussen => Icon::MillOut,
@@ -3826,6 +3947,8 @@ fn op_icon(k: OpKind) -> Icon {
         OpKind::Kreistasche => Icon::CirclePocket,
         OpKind::Fase => Icon::Chamfer,
         OpKind::VCarve => Icon::VCarve,
+        OpKind::Schruppen3d => Icon::Rough3d,
+        OpKind::Schlichten3d => Icon::Fine3d,
     }
 }
 
@@ -3841,6 +3964,8 @@ fn short_label(k: OpKind) -> &'static str {
         OpKind::Kreistasche => "Kreistasche",
         OpKind::Fase => "Fase",
         OpKind::VCarve => "V-Carving",
+        OpKind::Schruppen3d => "3D Schruppen",
+        OpKind::Schlichten3d => "3D Schlichten",
     }
 }
 

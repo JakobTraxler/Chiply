@@ -17,6 +17,8 @@ pub mod platte;
 #[cfg(not(test))]
 pub mod netz;
 pub mod raeumen;
+pub mod relief;
+pub mod material;
 pub mod schrift;
 pub mod sender;
 pub mod svg;

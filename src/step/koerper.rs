@@ -246,13 +246,31 @@ impl Form {
             Form::Dreh(_, p) => [w(p.iter().map(|q| q[0]).fold(1.0, f64::max)), 1.0],
             Form::Schub(..) => [1.0, 0.0],
             Form::Spline(b) => {
-                let f = |n: usize, d: usize, (a, e): (f64, f64)| (e - a) / (((n - d) * 6).clamp(8, 60) as f64);
-                [f(b.ctrl.len(), b.ud, b.urange()), f(b.ctrl[0].len(), b.vd, b.vrange())]
+                // so viele Stücke, dass die Sehnen höchstens 0,03 mm neben der Fläche liegen
+                let ((u0, u1), (v0, v1)) = (b.urange(), b.vrange());
+                let stuecke = |quer: bool, n0: usize| -> usize {
+                    let at = |t: f64, q: f64| if quer { b.eval(u0 + (u1 - u0) * q, v0 + (v1 - v0) * t) } else { b.eval(u0 + (u1 - u0) * t, v0 + (v1 - v0) * q) };
+                    let mut n = n0.clamp(1, 16);
+                    while n < 160 {
+                        let gut = [0.02, 0.35, 0.65, 0.98].iter().all(|&q| {
+                            (0..n).all(|i| {
+                                let (x, y) = (at(i as f64 / n as f64, q), at((i + 1) as f64 / n as f64, q));
+                                [0.25, 0.5, 0.75].iter().all(|&f| at((i as f64 + f) / n as f64, q).sub(x.add(y.sub(x).mul(f))).len() < 0.03 + 0.04 * x.sub(y).len().min(0.5))
+                            })
+                        });
+                        if gut {
+                            break;
+                        }
+                        n = (n * 3).div_ceil(2);
+                    }
+                    n
+                };
+                [(u1 - u0) / stuecke(false, b.ctrl.len() - b.ud) as f64, (v1 - v0) / stuecke(true, b.ctrl[0].len() - b.vd) as f64]
             }
         }
     }
-    fn normal(&self, u: f64, w: f64) -> V3 {
-        let s = self.step();
+    /// `s` = Schrittweite aus `step`
+    fn normal(&self, u: f64, w: f64, s: [f64; 2]) -> V3 {
         let (hu, hv) = (s[0].max(1e-6) * 1e-3, if s[1] > 0.0 { s[1] * 1e-3 } else { 1e-3 });
         let d = |w: f64| self.at(u + hu, w).sub(self.at(u - hu, w)).cross(self.at(u, w + hv).sub(self.at(u, w - hv)));
         let n = d(w);
@@ -263,6 +281,41 @@ impl Form {
         let (x, y) = (d(w + 20.0 * hv), d(w - 20.0 * hv));
         if x.len() > y.len() { x } else { y }.norm()
     }
+}
+
+/// Punkte weglassen, die weniger als `tol` neben der Verbindung ihrer Nachbarn liegen
+fn duenn(p: Vec<V3>, tol: f64) -> Vec<V3> {
+    if p.len() < 4 {
+        return p;
+    }
+    let mut da = vec![false; p.len()];
+    // geschlossene Kurven haben keine Sehne: an der Mitte teilen
+    let mitte = p.len() / 2;
+    for k in [0, mitte, p.len() - 1] {
+        da[k] = true;
+    }
+    let mut st = vec![(0, mitte), (mitte, p.len() - 1)];
+    while let Some((i, j)) = st.pop() {
+        if j < i + 2 {
+            continue;
+        }
+        let d = p[j].sub(p[i]);
+        let l2 = d.dot(d).max(1e-18);
+        let mut best = (0.0, i);
+        for (k, q) in p.iter().enumerate().take(j).skip(i + 1) {
+            let e = q.sub(p[i]);
+            let x = e.sub(d.mul((e.dot(d) / l2).clamp(0.0, 1.0))).len();
+            if x > best.0 {
+                best = (x, k);
+            }
+        }
+        if best.0 > tol {
+            da[best.1] = true;
+            st.push((i, best.1));
+            st.push((best.1, j));
+        }
+    }
+    p.into_iter().zip(da).filter(|x| x.1).map(|x| x.0).collect()
 }
 
 fn poly_area(r: &[[f64; 2]]) -> f64 {
@@ -398,36 +451,106 @@ fn netz(f: &Form, rings: &[Vec<[f64; 2]>], sense: bool) -> Vec<([A3; 3], [A3; 3]
     us.dedup_by(|x, y| (*x - *y).abs() < 1e-9 * (1.0 + hi - lo));
     let edges: Vec<([f64; 2], [f64; 2])> = rings.iter().flat_map(|r| (0..r.len()).map(move |i| (r[i], r[(i + 1) % r.len()]))).map(|(p, q)| if p[0] <= q[0] { (p, q) } else { (q, p) }).collect();
     let mut out = Vec::new();
-    let mut tri = |q: [[f64; 2]; 3]| {
-        let p = q.map(|q| f.at(q[0], q[1]));
+    // Ecken mit fertiger Lage: Punkte am Rand eines großen Feldes liegen auf dessen Kante, damit keine Ritzen entstehen
+    type Ecke = ([f64; 2], V3);
+    let mut tri = |q: [Ecke; 3]| {
+        let p = q.map(|q| q.1);
+        let q = q.map(|q| q.0);
         if p[1].sub(p[0]).cross(p[2].sub(p[0])).len() < 1e-12 {
             return;
         }
         // Normalen etwas im Inneren nehmen (Pole, Knicke)
         let m = [(q[0][0] + q[1][0] + q[2][0]) / 3.0, (q[0][1] + q[1][1] + q[2][1]) / 3.0];
-        let n = q.map(|q| f.normal(q[0] + (m[0] - q[0]) * 0.02, q[1] + (m[1] - q[1]) * 0.02));
+        let n = q.map(|q| f.normal(q[0] + (m[0] - q[0]) * 0.02, q[1] + (m[1] - q[1]) * 0.02, st));
         out.push(if sense { (p.map(a), n.map(a)) } else { ([a(p[0]), a(p[2]), a(p[1])], [n[0], n[2], n[1]].map(|n| a(n.mul(-1.0)))) });
     };
+    let auf = |u: f64, w: f64| -> Ecke { ([u, w], f.at(u, w)) };
+    // Spalten zwischen zwei Randpunkten: je Paar unterer und oberer Rand (links, rechts)
+    let mut links: Vec<usize> = (0..edges.len()).collect();
+    links.sort_by(|a, b| edges[*a].0[0].total_cmp(&edges[*b].0[0]));
+    let mut offen: Vec<usize> = Vec::new();
+    let mut naechste = 0;
+    struct Spalte {
+        u: [f64; 2],
+        paare: Vec<[[f64; 2]; 2]>,
+    }
+    let mut spalten: Vec<Spalte> = Vec::with_capacity(us.len());
     for w in us.windows(2) {
         let um = 0.5 * (w[0] + w[1]);
-        let mut cr: Vec<(f64, f64, f64)> = edges
+        while naechste < links.len() && edges[links[naechste]].0[0] < um {
+            offen.push(links[naechste]);
+            naechste += 1;
+        }
+        offen.retain(|&k| edges[k].1[0] > um);
+        let mut cr: Vec<(f64, f64, f64)> = offen
             .iter()
-            .filter(|(p, q)| p[0] < um && q[0] > um)
-            .map(|(p, q)| {
+            .map(|&k| {
+                let (p, q) = edges[k];
                 let g = |u: f64| p[1] + (q[1] - p[1]) * (u - p[0]) / (q[0] - p[0]);
                 (g(um), g(w[0]), g(w[1]))
             })
             .collect();
         cr.sort_by(|x, y| x.0.total_cmp(&y.0));
-        for c in cr.chunks_exact(2) {
-            let n = if st[1] > 0.0 { (((c[1].0 - c[0].0) / st[1]).ceil() as usize).clamp(1, 400) } else { 1 };
-            for k in 0..n {
-                let g = |k: usize, l: f64, h: f64| l + (h - l) * k as f64 / n as f64;
-                let (p, q, r, s) = ([w[0], g(k, c[0].1, c[1].1)], [w[1], g(k, c[0].2, c[1].2)], [w[1], g(k + 1, c[0].2, c[1].2)], [w[0], g(k + 1, c[0].1, c[1].1)]);
+        spalten.push(Spalte { u: [w[0], w[1]], paare: cr.chunks_exact(2).map(|c| [[c[0].1, c[0].2], [c[1].1, c[1].2]]).collect() });
+    }
+    let stueck = |w: [f64; 2], lo: [f64; 2], hi: [f64; 2], tri: &mut dyn FnMut([Ecke; 3]), kante: Option<(bool, &dyn Fn(f64) -> V3)>| {
+        // Viereck einer Spalte, in v geteilt; `kante`: unterer (false) oder oberer Rand liegt auf einem großen Feld
+        let d = 0.5 * (hi[0] - lo[0] + hi[1] - lo[1]);
+        let n = if st[1] > 0.0 { ((d / st[1]).ceil() as usize).clamp(1, 400) } else { 1 };
+        let e = |k: usize, s: usize| -> Ecke {
+            let q = [w[s], lo[s] + (hi[s] - lo[s]) * k as f64 / n as f64];
+            match kante {
+                Some((oben, g)) if k == if oben { n } else { 0 } => (q, g(w[s])),
+                _ => auf(q[0], q[1]),
+            }
+        };
+        for k in 0..n {
+            let (p, q, r, s) = (e(k, 0), e(k, 1), e(k + 1, 1), e(k + 1, 0));
+            tri([p, q, r]);
+            tri([p, r, s]);
+        }
+    };
+    let mut i = 0;
+    while i < spalten.len() {
+        // Spalten derselben Masche mit gleich vielen Abschnitten gehören zusammen
+        let masche = |s: &Spalte| (0.5 * (s.u[0] + s.u[1]) / st[0]).floor();
+        let (m0, n0) = (masche(&spalten[i]), spalten[i].paare.len());
+        let mut j = i + 1;
+        while j < spalten.len() && masche(&spalten[j]) == m0 && spalten[j].paare.len() == n0 {
+            j += 1;
+        }
+        let gr = &spalten[i..j];
+        let (ua, ub) = (gr[0].u[0], gr[gr.len() - 1].u[1]);
+        for k in 0..n0 {
+            // Bereich in v, den alle Spalten ganz überdecken
+            let lo = gr.iter().map(|s| s.paare[k][0][0].max(s.paare[k][0][1])).fold(f64::NEG_INFINITY, f64::max);
+            let hi = gr.iter().map(|s| s.paare[k][1][0].min(s.paare[k][1][1])).fold(f64::INFINITY, f64::min);
+            let (a0, b0) = if st[1] > 0.0 { ((lo / st[1]).ceil(), (hi / st[1]).floor()) } else { (0.0, 0.0) };
+            if gr.len() < 2 || b0 <= a0 || b0 - a0 > 4000.0 {
+                for s in gr {
+                    stueck(s.u, s.paare[k][0], s.paare[k][1], &mut tri, None);
+                }
+                continue;
+            }
+            for c in a0 as i64..b0 as i64 {
+                let (v0, v1) = (c as f64 * st[1], (c + 1) as f64 * st[1]);
+                let (p, q, r, s) = (auf(ua, v0), auf(ub, v0), auf(ub, v1), auf(ua, v1));
                 tri([p, q, r]);
                 tri([p, r, s]);
             }
+            for (v, oben) in [(a0 * st[1], true), (b0 * st[1], false)] {
+                let (x, y) = (f.at(ua, v), f.at(ub, v));
+                let g = |u: f64| x.add(y.sub(x).mul((u - ua) / (ub - ua)));
+                for s in gr {
+                    if oben {
+                        stueck(s.u, s.paare[k][0], [v, v], &mut tri, Some((true, &g)));
+                    } else {
+                        stueck(s.u, [v, v], s.paare[k][1], &mut tri, Some((false, &g)));
+                    }
+                }
+            }
         }
+        i = j;
     }
     out
 }
@@ -527,9 +650,13 @@ impl Model<'_> {
                 pts.retain(|r| r.sub(p).len() > 1e-6 && r.sub(q).len() > 1e-6);
                 pts.insert(0, p);
                 pts.push(q);
-                Some(Kante { pts, art: Art::Frei })
+                Some(Kante { pts: duenn(pts, 0.001), art: Art::Frei })
             }
         }
+    }
+    /// Punkte einer Kante von p nach q
+    pub(super) fn verlauf(&self, id: u64, p: V3, q: V3, vor: bool) -> Vec<V3> {
+        self.kurve(id, p, q, vor).map(|k| k.pts).unwrap_or_default()
     }
     fn ring(&self, id: u64) -> Option<Vec<Kante>> {
         let l = self.get(id)?;
@@ -612,8 +739,8 @@ pub fn lies_step(text: &str) -> Result<Koerper, String> {
         return Err("In der Datei sind keine Flächen (nur Volumenmodelle werden unterstützt).".into());
     }
     let mut k = Koerper::default();
-    let mut schlecht = 0;
-    for id in ids {
+    let alle = crate::fraes::relief::verteilt(ids.len(), || (), |_, nr| {
+        let id = ids[nr];
         let e = &ents[&id];
         let sense = e.args.get(3).map_or(true, |v| v.is_true());
         let loops: Vec<Vec<Kante>> = e
@@ -641,9 +768,6 @@ pub fn lies_step(text: &str) -> Result<Koerper, String> {
             Some(l) => eben_netz(l, &pts),
             None => m.form(sid).and_then(|f| ringe(&f, &pts, sense).map(|r| netz(&f, &r, sense))).unwrap_or_default(),
         };
-        if tris.is_empty() {
-            schlecht += 1;
-        }
         // Naht eines Zylinders (Kante kommt in derselben Fläche zweimal vor) nicht zeichnen
         let mut kanten: Vec<Vec<A3>> = Vec::new();
         for (i, c) in loops.iter().flatten().enumerate() {
@@ -652,8 +776,10 @@ pub fn lies_step(text: &str) -> Result<Koerper, String> {
                 kanten.push(c.pts.iter().map(|p| a(*p)).collect());
             }
         }
-        k.flaechen.push(Flaeche { tris, kanten, eben, loops });
-    }
+        Flaeche { tris, kanten, eben, loops }
+    });
+    let schlecht = alle.iter().filter(|f| f.tris.is_empty()).count();
+    k.flaechen = alle;
     if schlecht > 0 {
         k.hinweise.push(format!("{} besondere Flächen lassen sich nicht zeigen, dort sind nur die Kanten zu sehen.", schlecht));
     }
@@ -903,7 +1029,7 @@ impl<'a> Hoehen<'a> {
         if l.tris.is_empty() {
             (lo, hi) = ([0.0; 2], [1.0; 2]);
         }
-        let z = ((hi[0] - lo[0]).max(hi[1] - lo[1]) / 128.0).max(1e-3);
+        let z = ((hi[0] - lo[0]).max(hi[1] - lo[1]) / (l.tris.len() as f64 / 4.0).sqrt().clamp(128.0, 700.0)).max(1e-3);
         let n = [0, 1].map(|k| ((hi[k] - lo[k]) / z) as usize + 1);
         let mut zellen = vec![Vec::new(); n[0] * n[1]];
         for (i, t) in l.tris.iter().enumerate() {
@@ -973,8 +1099,16 @@ impl Koerper {
 
     /// Fläche i nach oben legen; die längste gerade Kante liegt waagrecht oder senkrecht, `viertel` dreht weiter
     pub fn ablage(&self, i: usize, viertel: i32) -> Option<Ablage> {
+        self.ablage_seite(i, viertel, false)
+    }
+
+    /// wie `ablage`; mit `unten` liegt die gewählte Fläche auf dem Tisch (Reliefs haben oben oft keine ebene Fläche)
+    pub fn ablage_seite(&self, i: usize, viertel: i32, unten: bool) -> Option<Ablage> {
         let f = self.flaechen.get(i)?;
-        let l = f.eben?;
+        let mut l = f.eben?;
+        if unten {
+            l.z = l.z.mul(-1.0);
+        }
         // möglichst nahe an den Achsen des Modells bleiben
         let nah = [V3 { x: 1.0, y: 0.0, z: 0.0 }, V3 { x: 0.0, y: 1.0, z: 0.0 }].into_iter().find(|x| x.dot(l.z).abs() < 0.9).unwrap();
         let mut x = Lage::new(l.o, l.z, nah).x;
@@ -1063,31 +1197,65 @@ impl Koerper {
 
     /// Fläche, die am besten oben liegt: möglichst alles ist von oben erreichbar
     pub fn beste_oberseite(&self) -> Option<usize> {
+        self.beste_seite(false).map(|b| b.0)
+    }
+
+    /// Beste Lage: eine ebene Fläche oben, oder – wenn so mehr erreichbar ist – eine unten
+    pub fn beste_lage(&self) -> Option<(usize, bool)> {
+        let (oben, unten) = std::thread::scope(|sc| {
+            let u = sc.spawn(|| self.beste_seite(true));
+            (self.beste_seite(false), u.join().unwrap_or(None))
+        });
+        match (oben, unten) {
+            (Some(o), Some(u)) if (u.1 as f64) < o.1 as f64 * 0.8 - 100.0 => Some((u.0, true)),
+            (Some(o), _) => Some((o.0, false)),
+            (None, u) => u.map(|u| (u.0, true)),
+        }
+    }
+
+    /// zweiter Wert: nicht erreichbare Fläche in 0,1 mm²
+    fn beste_seite(&self, unten: bool) -> Option<(usize, i64)> {
         let mut best: Option<((i64, i64), usize)> = None;
         let mut da: Vec<V3> = Vec::new();
         let mut ord: Vec<usize> = (0..self.flaechen.len()).filter(|&i| self.flaechen[i].eben.is_some()).collect();
         let fl = |f: &Flaeche| -> f64 { f.tris.iter().map(|t| v(t.0[1]).sub(v(t.0[0])).cross(v(t.0[2]).sub(v(t.0[0]))).len() / 2.0).sum() };
         ord.sort_by(|p, q| fl(&self.flaechen[*q]).total_cmp(&fl(&self.flaechen[*p])));
+        // zuerst nur zählen, was nach unten schaut: das geht schnell und schließt die meisten Lagen gleich aus
+        let mut kand: Vec<(f64, usize)> = Vec::new();
         for i in ord {
             let z = self.flaechen[i].eben.unwrap().z;
             if da.len() >= 14 || da.iter().any(|d| d.dot(z) > 0.9999) {
                 continue;
             }
             da.push(z);
-            let Some(ab) = self.ablage(i, 0) else { continue };
+            let z = if unten { z.mul(-1.0) } else { z };
+            let boden = self.flaechen.iter().flat_map(|f| f.tris.iter()).flat_map(|t| t.0.iter()).map(|p| v(*p).dot(z)).fold(f64::INFINITY, f64::min);
+            let mut weg = 0.0;
+            for (t, _) in self.flaechen.iter().flat_map(|f| f.tris.iter()) {
+                let n = v(t[1]).sub(v(t[0])).cross(v(t[2]).sub(v(t[0])));
+                let l = n.len();
+                if l > 1e-12 && n.dot(z) < -0.02 * l && (v(t[0]).dot(z) + v(t[1]).dot(z) + v(t[2]).dot(z)) / 3.0 > boden + 0.01 {
+                    weg += l / 2.0;
+                }
+            }
+            kand.push((weg, i));
+        }
+        kand.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (weg, i) in kand {
+            if best.map_or(false, |b| (weg * 10.0).round() as i64 > b.0 .0) {
+                break;
+            }
+            let Some(ab) = self.ablage_seite(i, 0, unten) else { continue };
             let l = self.liegend(&ab);
             let h = Hoehen::neu(&l);
-            // nicht erreichbar: Flächen, die nach unten schauen (außer der Auflage) oder verdeckt sind
-            let mut schlecht = 0.0;
+            // dazu, was von oben verdeckt ist
+            let mut schlecht = weg;
             for t in &l.tris {
-                let n = [(t[1][1] - t[0][1]) * (t[2][2] - t[0][2]) - (t[1][2] - t[0][2]) * (t[2][1] - t[0][1]), (t[1][2] - t[0][2]) * (t[2][0] - t[0][0]) - (t[1][0] - t[0][0]) * (t[2][2] - t[0][2]), (t[1][0] - t[0][0]) * (t[2][1] - t[0][1]) - (t[1][1] - t[0][1]) * (t[2][0] - t[0][0])];
-                let s = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+                let nz = (t[1][0] - t[0][0]) * (t[2][1] - t[0][1]) - (t[1][1] - t[0][1]) * (t[2][0] - t[0][0]);
+                let (d, e) = (v(t[1]).sub(v(t[0])), v(t[2]).sub(v(t[0])));
+                let s = d.cross(e).len();
                 let m = [0, 1, 2].map(|k| (t[0][k] + t[1][k] + t[2][k]) / 3.0);
-                if s < 1e-12 {
-                    continue;
-                }
-                let nz = n[2] / s;
-                if nz < -0.02 && m[2] > -l.dicke + 0.01 || nz > 0.02 && h.bei(m[0], m[1]).map_or(false, |z| z > m[2] + 0.05) {
+                if s > 1e-12 && nz > 0.02 * s && h.bei(m[0], m[1]).map_or(false, |z| z > m[2] + 0.05) {
                     schlecht += s / 2.0;
                 }
             }
@@ -1097,9 +1265,9 @@ impl Koerper {
             }
         }
         // die am weitesten oben liegende Fläche dieser Lage nehmen
-        let i = best?.1;
+        let (wert, i) = (best?.0 .0, best?.1);
         let z = self.flaechen[i].eben?.z;
-        (0..self.flaechen.len()).filter(|&j| self.flaechen[j].eben.map_or(false, |l| l.z.dot(z) > 0.9999)).max_by_key(|&p| ((self.flaechen[p].eben.unwrap().o.dot(z) * 1000.0).round() as i64, (fl(&self.flaechen[p]) * 1000.0) as i64))
+        (0..self.flaechen.len()).filter(|&j| self.flaechen[j].eben.map_or(false, |l| l.z.dot(z) > 0.9999)).max_by_key(|&p| ((self.flaechen[p].eben.unwrap().o.dot(z) * 1000.0).round() as i64, (fl(&self.flaechen[p]) * 1000.0) as i64)).map(|i| (i, wert))
     }
 
     /// wie `zeichnung_z`, ohne Höhen

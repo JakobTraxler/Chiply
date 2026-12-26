@@ -345,15 +345,13 @@ fn expand_knots(mults: &[usize], knots: &[f64]) -> Vec<f64> {
 }
 
 /// Basisfunktionen N_{k-deg..k}(t) (Cox-de Boor), gibt (k, Werte) zurück
-fn basis(deg: usize, kv: &[f64], n_ctrl: usize, t: f64) -> (usize, Vec<f64>) {
-    let mut k = deg;
-    while k < n_ctrl - 1 && t >= kv[k + 1] {
-        k += 1;
-    }
-    let mut nb = vec![0.0; deg + 1];
+/// Grade über 25 kommen in STEP nicht vor (siehe `valid`).
+fn basis(deg: usize, kv: &[f64], n_ctrl: usize, t: f64) -> (usize, [f64; 26]) {
+    let k = (deg + kv[deg + 1..n_ctrl].partition_point(|x| *x <= t)).min(n_ctrl - 1);
+    let mut nb = [0.0; 26];
     nb[0] = 1.0;
-    let mut left = vec![0.0; deg + 1];
-    let mut right = vec![0.0; deg + 1];
+    let mut left = [0.0; 26];
+    let mut right = [0.0; 26];
     for j in 1..=deg {
         left[j] = t - kv[k + 1 - j];
         right[j] = kv[k + j] - t;
@@ -373,7 +371,7 @@ impl BSurf {
     fn valid(&self) -> bool {
         let nu = self.ctrl.len();
         let nv = self.ctrl.first().map(|r| r.len()).unwrap_or(0);
-        nu > self.ud && nv > self.vd && self.ctrl.iter().all(|r| r.len() == nv) && self.ukv.len() == nu + self.ud + 1 && self.vkv.len() == nv + self.vd + 1
+        self.ud < 26 && self.vd < 26 && nu > self.ud && nv > self.vd && self.ctrl.iter().all(|r| r.len() == nv) && self.ukv.len() == nu + self.ud + 1 && self.vkv.len() == nv + self.vd + 1
     }
     fn urange(&self) -> (f64, f64) {
         (self.ukv[self.ud], self.ukv[self.ctrl.len()])
@@ -392,9 +390,9 @@ impl BSurf {
         let (kv, bv) = basis(self.vd, &self.vkv, nv, v);
         let mut acc = V3 { x: 0.0, y: 0.0, z: 0.0 };
         let mut wsum = 0.0;
-        for (i, nui) in bu.iter().enumerate() {
+        for (i, nui) in bu.iter().take(self.ud + 1).enumerate() {
             let ii = ku - self.ud + i;
-            for (j, nvj) in bv.iter().enumerate() {
+            for (j, nvj) in bv.iter().take(self.vd + 1).enumerate() {
                 let jj = kv - self.vd + j;
                 let w = self.w.get(ii).and_then(|r| r.get(jj)).copied().unwrap_or(1.0);
                 let f = nui * nvj * w;
@@ -421,6 +419,8 @@ struct EdgeInfo {
     /// Zwischenpunkte entlang der Kurve (Splines)
     samples: Vec<V3>,
     geom: EdgeGeom,
+    /// Punkte von Anfang bis Ende der Kante
+    weg: Vec<V3>,
 }
 
 struct FaceInfo {
@@ -561,7 +561,12 @@ impl<'a> Model<'a> {
                 }
             }
         }
-        Some(EdgeInfo { pts, samples, geom })
+        // ganzer Verlauf (auch Kreisbögen mit der richtigen Seite)
+        let weg = match (pts.len(), ec.args.get(3).and_then(|v| v.rf())) {
+            (2, Some(c)) => self.verlauf(c, pts[0], pts[1], ec.args.get(4).map_or(true, |v| v.is_true())),
+            _ => Vec::new(),
+        };
+        Some(EdgeInfo { pts, samples, geom, weg })
     }
 
     /// Punkte entlang einer Kurve (nur für Splines/Polylinien/getrimmte Kurven)
@@ -643,7 +648,7 @@ impl<'a> Model<'a> {
             } else if le.name == "VERTEX_LOOP" {
                 if let Some(vx) = le.args.get(1).and_then(|v| v.rf()).and_then(|r| self.get(r)) {
                     if let Some(p) = vx.args.get(1).and_then(|v| v.rf()).and_then(|r| self.point(r)) {
-                        edges.push(EdgeInfo { pts: vec![p], samples: Vec::new(), geom: EdgeGeom::Other });
+                        edges.push(EdgeInfo { pts: vec![p], samples: Vec::new(), geom: EdgeGeom::Other, weg: Vec::new() });
                     }
                 }
             }
@@ -880,6 +885,29 @@ pub fn import_step(text: &str) -> Result<StepResult, String> {
                 }
             }
             Surf::Rev(pl, curve) if axis.coaxial(pl, tol) => {
+                // Kreisbogen oder Gerade als Erzeugende: der Rand der Fläche, der in einer Ebene durch die Achse liegt
+                if curve.len() < 5 {
+                    let rand = f.loops.iter().flatten().find(|e| e.weg.len() > 1 && same_azimuth(&axis, &e.weg) && axis.zr(e.weg[0]).dist(axis.zr(e.weg[e.weg.len() / 2])) > 1e-6);
+                    let Some(e) = rand else {
+                        ignored += 1;
+                        continue;
+                    };
+                    let w: Vec<P> = e.weg.iter().map(|p| axis.zr(*p)).collect();
+                    let (a, m, b) = (w[0], w[w.len() / 2], w[w.len() - 1]);
+                    match &e.geom {
+                        EdgeGeom::Circle(k, _) => {
+                            let c = P::new(k.o.sub(axis.o).dot(axis.d), axis.zr(k.o).y);
+                            // liegt die Mitte jenseits der Achse, zeigt ihr Radius nach unten
+                            let c = if (a.dist(c) - b.dist(c)).abs() + (a.dist(c) - m.dist(c)).abs() < 1e-3 { c } else { P::new(c.x, -c.y) };
+                            // über die Mitte, damit auch Bögen über 180° stimmen
+                            for (p, q) in [(a, m), (m, b)] {
+                                segs.push(PSeg::arc_minor(p, q, c));
+                            }
+                        }
+                        _ => segs.extend(w.windows(2).filter(|w| w[0].dist(w[1]) > 1e-6).map(|w| PSeg::line(w[0], w[1]))),
+                    }
+                    continue;
+                }
                 // Erzeugende auf den z-Bereich der Fläche beschneiden
                 let mut zr: Vec<P> = curve.iter().map(|p| axis.zr(*p)).filter(|p| p.x >= zmin - 1e-6 && p.x <= zmax + 1e-6).collect();
                 zr.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap());

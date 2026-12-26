@@ -2,6 +2,18 @@
 
 Der Abschnitt zur aktuellen Version erscheint auf GitHub und in Chiply unter „Was ist neu?“.
 
+## 0.15.0 (26.12.2026)
+
+- **3D-Flächen fräsen:** Rundungen, Schrägen und Freiformen aus STEP oder STL. „3D Schruppen“ räumt Ebene für Ebene aus, „3D Schlichten“ fährt die Fläche mit dem Kugelfräser glatt ab, flache Bereiche in Zeilen, steile in Höhenlinien. Mit „Nur Reste“ holt ein kleinerer Fräser die engen Stellen.
+- **Automatik mit 3D:** Wo Taschen und Bohrungen etwas stehen lassen, kommen 3D-Bahnen dazu.
+- **Reliefs ohne ebene Oberseite:** Im 3D-Fenster lässt sich eine Fläche als Auflage wählen („liegt unten“).
+- **Material wählen:** Unter der Werkzeugtabelle zwischen Holz, Kunststoff, Alu, Stahl und mehr umschalten. Jeder Fräser merkt sich seine Werte je Material, deine bisherigen bleiben als „eigene Werte“.
+- **Große STEP-Dateien** laden viel schneller. Ein Teil mit 5600 Flächen hing bisher minutenlang.
+- **Drehen:** STEP-Teile mit bauchiger Bohrung lassen sich öffnen („Profil konnte nicht geschlossen werden“).
+- **Behoben:** Hatten mehrere Taschen genau denselben Außenrand, ging die Insel darin verloren und wurde weggefräst.
+- **Behoben:** Bei sehr fein gezackten Umrissen aus 3D-Teilen konnte eine Bahn fehlen, zum Beispiel beim Planen.
+- Noch langsam: Automatik mit 3D bei sehr großen Teilen mit vielen Freiformflächen.
+
 ## 0.14.0 (26.12.2026)
 
 - **Haltestege direkt einstellbar:** Anzahl, Breite, Höhe und Form stehen rechts, sobald Haltestege eingeschaltet sind. Ebenso die Werte für Schlichten, Ecken räumen und Wirbeln und die Fräsrichtung bei Konturen.

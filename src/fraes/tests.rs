@@ -14,11 +14,12 @@ fn rect(x: f64, y: f64, w: f64, h: f64) -> Contour {
         depth: 0,
         parent: None,
         from_sketch: false,
+        relief: None,
         group: 0,
     }
 }
 fn circ(x: f64, y: f64, d: f64) -> Contour {
-    Contour { pts: circle_points(P::new(x, y), d / 2.0, 0.002), closed: true, circle: Some((P::new(x, y), d / 2.0)), depth: 0, parent: None, from_sketch: false, group: 0 }
+    Contour { pts: circle_points(P::new(x, y), d / 2.0, 0.002), closed: true, circle: Some((P::new(x, y), d / 2.0)), depth: 0, parent: None, from_sketch: false, group: 0, relief: None }
 }
 
 fn star(cx: f64, cy: f64, r1: f64, r2: f64, n: usize) -> Contour {
@@ -29,7 +30,7 @@ fn star(cx: f64, cy: f64, r1: f64, r2: f64, n: usize) -> Contour {
             P::new(cx + r * a.cos(), cy + r * a.sin())
         })
         .collect();
-    Contour { pts, closed: true, circle: None, depth: 0, parent: None, from_sketch: false, group: 0 }
+    Contour { pts, closed: true, circle: None, depth: 0, parent: None, from_sketch: false, group: 0, relief: None }
 }
 
 fn project() -> Project {
@@ -1057,7 +1058,7 @@ fn contour_trochoidal_finish_tabs_start() {
 
 #[test]
 fn trochoidal_slot_on_line() {
-    let line = Contour { pts: vec![P::new(0.0, 0.0), P::new(40.0, 0.0), P::new(40.0, 20.0)], closed: false, circle: None, depth: 0, parent: None, from_sketch: false, group: 0 };
+    let line = Contour { pts: vec![P::new(0.0, 0.0), P::new(40.0, 0.0), P::new(40.0, 20.0)], closed: false, circle: None, depth: 0, parent: None, from_sketch: false, group: 0, relief: None };
     let mut o = Operation::new(OpKind::AufLinie, 2, vec![0]);
     o.depth = 5.0;
     o.troch = true;
@@ -1158,7 +1159,7 @@ fn pocket_new_strategies_clear_everything() {
 #[test]
 fn pocket_rest_material() {
     // Tasche mit schmalem Schlitz (4 mm – passt für Ø6 nicht) und Ecken
-    let mut contours = vec![Contour { pts: vec![P::new(0.0, 0.0), P::new(40.0, 0.0), P::new(40.0, 30.0), P::new(24.0, 30.0), P::new(24.0, 45.0), P::new(20.0, 45.0), P::new(20.0, 30.0), P::new(0.0, 30.0)], closed: true, circle: None, depth: 0, parent: None, from_sketch: false, group: 0 }];
+    let mut contours = vec![Contour { pts: vec![P::new(0.0, 0.0), P::new(40.0, 0.0), P::new(40.0, 30.0), P::new(24.0, 30.0), P::new(24.0, 45.0), P::new(20.0, 45.0), P::new(20.0, 30.0), P::new(0.0, 30.0)], closed: true, circle: None, depth: 0, parent: None, from_sketch: false, group: 0, relief: None }];
     analyze_nesting(&mut contours);
     let mut big = Operation::new(OpKind::Tasche, 2, vec![0]);
     big.depth = 4.0;
@@ -1513,7 +1514,7 @@ fn check_rapids(p: &Project, prog: &Program, bb: BBox, tag: &str) -> u32 {
 /// Form mit Armen, Schlitz und zwei Inseln
 fn hard_pocket(strategy: PocketStrategy, entry: Entry) -> Project {
     let l = vec![P::new(0.0, 0.0), P::new(80.0, 0.0), P::new(80.0, 25.0), P::new(45.0, 25.0), P::new(45.0, 34.0), P::new(80.0, 34.0), P::new(80.0, 60.0), P::new(0.0, 60.0), P::new(0.0, 40.0), P::new(20.0, 38.0), P::new(20.0, 22.0), P::new(0.0, 20.0)];
-    let mut contours = vec![Contour { pts: l, closed: true, circle: None, depth: 0, parent: None, from_sketch: false, group: 0 }, circ(64.0, 12.0, 9.0), rect(56.0, 42.0, 10.0, 9.0)];
+    let mut contours = vec![Contour { pts: l, closed: true, circle: None, depth: 0, parent: None, from_sketch: false, group: 0, relief: None }, circ(64.0, 12.0, 9.0), rect(56.0, 42.0, 10.0, 9.0)];
     analyze_nesting(&mut contours);
     let mut o = Operation::new(OpKind::Tasche, 2, vec![0]);
     o.insel = Some(true);
@@ -1698,7 +1699,7 @@ fn adaptive_keeps_engagement_low() {
 // ---------------------------------------------------------------------------
 
 fn closed(pts: Vec<P>) -> Contour {
-    Contour { pts, closed: true, circle: None, depth: 0, parent: None, from_sketch: false, group: 0 }
+    Contour { pts, closed: true, circle: None, depth: 0, parent: None, from_sketch: false, group: 0, relief: None }
 }
 
 /// Nach dem V-Carving liegt jede Stelle so tief wie ihr Abstand zum Rand – Ränder und Ecken scharf
@@ -1936,7 +1937,7 @@ fn stock_zero_and_margin() {
 // ---------------------------------------------------------------------------
 
 fn free_form(pts: Vec<P>) -> Contour {
-    Contour { pts, closed: true, circle: None, depth: 0, parent: None, from_sketch: false, group: 0 }
+    Contour { pts, closed: true, circle: None, depth: 0, parent: None, from_sketch: false, group: 0, relief: None }
 }
 
 /// Projekt durchrechnen, Zeit messen, Wege prüfen und in Testdateien/Belastung ablegen
@@ -2417,7 +2418,7 @@ fn auto_program_matches_the_model() {
         let k = auto_teil(datei);
         let i = k.beste_oberseite().unwrap();
         let ab = k.ablage(i, 0).unwrap();
-        let w = Wunsch { rohteil: r, durch: 0.3, planen: planen_oben, stege: true, fasen: true, gewinde: vec![6.8], lage_fest: false, ohne_aussen: false };
+        let w = Wunsch { rohteil: r, durch: 0.3, planen: planen_oben, stege: true, fasen: true, gewinde: vec![6.8], lage_fest: false, ohne_aussen: false, flaechen: true };
         let mut tools = default_tools();
         tools.push(Tool { id: 11, name: "Fräser 12".into(), kind: ToolKind::Schaftfraeser, diameter: 12.0, feed: 1500.0, plunge: 300.0, stepdown: 3.0, flute_len: 26.0, ..Tool::default() });
         let t0 = std::time::Instant::now();
@@ -2442,8 +2443,8 @@ fn auto_program_matches_the_model() {
 #[test]
 fn auto_from_a_drawing_with_depths() {
     use crate::fraes::auto::*;
-    let kreis = |x: f64, y: f64, r: f64| Contour { pts: circle_points(P::new(x, y), r, 0.002), closed: true, circle: Some((P::new(x, y), r)), depth: 0, parent: None, from_sketch: false, group: 0 };
-    let recht = |x: f64, y: f64, w: f64, h: f64| Contour { pts: vec![P::new(x, y), P::new(x + w, y), P::new(x + w, y + h), P::new(x, y + h)], closed: true, circle: None, depth: 0, parent: None, from_sketch: false, group: 0 };
+    let kreis = |x: f64, y: f64, r: f64| Contour { pts: circle_points(P::new(x, y), r, 0.002), closed: true, circle: Some((P::new(x, y), r)), depth: 0, parent: None, from_sketch: false, group: 0, relief: None };
+    let recht = |x: f64, y: f64, w: f64, h: f64| Contour { pts: vec![P::new(x, y), P::new(x + w, y), P::new(x + w, y + h), P::new(x, y + h)], closed: true, circle: None, depth: 0, parent: None, from_sketch: false, group: 0, relief: None };
     let mut cs = Vec::new();
     let mut art = Vec::new();
     for x in [10.0, 110.0] {
@@ -2460,7 +2461,7 @@ fn auto_from_a_drawing_with_depths() {
         }
     }
     let r = Rohteil { rund: false, c: P::new(100.0, 40.0), w: 200.0, h: 80.0, z: 10.0 };
-    let w = Wunsch { rohteil: r, durch: 0.3, planen: false, stege: true, fasen: false, gewinde: vec![], lage_fest: true, ohne_aussen: false };
+    let w = Wunsch { rohteil: r, durch: 0.3, planen: false, stege: true, fasen: false, gewinde: vec![], lage_fest: true, ohne_aussen: false, flaechen: true };
     let (l, lose) = aus_zeichnung(&cs, &art, 10.0, None);
     assert_eq!(lose, 0);
     let e = planen_liegend(&l, &default_tools(), &Settings::default(), &w).unwrap();
@@ -2495,7 +2496,7 @@ fn auto_from_a_drawing_with_depths() {
     let cs = vec![kreis(20.0, 20.0, 4.0), kreis(60.0, 50.0, 10.0)];
     let rand = vec![P::new(0.0, 0.0), P::new(100.0, 0.0), P::new(100.0, 80.0), P::new(0.0, 80.0)];
     let (l, _) = aus_zeichnung(&cs, &[Boden::Durch, Boden::Tief(3.0)], 6.0, Some(rand));
-    let w = Wunsch { rohteil: r, durch: 0.3, planen: false, stege: true, fasen: false, gewinde: vec![], lage_fest: true, ohne_aussen: true };
+    let w = Wunsch { rohteil: r, durch: 0.3, planen: false, stege: true, fasen: false, gewinde: vec![], lage_fest: true, ohne_aussen: true, flaechen: true };
     let e = planen_liegend(&l, &default_tools(), &Settings::default(), &w).unwrap();
     println!("{:?} {:?}", e.ops.iter().map(|o| o.name.clone()).collect::<Vec<_>>(), e.hinweise);
     assert!(e.ops.len() == 2 && e.ops.iter().all(|o| o.kind != OpKind::KonturAussen) && e.hinweise.is_empty(), "{:?}", e.hinweise);
@@ -2506,7 +2507,7 @@ fn auto_from_a_drawing_with_depths() {
 fn peeling_a_round_pocket_never_lifts() {
     let c = P::new(50.0, 40.0);
     for st in [PocketStrategy::Adaptiv, PocketStrategy::AdaptivSpeed] {
-        let mut p = Project { contours: vec![Contour { pts: circle_points(c, 35.0, 0.002), closed: true, circle: Some((c, 35.0)), depth: 0, parent: None, from_sketch: false, group: 0 }], tools: default_tools(), ..Default::default() };
+        let mut p = Project { contours: vec![Contour { pts: circle_points(c, 35.0, 0.002), closed: true, circle: Some((c, 35.0)), depth: 0, parent: None, from_sketch: false, group: 0, relief: None }], tools: default_tools(), ..Default::default() };
         let mut o = Operation::new(OpKind::Tasche, 2, vec![0]);
         o.strategy = st;
         o.entry = Entry::Helix;
@@ -2538,8 +2539,8 @@ fn peeling_a_round_pocket_never_lifts() {
 #[test]
 fn hand_placed_tabs_stay_and_follow_copies() {
     use crate::fraes::anordnen;
-    let recht = Contour { pts: vec![P::new(0.0, 0.0), P::new(60.0, 0.0), P::new(60.0, 40.0), P::new(0.0, 40.0)], closed: true, circle: None, depth: 0, parent: None, from_sketch: false, group: 0 };
-    let loch = |x: f64| Contour { pts: circle_points(P::new(x, 20.0), 4.0, 0.002), closed: true, circle: Some((P::new(x, 20.0), 4.0)), depth: 1, parent: Some(0), from_sketch: false, group: 0 };
+    let recht = Contour { pts: vec![P::new(0.0, 0.0), P::new(60.0, 0.0), P::new(60.0, 40.0), P::new(0.0, 40.0)], closed: true, circle: None, depth: 0, parent: None, from_sketch: false, group: 0, relief: None };
+    let loch = |x: f64| Contour { pts: circle_points(P::new(x, 20.0), 4.0, 0.002), closed: true, circle: Some((P::new(x, 20.0), 4.0)), depth: 1, parent: Some(0), from_sketch: false, group: 0, relief: None };
     let mut p = Project { contours: vec![recht, loch(12.0)], tools: default_tools(), ..Default::default() };
     let mut o = Operation::new(OpKind::KonturAussen, 2, vec![0]);
     o.depth = 5.0;
@@ -2575,9 +2576,9 @@ fn part_by_part_finishes_each_part_first() {
     let mut cs = Vec::new();
     for k in 0..4 {
         let x = 70.0 * k as f64;
-        cs.push(Contour { pts: vec![P::new(x, 0.0), P::new(x + 50.0, 0.0), P::new(x + 50.0, 40.0), P::new(x, 40.0)], closed: true, circle: None, depth: 0, parent: None, from_sketch: false, group: 0 });
+        cs.push(Contour { pts: vec![P::new(x, 0.0), P::new(x + 50.0, 0.0), P::new(x + 50.0, 40.0), P::new(x, 40.0)], closed: true, circle: None, depth: 0, parent: None, from_sketch: false, group: 0, relief: None });
         for y in [12.0, 28.0] {
-            cs.push(Contour { pts: circle_points(P::new(x + 25.0, y), 5.0, 0.002), closed: true, circle: Some((P::new(x + 25.0, y), 5.0)), depth: 0, parent: None, from_sketch: false, group: 0 });
+            cs.push(Contour { pts: circle_points(P::new(x + 25.0, y), 5.0, 0.002), closed: true, circle: Some((P::new(x + 25.0, y), 5.0)), depth: 0, parent: None, from_sketch: false, group: 0, relief: None });
         }
     }
     analyze_nesting(&mut cs);
@@ -2617,8 +2618,8 @@ fn part_by_part_finishes_each_part_first() {
 fn overlapping_outlines_are_separate_parts() {
     use crate::fraes::anordnen;
     use crate::fraes::platte::{self, Auftrag, Dreh};
-    let k = |l: &[(f64, f64)], dx: f64, dy: f64| Contour { pts: l.iter().map(|q| P::new(q.0 * 2.0 + dx, -q.1 * 2.0 + dy)).collect(), closed: true, circle: None, depth: 0, parent: None, from_sketch: false, group: 0 };
-    let loch = |x: f64, y: f64| Contour { pts: circle_points(P::new(x, y), 10.0, 0.01), closed: true, circle: Some((P::new(x, y), 10.0)), depth: 0, parent: None, from_sketch: false, group: 0 };
+    let k = |l: &[(f64, f64)], dx: f64, dy: f64| Contour { pts: l.iter().map(|q| P::new(q.0 * 2.0 + dx, -q.1 * 2.0 + dy)).collect(), closed: true, circle: None, depth: 0, parent: None, from_sketch: false, group: 0, relief: None };
+    let loch = |x: f64, y: f64| Contour { pts: circle_points(P::new(x, y), 10.0, 0.01), closed: true, circle: Some((P::new(x, y), 10.0)), depth: 0, parent: None, from_sketch: false, group: 0, relief: None };
     // Formen aus dem Bild des Fehlers
     let a = [(508.0, 626.0), (508.0, 998.0), (452.0, 1031.0), (130.0, 845.0)];
     let b = [(130.0, 69.0), (395.0, 329.0), (395.0, 395.0), (130.0, 655.0)];
@@ -2667,10 +2668,10 @@ fn overlapping_outlines_are_separate_parts() {
 #[test]
 fn auto_big_circles_are_pockets() {
     use crate::fraes::auto::*;
-    let kreis = |x: f64, y: f64, r: f64| Contour { pts: circle_points(P::new(x, y), r, 0.002), closed: true, circle: Some((P::new(x, y), r)), depth: 0, parent: None, from_sketch: false, group: 0 };
-    let platte = Contour { pts: vec![P::new(10.0, 10.0), P::new(210.0, 10.0), P::new(210.0, 130.0), P::new(10.0, 130.0)], closed: true, circle: None, depth: 0, parent: None, from_sketch: false, group: 0 };
+    let kreis = |x: f64, y: f64, r: f64| Contour { pts: circle_points(P::new(x, y), r, 0.002), closed: true, circle: Some((P::new(x, y), r)), depth: 0, parent: None, from_sketch: false, group: 0, relief: None };
+    let platte = Contour { pts: vec![P::new(10.0, 10.0), P::new(210.0, 10.0), P::new(210.0, 130.0), P::new(10.0, 130.0)], closed: true, circle: None, depth: 0, parent: None, from_sketch: false, group: 0, relief: None };
     let r = Rohteil { rund: false, c: P::new(110.0, 70.0), w: 220.0, h: 140.0, z: 12.0 };
-    let w = Wunsch { rohteil: r, durch: 0.3, planen: false, stege: true, fasen: false, gewinde: vec![], lage_fest: true, ohne_aussen: false };
+    let w = Wunsch { rohteil: r, durch: 0.3, planen: false, stege: true, fasen: false, gewinde: vec![], lage_fest: true, ohne_aussen: false, flaechen: true };
     // Kreise: Mitte, Radius, Boden → erwartete Bearbeitungen
     let faelle: Vec<(&str, Vec<(f64, f64, f64, Boden)>, Vec<(OpKind, &str)>)> = vec![
         ("Tasche", vec![(60.0, 70.0, 30.0, Boden::Tief(5.0))], vec![(OpKind::Tasche, "Tasche Ø60 · 5 tief")]),
@@ -2760,5 +2761,222 @@ fn puzzle_files_load_and_fit() {
         println!("{f}: {:.0} mm quer {}", pl.breite, pl.quer);
         assert_eq!(pl.fehlt, 0, "{f}");
         assert!(n != 4 || !pl.quer && pl.breite < 960.0, "{f}: {:.0} mm", pl.breite);
+    }
+}
+
+/// Netz einer Höhenfunktion über einem Rechteck, dazu Seitenwände bis `-dick`
+fn hoehennetz(w: f64, h: f64, st: f64, dick: f64, f: &dyn Fn(f64, f64) -> f64) -> Vec<[[f64; 3]; 3]> {
+    let (nx, ny) = ((w / st).round() as usize, (h / st).round() as usize);
+    let p = |i: usize, j: usize| {
+        let (x, y) = (w * i as f64 / nx as f64, h * j as f64 / ny as f64);
+        [x, y, f(x, y)]
+    };
+    let mut t = Vec::new();
+    for j in 0..ny {
+        for i in 0..nx {
+            t.push([p(i, j), p(i + 1, j), p(i + 1, j + 1)]);
+            t.push([p(i, j), p(i + 1, j + 1), p(i, j + 1)]);
+        }
+    }
+    let mut wand = |a: [f64; 3], b: [f64; 3]| {
+        let u = |q: [f64; 3]| [q[0], q[1], -dick];
+        t.push([a, u(a), u(b)]);
+        t.push([a, u(b), b]);
+    };
+    for i in 0..nx {
+        wand(p(i, 0), p(i + 1, 0));
+        wand(p(i + 1, ny), p(i, ny));
+    }
+    for j in 0..ny {
+        wand(p(nx, j), p(nx, j + 1));
+        wand(p(0, j + 1), p(0, j));
+    }
+    let u = |x: f64, y: f64| [x, y, -dick];
+    t.push([u(0.0, 0.0), u(w, h), u(w, 0.0)]);
+    t.push([u(0.0, 0.0), u(0.0, h), u(w, h)]);
+    t
+}
+
+fn flaechen_faelle() -> Vec<(&'static str, f64, f64, f64, Box<dyn Fn(f64, f64) -> f64>)> {
+    vec![
+        ("Welle", 80.0, 60.0, 15.0, Box::new(|x, y| -5.0 + 4.0 * (x / 9.0).sin() * (y / 11.0).cos() - 1.0)),
+        ("Halbkugel", 60.0, 60.0, 24.0, Box::new(|x, y| {
+            let d = (x - 30.0).hypot(y - 30.0);
+            if d < 20.0 { -20.0 + (400.0 - d * d).sqrt() } else { -20.0 }
+        })),
+        ("Mulde", 60.0, 50.0, 15.0, Box::new(|x, y| {
+            let d = (x - 30.0).hypot((y - 25.0) * 1.3);
+            if d < 22.0 { -10.0 * (1.0 - (d / 22.0).powi(2)) } else { 0.0 }
+        })),
+        ("Rampe mit Stufe", 60.0, 40.0, 14.0, Box::new(|x, _| if x < 20.0 { 0.0 } else if x < 21.0 { -8.0 * (x - 20.0) } else { (-8.0 + (x - 21.0) * 0.2).min(0.0) })),
+    ]
+}
+
+/// 3D schruppen und schlichten, simulieren und mit der Sollfläche vergleichen
+#[test]
+fn milling_3d_surfaces_matches_the_mesh() {
+    use crate::fraes::relief::{self, Relief};
+    for (name, w, h, dick, f) in flaechen_faelle() {
+        let netz = hoehennetz(w, h, 0.5, dick, &*f);
+        let rel = Relief { netz: relief::merken(&netz), lage: crate::fraes::anordnen::Abb::schieben(P::new(20.0, 20.0)), z0: 0.0, grenze: false };
+        let mut c = Contour { pts: vec![P::new(20.0, 20.0), P::new(20.0 + w, 20.0), P::new(20.0 + w, 20.0 + h), P::new(20.0, 20.0 + h)], closed: true, circle: None, depth: 0, parent: None, from_sketch: false, group: 0, relief: None };
+        c.relief = Some(rel);
+        let mut p = Project { contours: vec![c], tools: default_tools(), stock: Some(Rohteil { rund: false, c: P::new(20.0 + w / 2.0, 20.0 + h / 2.0), w: w + 40.0, h: h + 40.0, z: dick }), ..Default::default() };
+        let tief = -(0..=600).flat_map(|i| (0..=400).map(move |j| (i, j))).map(|(i, j)| f(w * i as f64 / 600.0, h * j as f64 / 400.0)).fold(0.0, f64::min);
+        for (strat, bahn) in [(PocketStrategy::Konturparallel, Bahn3d::Beides), (PocketStrategy::Adaptiv, Bahn3d::Hoehenlinien)] {
+            let mut o1 = Operation::new(OpKind::Schruppen3d, 2, vec![0]);
+            o1.depth = tief;
+            o1.strategy = strat;
+            let mut o2 = Operation::new(OpKind::Schlichten3d, 6, vec![0]);
+            o2.depth = tief;
+            o2.bahn3d = bahn;
+            p.ops = vec![o1, o2];
+            let t0 = std::time::Instant::now();
+            let prog = generate(&p);
+            let dt = t0.elapsed();
+            assert!(prog.errors.is_empty() && prog.warnings.is_empty(), "{name}: {:?} {:?}", prog.errors, prog.warnings);
+            let (segs, zeit) = timed(&prog.moves, P3::new(0.0, 0.0, 5.0), 3000.0);
+            let mut bb = BBox::empty();
+            bb.add(P::new(10.0, 10.0));
+            bb.add(P::new(30.0 + w, 30.0 + h));
+            let mut hm = HeightMap::with_res(bb, 0.0, -dick, 900.0);
+            // Eilgang nie im Material
+            let mut hit = 0;
+            for s in segs.iter().filter(|s| s.rapid && s.a.z.min(s.b.z) < -1e-6) {
+                hm.advance(&segs, s.t0);
+                let r = s.tool.as_ref().map_or(1.0, |t| t.diameter / 2.0) * 0.6;
+                let q = if s.a.z < s.b.z { s.a } else { s.b };
+                for k in 0..8 {
+                    let c = P::polar(q.xy(), r, k as f64 * 0.785);
+                    let (i, j) = (((c.x - hm.x0) / hm.cell) as isize, ((c.y - hm.y0) / hm.cell) as isize);
+                    if i >= 0 && j >= 0 && (i as usize) < hm.nx && (j as usize) < hm.ny && hm.h[j as usize * hm.nx + i as usize] as f64 > q.z + 1.2 {
+                        hit += 1;
+                    }
+                }
+            }
+            hm.advance(&segs, zeit + 1.0);
+            let (mut zu_tief, mut zu_hoch, mut n, mut mittel, mut grob) = (0.0f64, 0.0f64, 0, 0.0, 0);
+            for j in 0..hm.ny {
+                for i in 0..hm.nx {
+                    let (x, y) = (hm.x0 + (i as f64 + 0.5) * hm.cell - 20.0, hm.y0 + (j as f64 + 0.5) * hm.cell - 20.0);
+                    if x < 0.3 || y < 0.3 || x > w - 0.3 || y > h - 0.3 {
+                        continue;
+                    }
+                    let d = hm.h[j * hm.nx + i] as f64 - f(x, y);
+                    // an Stufen zählt der tiefste Wert in der Nähe
+                    let lo = [(-0.2, 0.0), (0.2, 0.0), (0.0, -0.2), (0.0, 0.2)].iter().map(|q| f(x + q.0, y + q.1)).fold(f(x, y), f64::min);
+                    zu_tief = zu_tief.max(lo - hm.h[j * hm.nx + i] as f64);
+                    zu_hoch = zu_hoch.max(d);
+                    mittel += d;
+                    n += 1;
+                    grob += (d > 0.1) as usize;
+                }
+            }
+            println!("== {name:<16} {:<16} {:<12} zu tief {zu_tief:.3}  höchster Rest {zu_hoch:.2}  Mittel {:.3}  über 0,1: {:.1} %  {:.1} min  {} Bewegungen, gerechnet {:.1} s  Eilgang {hit}", strat.short(), bahn.label(), mittel / n as f64, grob as f64 * 100.0 / n as f64, zeit / 60.0, prog.moves.len(), dt.as_secs_f64());
+            assert!(zu_tief < 0.08 && hit == 0, "{name}: {zu_tief} mm zu tief, Eilgang {hit}");
+            // sanfte Flächen werden überall fertig, steile Innenecken behalten den Radius der Kugel
+            if bahn == Bahn3d::Beides {
+                assert!(zu_hoch < if name == "Welle" || name == "Mulde" { 0.06 } else { 2.3 }, "{name}: {zu_hoch} mm Rest");
+            }
+        }
+    }
+}
+
+/// Relief ohne ebene Oberseite: Die Unterseite wird erkannt, und die Automatik fräst es fertig
+#[test]
+fn relief_from_stl_lies_on_its_flat_side() {
+    use crate::fraes::auto::*;
+    let k = crate::step::koerper::Koerper::aus_datei(std::path::Path::new("Testdateien/test_3d_relief.stl")).unwrap();
+    let (i, unten) = k.beste_lage().unwrap();
+    assert!(unten, "die einzige große ebene Fläche ist unten");
+    let l = k.liegend(&k.ablage_seite(i, 0, true).unwrap());
+    let r = Rohteil { rund: false, c: P::new(60.0, 50.0), w: 120.0, h: 100.0, z: l.dicke };
+    let w = Wunsch { rohteil: r, durch: 0.3, planen: true, stege: true, fasen: true, gewinde: vec![], lage_fest: false, ohne_aussen: false, flaechen: true };
+    let e = planen_liegend(&l, &default_tools(), &Settings::default(), &w).unwrap();
+    println!("== Relief {:.1} min", e.minuten);
+    for o in &e.ops {
+        println!("== T{:<2} {:<28} {:?} Z {:.2} tief {:.2}", o.tool_id, o.name, o.kind, o.z_top, o.depth);
+    }
+    println!("== {:?}", e.hinweise);
+    assert!(e.ops.iter().any(|o| o.kind == OpKind::Schruppen3d) && e.ops.iter().any(|o| o.kind == OpKind::Schlichten3d));
+    assert!(!e.hinweise.iter().any(|h| h.starts_with("Achtung") || h.starts_with("Nicht fertig") || h.starts_with("Fehler")), "{:?}", e.hinweise);
+    // Speichern und Laden behält die Fläche; ohne sie steht nur die Nummer im Rückgängig-Text
+    let p = Project { contours: e.contours, ops: e.ops, tools: default_tools(), ..Default::default() };
+    let t = crate::fraes::relief::projekt_text(&p).unwrap();
+    assert!(serde_json::to_string(&p).unwrap().len() < t.len() / 3);
+    let mut q: Project = serde_json::from_str(&t).unwrap();
+    assert_eq!(q.netze.len(), 1);
+    assert_eq!(crate::fraes::relief::netze_laden(&mut q), 0);
+    assert!(q.netze.is_empty() && q.contours.iter().any(|c| c.relief.is_some()));
+    assert_eq!(generate(&q).moves.len(), generate(&p).moves.len());
+}
+
+/// Automatik mit Rundungen und Freiformen: 3D-Bahnen nur dort, nichts zu tief, nichts vergessen
+#[test]
+fn auto_mills_curved_faces_in_3d() {
+    use crate::fraes::auto::*;
+    for f in ["test_3d_griffschale.step", "test_3d_kuppel.step"] {
+        let k = crate::step::koerper::Koerper::aus_datei(std::path::Path::new(&format!("Testdateien/{f}"))).unwrap();
+        let (i, unten) = k.beste_lage().unwrap();
+        assert!(!unten, "{f}");
+        let l = k.liegend(&k.ablage(i, 0).unwrap());
+        let w = Wunsch { rohteil: Rohteil { rund: false, c: P::new(100.0, 80.0), w: 200.0, h: 160.0, z: l.dicke + 1.0 }, durch: 0.3, planen: true, stege: true, fasen: true, gewinde: vec![], lage_fest: false, ohne_aussen: false, flaechen: true };
+        let e = planen_liegend(&l, &default_tools(), &Settings::default(), &w).unwrap();
+        println!("== {f} {:.1} min {:?} {:?}", e.minuten, e.ops.iter().map(|o| &o.name).collect::<Vec<_>>(), e.hinweise);
+        assert!(e.ops.iter().any(|o| o.kind == OpKind::Schruppen3d) && e.ops.iter().any(|o| o.kind == OpKind::Schlichten3d));
+        assert!(!e.hinweise.iter().any(|h| h.starts_with("Achtung") || h.starts_with("Fehler") || h.starts_with("Nicht fertig")), "{f}: {:?}", e.hinweise);
+        let ohne = planen_liegend(&l, &default_tools(), &Settings::default(), &Wunsch { flaechen: false, ..w }).unwrap();
+        assert!(!ohne.ops.iter().any(|o| o.kind.ist_3d()));
+    }
+}
+
+/// Mehrere Bearbeitungen mit genau demselben Außenrand: jede behält ihre Inseln
+#[test]
+fn islands_survive_identical_outlines() {
+    let r = |a: f64, b: f64| Contour { pts: vec![P::new(a, a), P::new(b, a), P::new(b, b), P::new(a, b)], closed: true, circle: None, depth: 0, parent: None, from_sketch: false, group: 0, relief: None };
+    let mut p = Project { contours: vec![r(0.0, 100.0), r(0.0, 100.0), r(20.0, 80.0), r(20.0, 80.0)], tools: default_tools(), ..Default::default() };
+    analyze_nesting(&mut p.contours);
+    for (aussen, insel) in [(0, 2), (1, 3), (0, 3), (1, 2)] {
+        let mut o = Operation::new(OpKind::Tasche, 2, vec![aussen]);
+        (o.islands, o.insel, o.nur_inseln) = (vec![insel], Some(true), true);
+        assert_eq!(pocket_areas(&p, &o), vec![(aussen, vec![insel])]);
+    }
+}
+
+/// Versatz: Das langsame, sichere Verfahren liefert dasselbe wie das schnelle
+#[test]
+fn safe_offset_agrees_with_the_fast_one() {
+    let k = |r: f64| circle_points(P::new(0.0, 0.0), r, 0.005);
+    let q = vec![P::new(-30.0, -20.0), P::new(30.0, -20.0), P::new(30.0, 25.0), P::new(-30.0, 25.0)];
+    for d in [3.0, -3.0] {
+        let summe = |l: &[Vec<P>]| l.iter().map(|l| area(l)).sum::<f64>();
+        let (a, b) = (summe(&offset_region(&vec![q.clone(), k(8.0)], d, 0.01)), summe(&offset_sicher(&[q.clone(), k(8.0)], d, 0.01)));
+        assert!((a - b).abs() < 4.0, "{d}: {a} gegen {b}");
+    }
+}
+
+/// Material umstellen: Startwerte sind plausibel, eigene Werte kommen zurück
+#[test]
+fn material_switch_keeps_own_values() {
+    use crate::fraes::material;
+    let a = WorkArea { max_rpm: 18000.0, max_feed: 3000.0, ..Default::default() };
+    let alt = default_tools();
+    let mut t = alt.clone();
+    for m in &material::LISTE {
+        material::umstellen(&mut t, m.key, &a);
+        for w in &t {
+            assert!(w.rpm <= 18000.0 && w.rpm > 500.0 && w.feed <= 3000.0 && w.feed >= 5.0 && w.stepdown > 0.0 && w.stepdown <= w.diameter * 1.01, "{} {:?}", m.name, w);
+        }
+    }
+    material::umstellen(&mut t, "alu", &a);
+    let alu = t[1].stepdown;
+    t[1].stepdown = 0.77;
+    material::umstellen(&mut t, "stahl", &a);
+    assert!(t[1].stepdown < alu && t[1].rpm < 9000.0);
+    material::umstellen(&mut t, "alu", &a);
+    assert_eq!(t[1].stepdown, 0.77);
+    material::umstellen(&mut t, "", &a);
+    for (x, y) in t.iter().zip(&alt) {
+        assert_eq!((x.rpm, x.feed, x.plunge, x.stepdown), (y.rpm, y.feed, y.plunge, y.stepdown));
     }
 }

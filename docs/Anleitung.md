@@ -2,6 +2,19 @@
 
 CAM-Programm für die eigene CNC-Drehmaschine (grblHAL) und Fräse (grblHAL oder Estlcam als Sender).
 
+## Neu in Version 0.15 (26.12.2026)
+
+**3D-Flächen fräsen.** Am einfachsten über **Automatik**: STEP oder STL wählen, Rohteil eintragen, „3D-Flächen fräsen“ angehakt lassen. Von Hand geht es so:
+
+1. 3D-Teil laden. Hat es oben keine ebene Fläche (Relief, Kuppel), die Unterseite wählen und „liegt unten“ anhaken.
+2. Links **3D → Schruppen**, Schaftfräser wählen, Umriss anklicken. Tiefe und Aufmaß sind vorgeschlagen.
+3. Links **3D → Schlichten**, Kugelfräser wählen, denselben Umriss anklicken. Bahnabstand 5–10 % vom Durchmesser ist üblich, darunter steht, wie hoch die Rillen werden.
+4. Für enge Stellen ein zweites Schlichten mit kleinerem Kugelfräser und „Nur Reste nach T…“.
+
+Jeder Schritt hat sein eigenes Werkzeug. Taschen, Bohrungen und Außenkontur bleiben normale Bearbeitungen im selben Programm. Eine eigene Kontur innerhalb des Teils begrenzt den Bereich. Gefräst wird von oben, Hinterschnitte gehen nicht.
+
+**Material.** Unter der Werkzeugtabelle Material und Steifigkeit der Fräse wählen. Die Werte sind vorsichtige Startwerte aus Richtwerttabellen: vor dem ersten Teil einen Probeschnitt machen. Was du änderst, merkt sich Chiply je Material. Einstellungen → Fräse: Höchstdrehzahl und höchsten Vorschub eintragen, dann bleiben die Vorschläge darunter.
+
 ## Neu in Version 0.14 (26.12.2026)
 
 * **Haltestege direkt einstellbar:** Anzahl, Breite, Höhe und Form stehen rechts, sobald Haltestege eingeschaltet sind. Ebenso die Werte für Schlichten, Ecken räumen und Wirbeln und die Fräsrichtung bei Konturen.
@@ -38,7 +51,7 @@ CAM-Programm für die eigene CNC-Drehmaschine (grblHAL) und Fräse (grblHAL oder
 
 **G-Code automatisch, Kreise:** Gibt es einen passenden Bohrer, wird gebohrt. Sonst fräst Chiply bis Ø20 ein Loch, darüber eine Tasche oder einen Durchbruch. Weite Durchbrüche werden nur umfahren, Haltestege halten das Mittelstück.
 
-**G-Code automatisch, was es nicht kann:** Freiformflächen, Bearbeitung von unten oder von der Seite, Gewinde erkennen (im STEP steht nur das Kernloch, darum anhaken). Spannpratzen, Backen und Reitstock kennt das Programm nicht. Immer zuerst die Simulation ansehen.
+**G-Code automatisch, was es nicht kann:** Bearbeitung von unten oder von der Seite, Gewinde erkennen (im STEP steht nur das Kernloch, darum anhaken). Spannpratzen, Backen und Reitstock kennt das Programm nicht. Immer zuerst die Simulation ansehen.
 
 ## Neu in Version 0.11 (26.12.2026)
 

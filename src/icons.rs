@@ -67,6 +67,8 @@ pub enum Icon {
     Text,
     Arrange,
     VCarve,
+    Rough3d,
+    Fine3d,
     Stock,
     Chuck,
     Tab,
@@ -148,6 +150,8 @@ fn data(i: Icon) -> &'static [(char, &'static str)] {
         Icon::Text => &[('S', "M12 4v16 M4 7V5a1 1 0 0 1 1-1h14a1 1 0 0 1 1 1v2 M9 20h6")],
         Icon::Arrange => &[('S', "M12 2v20 M15 19l-3 3-3-3 M19 9l3 3-3 3 M2 12h20 M5 9l-3 3 3 3 M9 5l3-3 3 3")],
         Icon::VCarve => &[('F', "M3 10.5h4.6L12 17l4.4-6.5H21V21H3z"), ('W', "M3 10.5h4.6L12 17l4.4-6.5H21V21H3z"), ('S', "M9.4 2.8h5.2v4.4L12 11 9.4 7.2z")],
+        Icon::Rough3d => &[('F', "M2.5 21v-3H6v-3.4h3.4v-3h5.2v3H18V18h3.5v3z"), ('S', "M2.5 21v-3H6v-3.4h3.4v-3h5.2v3H18V18h3.5v3z"), ('W', "M9 2.5h6v6H9z")],
+        Icon::Fine3d => &[('F', "M2.5 21c3.5 0 4-8 9.5-8s6 8 9.5 8z"), ('S', "M2.5 21c3.5 0 4-8 9.5-8s6 8 9.5 8z"), ('W', "M9 2.5h6v4.2a3 3 0 0 1-6 0z")],
         Icon::Stock => &[('F', "M4.6 4h14.8a1.8 1.8 0 0 1 1.8 1.8v12.4a1.8 1.8 0 0 1 -1.8 1.8h-14.8a1.8 1.8 0 0 1 -1.8 -1.8v-12.4a1.8 1.8 0 0 1 1.8 -1.8z"), ('S', "M4.6 4h14.8a1.8 1.8 0 0 1 1.8 1.8v12.4a1.8 1.8 0 0 1 -1.8 1.8h-14.8a1.8 1.8 0 0 1 -1.8 -1.8v-12.4a1.8 1.8 0 0 1 1.8 -1.8z"), ('W', "M7.2 12A4.8 4.8 0 0 1 16.8 12A4.8 4.8 0 0 1 7.2 12z")],
         Icon::Chuck => &[('F', "M2.8 12A9.2 9.2 0 0 1 21.2 12A9.2 9.2 0 0 1 2.8 12z"), ('S', "M2.8 12A9.2 9.2 0 0 1 21.2 12A9.2 9.2 0 0 1 2.8 12zM9.4 12A2.6 2.6 0 0 1 14.6 12A2.6 2.6 0 0 1 9.4 12z"), ('S', "M12 2.8v4.6M20 16.6l-4-2.3M4 16.6l4-2.3")],
         Icon::Tab => &[('F', "M3 9h18v6H3z"), ('W', "M3 9h18v6H3z"), ('S', "M3 19.5h5.5v-4h7v4H21M9 5.5l3-3 3 3M12 2.8V8")],
@@ -171,7 +175,7 @@ fn data(i: Icon) -> &'static [(char, &'static str)] {
     }
 }
 
-pub const ALL: &[Icon] = &[Icon::Step, Icon::Sketch, Icon::Dxf, Icon::Flip, Icon::Plan, Icon::Rough, Icon::Finish, Icon::RoughIn, Icon::FinishIn, Icon::Groove, Icon::PartOff, Icon::Drill, Icon::ThreadOut, Icon::ThreadIn, Icon::Relief, Icon::GCode, Icon::Machine, Icon::Select, Icon::Line, Icon::Arc, Icon::Corner, Icon::Dimension, Icon::Done, Icon::Trash, Icon::Perp, Icon::Parallel, Icon::Equal, Icon::Pause, Icon::Measure, Icon::Tangent, Icon::MillOut, Icon::MillIn, Icon::Engrave, Icon::Pocket, Icon::DrillTop, Icon::ThreadMillIn, Icon::ThreadMillOut, Icon::Circle, Icon::Rect, Icon::Tools, Icon::Gear, Icon::Cube, Icon::Width, Icon::SelAll, Icon::SameCircles, Icon::CirclePocket, Icon::Chamfer, Icon::Zero, Icon::Play, Icon::Copy, Icon::Paste, Icon::Fit, Icon::Drop, Icon::Wrench, Icon::Text, Icon::Arrange, Icon::VCarve, Icon::Stock, Icon::Chuck, Icon::Tab, Icon::Troch, Icon::More, Icon::Auto, Icon::Skip, Icon::Range, Icon::Undo, Icon::Redo, Icon::First, Icon::Last, Icon::Halt, Icon::Pen, Icon::Control, Icon::Sun, Icon::Moon, Icon::Swap, Icon::Cancel, Icon::CornerCut];
+pub const ALL: &[Icon] = &[Icon::Step, Icon::Sketch, Icon::Dxf, Icon::Flip, Icon::Plan, Icon::Rough, Icon::Finish, Icon::RoughIn, Icon::FinishIn, Icon::Groove, Icon::PartOff, Icon::Drill, Icon::ThreadOut, Icon::ThreadIn, Icon::Relief, Icon::GCode, Icon::Machine, Icon::Select, Icon::Line, Icon::Arc, Icon::Corner, Icon::Dimension, Icon::Done, Icon::Trash, Icon::Perp, Icon::Parallel, Icon::Equal, Icon::Pause, Icon::Measure, Icon::Tangent, Icon::MillOut, Icon::MillIn, Icon::Engrave, Icon::Pocket, Icon::DrillTop, Icon::ThreadMillIn, Icon::ThreadMillOut, Icon::Circle, Icon::Rect, Icon::Tools, Icon::Gear, Icon::Cube, Icon::Width, Icon::SelAll, Icon::SameCircles, Icon::CirclePocket, Icon::Chamfer, Icon::Zero, Icon::Play, Icon::Copy, Icon::Paste, Icon::Fit, Icon::Drop, Icon::Wrench, Icon::Text, Icon::Arrange, Icon::VCarve, Icon::Rough3d, Icon::Fine3d, Icon::Stock, Icon::Chuck, Icon::Tab, Icon::Troch, Icon::More, Icon::Auto, Icon::Skip, Icon::Range, Icon::Undo, Icon::Redo, Icon::First, Icon::Last, Icon::Halt, Icon::Pen, Icon::Control, Icon::Sun, Icon::Moon, Icon::Swap, Icon::Cancel, Icon::CornerCut];
 
 struct Layer {
     kind: char,

@@ -31,6 +31,8 @@ pub struct Wunsch {
     pub lage_fest: bool,
     /// nur Löcher und Taschen in der Platte, kein Umriss
     pub ohne_aussen: bool,
+    /// schräge und gewölbte Flächen mit 3D-Bahnen fräsen
+    pub flaechen: bool,
 }
 
 /// Was mit der Fläche innerhalb einer Kontur geschieht (Automatik aus einer Zeichnung)
@@ -387,14 +389,18 @@ struct Bau<'a> {
 
 impl<'a> Bau<'a> {
     fn kontur(&mut self, pts: Vec<P>) -> usize {
+        // gleicher Umriss wie schon einer: denselben nehmen
+        if let Some(i) = self.contours.iter().position(|c| c.pts.len() == pts.len() && c.pts.iter().zip(&pts).all(|(a, b)| a.dist(*b) < 1e-6)) {
+            return i;
+        }
         // Punkte auf Geraden weglassen, Kreise erkennen
         let pts = simplify(&pts, true, 0.0005);
         let circle = fit_circle(&pts, 0.01);
-        self.contours.push(Contour { pts, closed: true, circle, depth: 0, parent: None, from_sketch: false, group: 0 });
+        self.contours.push(Contour { pts, closed: true, circle, depth: 0, parent: None, from_sketch: false, group: 0, relief: None });
         self.contours.len() - 1
     }
     fn kreis(&mut self, c: P, r: f64) -> usize {
-        self.contours.push(Contour { pts: circle_points(c, r, 0.002), closed: true, circle: Some((c, r)), depth: 0, parent: None, from_sketch: false, group: 0 });
+        self.contours.push(Contour { pts: circle_points(c, r, 0.002), closed: true, circle: Some((c, r)), depth: 0, parent: None, from_sketch: false, group: 0, relief: None });
         self.contours.len() - 1
     }
     /// so weit ist über dieser Form schon alles weg
@@ -433,7 +439,41 @@ pub fn planen(k: &Koerper, ab: &Ablage, tools: &[Tool], settings: &Settings, w: 
     planen_liegend(&l, tools, settings, w)
 }
 
+/// Schräge und gewölbte Flächen eines Teils, die mit 3D-Bahnen gefräst werden
+struct Flaechen {
+    /// Bereich von oben gesehen
+    form: Vec<Vec<[f64; 2]>>,
+    tris: Vec<[[f64; 3]; 3]>,
+}
+
 pub fn planen_liegend(l: &Liegend, tools: &[Tool], settings: &Settings, w: &Wunsch) -> Result<Ergebnis, String> {
+    let (e, rest) = planen_mit(l, tools, settings, w, &[])?;
+    if !w.flaechen || rest.is_empty() {
+        return Ok(e);
+    }
+    // zusammenhängende krumme Bereiche, in denen etwas stehen geblieben ist
+    let hebt = |t: &[[f64; 3]; 3]| (t[1][0] - t[0][0]) * (t[2][1] - t[0][1]) - (t[2][0] - t[0][0]) * (t[1][1] - t[0][1]);
+    let krumm: Vec<[[f64; 3]; 3]> = l.tris.iter().filter(|t| hebt(t) > 1e-7 && (t[0][2] - t[1][2]).abs().max((t[0][2] - t[2][2]).abs()) > 1e-5).copied().collect();
+    let formen = ohne_haare(putzen(vereint(krumm.iter().map(|t| vec![t.iter().map(|p| [p[0], p[1]]).collect()]).collect())));
+    let mut fl: Vec<Flaechen> = Vec::new();
+    for form in formen {
+        let bb = BBox::of(&von(&form[0]));
+        let in_bb = |q: P| q.x >= bb.min.x && q.x <= bb.max.x && q.y >= bb.min.y && q.y <= bb.max.y;
+        let mm2: f64 = rest.iter().filter(|r| in_bb(r.0) && drin(&form, r.0)).map(|r| r.1).sum();
+        if mm2 < 3.0 {
+            continue;
+        }
+        let tris = krumm.iter().filter(|t| Some(P::new((t[0][0] + t[1][0] + t[2][0]) / 3.0, (t[0][1] + t[1][1] + t[2][1]) / 3.0)).map_or(false, |m| in_bb(m) && drin(&form, m))).copied().collect();
+        fl.push(Flaechen { form, tris });
+    }
+    if fl.is_empty() {
+        return Ok(e);
+    }
+    planen_mit(l, tools, settings, w, &fl).map(|x| x.0)
+}
+
+/// Zweiter Wert: Stellen (in Teil-Lage, mit Fläche), an denen zu viel stehen bleibt
+fn planen_mit(l: &Liegend, tools: &[Tool], settings: &Settings, w: &Wunsch, flaechen: &[Flaechen]) -> Result<(Ergebnis, Vec<(P, f64)>), String> {
     if l.tris.is_empty() || l.dicke < 0.05 {
         return Err("Das 3D-Teil hat keine brauchbaren Flächen.".into());
     }
@@ -870,7 +910,67 @@ pub fn planen_liegend(l: &Liegend, tools: &[Tool], settings: &Settings, w: &Wuns
             }
         }
     }
-    let ops = zusammenfassen(ops);
+    let mut ops = zusammenfassen(ops);
+    // ---- 3D-Flächen
+    let netz = if krumm.is_empty() { None } else { Some(super::relief::merken(&l.tris)) };
+    let relief = |grenze: bool| netz.map(|netz| super::relief::Relief { netz, lage: super::anordnen::Abb::schieben(P::new(0.0, 0.0)), z0, grenze });
+    let mut zu3d: Vec<usize> = Vec::new();
+    for (nr, f) in flaechen.iter().enumerate() {
+        let tief = f.tris.iter().flatten().map(|p| p[2]).fold(f64::INFINITY, f64::min);
+        let tiefe = -tief;
+        let kann = |k: &dyn Fn(&Tool) -> bool| -> Vec<&Tool> {
+            let alle: Vec<&Tool> = tools.iter().filter(|t| k(t)).collect();
+            let lang: Vec<&Tool> = alle.iter().copied().filter(|t| Bau::reicht(t, tiefe).is_some()).collect();
+            lang
+        };
+        let grob = kann(&|t| t.kind == ToolKind::Schaftfraeser || t.kind == ToolKind::Torusfraeser);
+        let mut fein = kann(&|t| t.kind == ToolKind::Kugelfraeser);
+        if fein.is_empty() {
+            let h = "Für glatte 3D-Flächen fehlt ein Kugelfräser, der tief genug kommt. Geschlichtet wird mit einem Schaftfräser – auf Schrägen bleiben feine Stufen. Kugelfräser in der Werkzeugliste anlegen und noch einmal starten.";
+            if !b.hinweise.iter().any(|x| x == h) {
+                b.hinweise.push(h.into());
+            }
+            fein = grob.clone();
+        }
+        let (Some(t1), Some(t2), t3) = super::relief::werkzeuge(netz.unwrap_or(0), &f.tris, &grob, &fein) else {
+            b.hinweise.push(format!("3D-Fläche: kein Fräser reicht {} mm tief – ausgelassen.", fmt(tiefe)));
+            continue;
+        };
+        // die Fräsermitte darf so weit über die Fläche hinaus, dass auch ihr Rand sauber wird
+        let weit = (t1.diameter / 2.0 + 0.5).max(t2.diameter / 2.0 + 0.1);
+        let namen = if flaechen.len() > 1 { format!(" {}", nr + 1) } else { String::new() };
+        for g in groesser(&vec![f.form.clone()], weit) {
+            let mut ks = g.iter().map(|r| {
+                let k = b.kontur(von(r));
+                zu3d.push(k);
+                k
+            });
+            let Some(k) = ks.next() else { continue };
+            let inseln: Vec<usize> = ks.collect();
+            for (art, t) in [(OpKind::Schruppen3d, Some(t1)), (OpKind::Schlichten3d, Some(t2)), (OpKind::Schlichten3d, t3)] {
+                let Some(t) = t else { continue };
+                let mut o = Operation::new(art, t.id, vec![k]);
+                o.name = format!("{}{namen}", art.label());
+                o.islands = inseln.clone();
+                o.z_top = z0;
+                o.depth = tiefe;
+                // waagrechte Flächen macht der Schaftfräser als Tasche
+                o.ohne_eben = art == OpKind::Schlichten3d;
+                if ops.last().map_or(false, |l| l.kind == OpKind::Schlichten3d && l.contours == o.contours) {
+                    o.rest_tool = t2.id;
+                    o.name += " – Reste";
+                }
+                ops.push(o);
+            }
+        }
+    }
+    for (k, c) in b.contours.iter_mut().enumerate() {
+        if zu3d.contains(&k) {
+            c.relief = relief(true);
+        } else if aussen.contains(&k) {
+            c.relief = relief(false);
+        }
+    }
     let mut p = Project { contours: b.contours, ops, tools: tools.to_vec(), settings: settings.clone(), stock: Some(w.rohteil.clone()), ..Default::default() };
     // ins Rohteil legen
     let lage = if w.lage_fest {
@@ -890,14 +990,14 @@ pub fn planen_liegend(l: &Liegend, tools: &[Tool], settings: &Settings, w: &Wuns
     let prog = cam::generate(&p);
     b.hinweise.extend(prog.errors.iter().map(|e| format!("Fehler: {e}")));
     b.hinweise.extend(prog.warnings.iter().filter(|w| w.contains("Nachbarteil")).map(|w| format!("Achtung: {w}")));
-    let (zeit, mut fehlt) = vergleichen(&p, &prog, &h, l, z0, w, &lage);
+    let (zeit, mut fehlt, rest) = vergleichen(&p, &prog, &h, l, z0, w, &lage);
     b.hinweise.append(&mut fehlt);
     // von oben nicht erreichbar
     let hinten: f64 = l.tris.iter().filter(|t| hebt(t) < -1e-7 && (t[0][2] + t[1][2] + t[2][2]) / 3.0 > -l.dicke + 0.01).map(|t| -hebt(t) / 2.0).sum();
     if hinten > 0.5 {
         b.hinweise.push("Von unten ist auch etwas zu fräsen (Taschen, Fasen oder Hinterschnitte an der Rückseite). Das geht nur nach dem Umspannen und ist nicht im Programm.".into());
     }
-    Ok(Ergebnis { minuten: zeit / 60.0, werkzeuge: laufweg::tool_changes(&p.ops), contours: p.contours, ops: p.ops, hinweise: b.hinweise })
+    Ok((Ergebnis { minuten: zeit / 60.0, werkzeuge: laufweg::tool_changes(&p.ops), contours: p.contours, ops: p.ops, hinweise: b.hinweise }, rest))
 }
 
 /// ab diesem Durchmesser ist ein Kreis eine Tasche oder ein Durchbruch und kein Loch mehr
@@ -927,7 +1027,7 @@ fn ordnen(p: &Project) -> Vec<Operation> {
         let (a, b) = (&o[i], &o[j]);
         let spaet = |o: &Operation| match o.kind {
             OpKind::KonturAussen => 3,
-            OpKind::Fase => 1,
+            OpKind::Fase | OpKind::Schlichten3d => 1,
             _ => 0,
         };
         // Außenkontur zuletzt, Fase nach dem, was sie berührt
@@ -937,7 +1037,14 @@ fn ordnen(p: &Project) -> Vec<Operation> {
         if spaet(a) > spaet(b) {
             return false;
         }
-        nah(i, j) && (b.z_top < a.z_top - 1e-6 || spaet(b) > spaet(a) || b.rest_tool != 0 && a.rest_tool == 0 && a.kind == OpKind::Tasche && b.z_top <= a.z_top + 1e-6 || b.kind == OpKind::GewindeInnen && a.kind != b.kind && a.contours.iter().any(|c| b.contours.contains(c)))
+        // 3D schruppen gleich nach dem Planen
+        if a.kind == OpKind::Schruppen3d && b.kind != OpKind::Schruppen3d && nah(i, j) && b.z_top <= a.z_top + 1e-6 {
+            return true;
+        }
+        if b.kind == OpKind::Schruppen3d && a.kind != OpKind::Schruppen3d && a.z_top <= b.z_top + 1e-6 {
+            return false;
+        }
+        nah(i, j) && (b.z_top < a.z_top - 1e-6 || spaet(b) > spaet(a) || b.rest_tool != 0 && a.rest_tool == 0 && a.kind == b.kind && b.z_top <= a.z_top + 1e-6 || b.kind == OpKind::GewindeInnen && a.kind != b.kind && a.contours.iter().any(|c| b.contours.contains(c)))
     };
     let vor: Vec<Vec<usize>> = (0..n).map(|j| (0..n).filter(|&i| i != j && muss(i, j)).collect()).collect();
     // Suche über die Werkzeugfolge: mit einem Werkzeug immer alles machen, was schon geht
@@ -1099,12 +1206,12 @@ fn einlegen(p: &mut Project, aussen: &[usize], r: &Rohteil, hin: &mut Vec<String
 }
 
 /// Fertiges Programm simulieren und mit dem 3D-Teil vergleichen
-fn vergleichen(p: &Project, prog: &cam::Program, h: &Hoehen, l: &Liegend, z0: f64, w: &Wunsch, lage: &super::anordnen::Abb) -> (f64, Vec<String>) {
+fn vergleichen(p: &Project, prog: &cam::Program, h: &Hoehen, l: &Liegend, z0: f64, w: &Wunsch, lage: &super::anordnen::Abb) -> (f64, Vec<String>, Vec<(P, f64)>) {
     let mut hin = Vec::new();
     let (segs, zeit) = cam::timed(&prog.moves, P3::new(0.0, 0.0, p.settings.safe_z), p.settings.rapid_feed);
     let mut bb = p.part_bbox();
     if !bb.is_valid() || segs.is_empty() {
-        return (zeit, hin);
+        return (zeit, hin, Vec::new());
     }
     bb.add(P::new(bb.min.x - 1.0, bb.min.y - 1.0));
     bb.add(P::new(bb.max.x + 1.0, bb.max.y + 1.0));
@@ -1170,18 +1277,22 @@ fn vergleichen(p: &Project, prog: &cam::Program, h: &Hoehen, l: &Liegend, z0: f6
     }
     let mut seen = vec![false; nx * ny];
     let mut reste: Vec<(u8, f64, f64, P)> = Vec::new();
+    let mut stellen: Vec<(P, f64)> = Vec::new();
     for s in 0..nx * ny {
         if art[s] == 0 || seen[s] {
             continue;
         }
         let mut st = vec![s];
+        let mut teil = Vec::new();
         seen[s] = true;
-        let (mut n, mut max, mut sx, mut sy) = (0usize, 0.0f64, 0.0, 0.0);
+        let (mut n, mut max, mut schlimm) = (0usize, 0.0f64, s);
         while let Some(k) = st.pop() {
             n += 1;
-            max = max.max((hm.h[k] as f64 - soll[k].unwrap_or(0.0)).abs());
-            sx += (k % nx) as f64;
-            sy += (k / nx) as f64;
+            teil.push(k);
+let d = (hm.h[k] as f64 - soll[k].unwrap_or(0.0)).abs();
+            if d > max {
+                (max, schlimm) = (d, k);
+            }
             for q in [k.wrapping_sub(1), k + 1, k.wrapping_sub(nx), k + nx] {
                 if q < nx * ny && !seen[q] && art[q] == art[s] {
                     seen[q] = true;
@@ -1190,8 +1301,11 @@ fn vergleichen(p: &Project, prog: &cam::Program, h: &Hoehen, l: &Liegend, z0: f6
             }
         }
         let a = n as f64 * hm.cell * hm.cell;
+        if a > 1.0 && art[s] == 2 {
+            stellen.extend(teil.iter().map(|k| (rueck(P::new(hm.x0 + ((k % nx) as f64 + 0.5) * hm.cell, hm.y0 + ((k / nx) as f64 + 0.5) * hm.cell)), hm.cell * hm.cell)));
+        }
         if a > 0.25 {
-            reste.push((art[s], a, max, P::new(hm.x0 + (sx / n as f64 + 0.5) * hm.cell, hm.y0 + (sy / n as f64 + 0.5) * hm.cell)));
+            reste.push((art[s], a, max, P::new(hm.x0 + ((schlimm % nx) as f64 + 0.5) * hm.cell, hm.y0 + ((schlimm / nx) as f64 + 0.5) * hm.cell)));
         }
     }
     reste.sort_by(|p, q| q.1.total_cmp(&p.1));
@@ -1209,5 +1323,5 @@ fn vergleichen(p: &Project, prog: &cam::Program, h: &Hoehen, l: &Liegend, z0: f6
     for r in steht.iter().filter(|r| r.1 >= 6.0).take(5) {
         hin.push(format!("Nicht fertig bei {}: {} mm² bleiben bis zu {} mm zu hoch (Rundung, Schräge oder Freiform – bitte von Hand ergänzen).", ort(r), r.1.round(), fmt(r.2)));
     }
-    (zeit, hin)
+    (zeit, hin, stellen)
 }

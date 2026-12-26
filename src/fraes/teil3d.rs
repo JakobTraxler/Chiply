@@ -24,6 +24,8 @@ pub struct Teil3d {
     maus: Option<(usize, Arc<MeshData>)>,
     wahl: Option<usize>,
     viertel: i32,
+    /// die gewählte Fläche liegt unten auf dem Tisch
+    unten: bool,
     tiefer: bool,
     lage: Option<Ablage>,
     cam: Cam3,
@@ -43,7 +45,7 @@ pub enum Ergebnis {
     Offen,
     Zu,
     /// DXF-Text in die Zeichnung übernehmen
-    Nehmen(String),
+    Nehmen(String, Option<(u64, [f64; 2])>),
     /// fertige Konturen und Bearbeitungen
     Fertig(Box<auto::Ergebnis>, Rohteil),
     /// anderes 3D-Teil wählen (G-Code automatisch)
@@ -61,6 +63,8 @@ struct AutoUi {
     planen: bool,
     stege: bool,
     fasen: bool,
+    /// 3D-Bahnen für schräge und gewölbte Flächen
+    flaechen: bool,
     /// Lochgrößen: Ø, Anzahl, möglicher Gewindename, gewünscht
     loecher: Vec<(f64, usize, Option<&'static str>, bool)>,
     groesse: [f64; 3],
@@ -76,7 +80,7 @@ impl Teil3d {
     /// Fenster für „G-Code automatisch“ einrichten
     pub fn auto_modus(&mut self, vorgabe: Option<Rohteil>, tools: Vec<Tool>, settings: Settings, ersetzt: bool) {
         let r = vorgabe.clone().unwrap_or(Rohteil { rund: false, c: P::new(0.0, 0.0), w: 0.0, h: 0.0, z: 0.0 });
-        self.auto = Some(AutoUi { fest: vorgabe.is_some(), vorgabe, rohteil: r, durch: 0.3, planen: true, stege: true, fasen: true, loecher: Vec::new(), groesse: [0.0; 3], tools, settings, lauf: None, fehler: None, ersetzt });
+        self.auto = Some(AutoUi { fest: vorgabe.is_some(), vorgabe, rohteil: r, durch: 0.3, planen: true, stege: true, fasen: true, flaechen: true, loecher: Vec::new(), groesse: [0.0; 3], tools, settings, lauf: None, fehler: None, ersetzt });
         self.fehler = None;
         if self.rx.is_none() {
             self.auto_vorbereiten();
@@ -89,8 +93,12 @@ impl Teil3d {
     /// Oberseite vorschlagen, Löcher suchen, Rohteil vorausfüllen
     fn auto_vorbereiten(&mut self) {
         if self.wahl.is_none() {
-            match self.k.beste_oberseite() {
-                Some(i) => self.waehle(i),
+            match self.k.beste_lage() {
+                Some((i, u)) => {
+                    self.unten = u;
+                    self.tiefer = !u; // ohne ebene Oberseite genügt der Umriss
+                    self.waehle(i)
+                }
                 None => return,
             }
         }
@@ -122,7 +130,7 @@ impl Teil3d {
 
     fn auto_start(&mut self) {
         let (Some(a), Some(ab)) = (self.auto.as_mut(), self.lage) else { return };
-        let w = Wunsch { rohteil: a.rohteil.clone(), durch: a.durch, planen: a.planen, stege: a.stege, fasen: a.fasen, gewinde: a.loecher.iter().filter(|l| l.3).map(|l| l.0).collect(), lage_fest: false, ohne_aussen: false };
+        let w = Wunsch { rohteil: a.rohteil.clone(), durch: a.durch, planen: a.planen, stege: a.stege, fasen: a.fasen, gewinde: a.loecher.iter().filter(|l| l.3).map(|l| l.0).collect(), lage_fest: false, ohne_aussen: false, flaechen: a.flaechen };
         let (k, tools, set) = (self.k.clone(), a.tools.clone(), a.settings.clone());
         let (tx, rx) = channel();
         std::thread::spawn(move || {
@@ -168,7 +176,8 @@ impl Teil3d {
             ui.label("Dicke (Z)");
             neu |= mm(ui, &mut r.z);
             ui.end_row();
-            if neu {
+            // solange das Teil noch lädt, sind die Felder leer – das ist keine Eingabe
+            if neu && a.groesse[2] > 0.0 {
                 // vordere linke Ecke bleibt
                 r.c = P::new(x0 + r.w / 2.0, y0 + r.h / 2.0);
                 a.fest = true;
@@ -192,6 +201,7 @@ impl Teil3d {
         }
         kopf(ui, "Einstellungen");
         ui.checkbox(&mut a.fasen, "Fasen fräsen");
+        ui.checkbox(&mut a.flaechen, "3D-Flächen fräsen").on_hover_text("Rundungen, Schrägen und Freiformen mit einem Schaftfräser schruppen und mit einem Kugelfräser schlichten. Nur dort, wo die übrigen Bearbeitungen etwas stehen lassen.");
         ui.checkbox(&mut a.stege, "Haltestege").on_hover_text("Halten das Teil und ausgeschnittene Stücke bis zum Schluss fest");
         ui.horizontal(|ui| {
             ui.label("Durchbrüche tiefer um");
@@ -253,6 +263,7 @@ impl Teil3d {
             maus: None,
             wahl: None,
             viertel: 0,
+            unten: false,
             tiefer: true,
             linien: Vec::new(),
             dazu: false,
@@ -348,7 +359,7 @@ impl Teil3d {
             self.viertel = 0;
         }
         self.wahl = Some(i);
-        self.lage = self.k.ablage(i, self.viertel);
+        self.lage = self.k.ablage_seite(i, self.viertel, self.unten);
         self.baue();
         self.auto_lage();
         self.cam.yaw = -0.5;
@@ -372,7 +383,9 @@ impl Teil3d {
                     self.baue();
                     if self.auto.is_some() {
                         self.auto_vorbereiten();
-                    } else if let Some(i) = self.k.beste_oberseite() {
+                    } else if let Some((i, u)) = self.k.beste_lage() {
+                        self.unten = u;
+                    self.tiefer = !u; // ohne ebene Oberseite genügt der Umriss
                         self.waehle(i); // Vorschlag, eine andere Fläche geht genauso
                     }
                     if let Some(i) = std::env::var("CHIPLY_FLAECHE").ok().and_then(|v| v.parse().ok()) {
@@ -397,9 +410,23 @@ impl Teil3d {
         let name = self.pfad.file_name().unwrap_or_default().to_string_lossy().to_string();
         let w = egui::Window::new(format!("{} – {name}", if self.auto.is_some() { "G-Code automatisch" } else { "3D-Teil in Zeichnung umwandeln" })).id(egui::Id::new("teil3d")).order(egui::Order::Foreground).open(&mut offen).collapsible(false).resizable(false).fixed_size(size).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO);
         w.show(ctx, |ui| {
+            let mut unten = self.unten;
             let schritt = if self.wahl.is_some() { "Die blaue Fläche liegt beim Fräsen oben. Passt das nicht, eine andere ebene Fläche anklicken." } else { "Klicke die ebene Fläche an, die beim Fräsen oben liegen soll." };
             let schritt = if self.auto.is_some() { "Die farbige Fläche liegt beim Fräsen oben. Passt das nicht, eine andere ebene Fläche anklicken." } else { schritt };
-            ui.label(RichText::new(schritt.replace("blaue ", "farbige ")).size(14.5).strong());
+            let schritt = if self.unten { "Die farbige Fläche liegt beim Fräsen unten auf dem Tisch. Passt das nicht, eine andere ebene Fläche anklicken." } else { schritt };
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(schritt.replace("blaue ", "farbige ")).size(14.5).strong());
+                if self.wahl.is_some() {
+                    ui.checkbox(&mut unten, "liegt unten").on_hover_text("Die gewählte Fläche ist die Auflage. Praktisch bei Reliefs und Kuppeln, die oben keine ebene Fläche haben.");
+                }
+            });
+            if unten != self.unten {
+                self.unten = unten;
+                self.tiefer = !unten;
+                if let Some(i) = self.wahl {
+                    self.waehle(i);
+                }
+            }
             if self.rest > 0 {
                 ui.label(RichText::new(format!("Danach {} noch {} {}.", if self.rest == 1 { "kommt" } else { "kommen" }, self.rest, if self.rest == 1 { "Datei" } else { "Dateien" })).size(12.5).color(MUTED));
             }
@@ -429,7 +456,7 @@ impl Teil3d {
                 let da = self.wahl.is_some();
                 if ui.add_enabled(da, egui::Button::new("90° drehen")).on_hover_text("Zeichnung um eine Vierteldrehung weiterdrehen").clicked() {
                     self.viertel += 1;
-                    self.lage = self.wahl.and_then(|i| self.k.ablage(i, self.viertel));
+                    self.lage = self.wahl.and_then(|i| self.k.ablage_seite(i, self.viertel, self.unten));
                     self.baue();
                     self.cam.fitted = false;
                 }
@@ -443,7 +470,12 @@ impl Teil3d {
                     let b = egui::Button::new(RichText::new(if self.dazu { "Zur Zeichnung dazu" } else { "In Fräsen übernehmen" }).strong().color(crate::theme::ON_ACCENT)).fill(crate::theme::accent());
                     if ui.add_enabled(da, b).clicked() {
                         if let Some(d) = self.zeichnung() {
-                            erg = Ergebnis::Nehmen(d);
+                            // das Netz kommt mit: so lassen sich danach auch 3D-Flächen fräsen
+                            let netz = self.lage.as_ref().map(|ab| self.k.liegend(ab)).filter(|l| !l.tris.is_empty()).map(|l| {
+                                let lo = l.tris.iter().flatten().fold([f64::INFINITY; 2], |a, p| [a[0].min(p[0]), a[1].min(p[1])]);
+                                (super::relief::merken(&l.tris), lo)
+                            });
+                            erg = Ergebnis::Nehmen(d, netz);
                         }
                     }
                     if ui.add_enabled(da, egui::Button::new("DXF speichern…")).clicked() {

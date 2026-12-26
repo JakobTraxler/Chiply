@@ -39,6 +39,8 @@ impl App {
         self.auto_zeichnung = None;
         self.auto_bericht = None;
         self.prog_key.clear();
+        self.rechnet = None;
+        self.sim_dann = false;
         self.prog = None;
         self.preview_hm = None;
         self.view.fitted = false;

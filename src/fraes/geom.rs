@@ -479,7 +479,58 @@ pub fn offset_region(loops: &[Vec<P>], d: f64, tol: f64) -> Vec<Vec<P>> {
             lost = v;
         }
     }
-    best
+    if d.abs() < 1e-9 || versatz_stimmt(loops, &best, d) {
+        return best;
+    }
+    // Umrisse aus 3D-Netzen haben winzige Zacken, daran kann der schnelle Weg scheitern: mit geglätteter Kante, …
+    for k in [0.1, 0.5] {
+        let glatt: Vec<Vec<P>> = loops.iter().map(|l| simplify(l, true, k * tol)).filter(|l| l.len() > 2).collect();
+        let l = offset_try(&glatt, d, tol).0;
+        if versatz_stimmt(loops, &l, d) {
+            return l;
+        }
+    }
+    // … sonst langsam und sicher: Streifen um alle Kanten dazu bzw. weg
+    offset_sicher(loops, d, tol)
+}
+
+/// Grobe Probe: Beim Schrumpfen darf kein Punkt des alten Randes mehr im neuen Bereich liegen, beim Wachsen müssen es alle.
+/// Fehlt im Ergebnis eine Wand oder eine Insel, fällt das hier auf.
+fn versatz_stimmt(alt: &[Vec<P>], neu: &[Vec<P>], d: f64) -> bool {
+    let bb: Vec<BBox> = neu.iter().map(|l| BBox::of(l)).collect();
+    let drin = |q: P| neu.iter().zip(&bb).filter(|(l, b)| q.x >= b.min.x && q.x <= b.max.x && q.y >= b.min.y && q.y <= b.max.y && point_in_poly(q, l)).count() % 2 == 1;
+    alt.iter().filter(|l| l.len() > 2).all(|l| {
+        let st = (l.len() / 24).max(1);
+        l.iter().step_by(st).all(|q| drin(*q) == (d < 0.0))
+    })
+}
+
+pub(super) fn offset_sicher(loops: &[Vec<P>], d: f64, tol: f64) -> Vec<Vec<P>> {
+    use i_overlay::core::{fill_rule::FillRule, overlay_rule::OverlayRule};
+    use i_overlay::float::single::SingleFloatOverlay;
+    let r = d.abs();
+    let n = ((std::f64::consts::PI / (1.0 - (tol / r).min(0.5)).acos()).ceil() as usize).clamp(12, 96);
+    // außen am Kreis, damit nirgends zu wenig Abstand bleibt
+    let ra = r / (std::f64::consts::PI / n as f64).cos();
+    let region: Vec<Vec<[f64; 2]>> = orient_region(loops).iter().map(|l| l.iter().map(|p| [p.x, p.y]).collect()).collect();
+    let mut streifen: Vec<Vec<[f64; 2]>> = Vec::new();
+    for l in loops {
+        let l = simplify(l, true, 0.1 * tol);
+        for k in 0..l.len() {
+            let (a, b) = (l[k], l[(k + 1) % l.len()]);
+            streifen.push((0..n).map(|i| P::polar(a, ra, std::f64::consts::TAU * i as f64 / n as f64)).map(|p| [p.x, p.y]).collect());
+            if a.dist(b) > 1e-6 {
+                let v = b.sub(a).norm().left().mul(r);
+                streifen.push([a.sub(v), b.sub(v), b.add(v), a.add(v)].map(|p| [p.x, p.y]).to_vec());
+            }
+        }
+    }
+    let leer: Vec<Vec<[f64; 2]>> = Vec::new();
+    let rand = streifen.overlay(&leer, OverlayRule::Subject, FillRule::NonZero);
+    let region = region.overlay(&leer, OverlayRule::Subject, FillRule::EvenOdd);
+    let f = region.overlay(&rand, if d > 0.0 { OverlayRule::Difference } else { OverlayRule::Union }, FillRule::NonZero);
+    let l: Vec<Vec<P>> = f.into_iter().flatten().map(|l| simplify(&l.iter().map(|p| P::new(p[0], p[1])).collect::<Vec<_>>(), true, 0.2 * tol)).filter(|l| l.len() > 2 && area(l).abs() > tol * tol).collect();
+    orient_region(&l)
 }
 
 /// Ein Versuch; dazu die Länge der Bahnstücke, die keine Schleife ergeben haben

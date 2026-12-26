@@ -22,6 +22,9 @@ pub struct Contour {
     /// Gruppe (0 = keine): ein Klick wählt alle Konturen der Gruppe
     #[serde(default)]
     pub group: u32,
+    /// 3D-Fläche zu dieser Kontur (zum 3D-Fräsen). Liegt bei der Kontur, damit sie beim Kopieren und Ausrichten mitgeht.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relief: Option<super::relief::Relief>,
 }
 
 impl Contour {
@@ -55,11 +58,11 @@ pub fn build_contours(raw: Vec<RawPath>, join_tol: f64) -> Vec<Contour> {
             continue;
         }
         if r.closed {
-            out.push(Contour { pts: r.pts, closed: true, circle: r.circle, depth: 0, parent: None, from_sketch: false, group: 0 });
+            out.push(Contour { pts: r.pts, closed: true, circle: r.circle, depth: 0, parent: None, from_sketch: false, group: 0, relief: None });
         } else if r.pts.len() > 2 && r.pts[0].dist(*r.pts.last().unwrap()) <= join_tol {
             let mut p = r.pts;
             p.pop();
-            out.push(Contour { pts: p, closed: true, circle: None, depth: 0, parent: None, from_sketch: false, group: 0 });
+            out.push(Contour { pts: p, closed: true, circle: None, depth: 0, parent: None, from_sketch: false, group: 0, relief: None });
         } else {
             open.push(r.pts);
         }
@@ -170,7 +173,7 @@ pub fn build_contours(raw: Vec<RawPath>, join_tol: f64) -> Vec<Contour> {
         }
         let chain = simplify(&chain, closed, 1e-5);
         if chain.len() >= 2 {
-            out.push(Contour { pts: chain, closed, circle: None, depth: 0, parent: None, from_sketch: false, group: 0 });
+            out.push(Contour { pts: chain, closed, circle: None, depth: 0, parent: None, from_sketch: false, group: 0, relief: None });
         }
     }
     // Kreise erkennen
@@ -205,7 +208,7 @@ pub fn contours_from_sketch(sk: &crate::sketch::Sketch) -> Vec<Contour> {
         .map(|(pts, closed, circle)| {
             let pts: Vec<P> = pts.iter().map(|q| P::new(q.x, q.y)).collect();
             let circle = circle.map(|(c, r)| (P::new(c.x, c.y), r)).or_else(|| if closed { crate::fraes::geom::fit_circle(&pts, 0.01) } else { None });
-            Contour { pts, closed, circle, depth: 0, parent: None, from_sketch: true, group: 0 }
+            Contour { pts, closed, circle, depth: 0, parent: None, from_sketch: true, group: 0, relief: None }
         })
         .collect()
 }
@@ -366,6 +369,32 @@ pub struct Tool {
     /// Bohren mit diesem Werkzeug: eigener Vorschub mm/min (0 = Eintauchvorschub)
     #[serde(default)]
     pub drill_feed: f64,
+    /// Material, zu dem die Werte oben gehören (leer = eigene Werte)
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub material: String,
+    /// Werte für andere Materialien
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub schnitt: Vec<Schnitt>,
+}
+
+/// Schnittwerte eines Werkzeugs für ein Material
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Schnitt {
+    pub material: String,
+    pub rpm: f64,
+    pub feed: f64,
+    pub plunge: f64,
+    pub stepdown: f64,
+    #[serde(default)]
+    pub vc: f64,
+    #[serde(default)]
+    pub fz: f64,
+    #[serde(default)]
+    pub fin_feed: f64,
+    #[serde(default)]
+    pub fin_rpm: f64,
+    #[serde(default)]
+    pub drill_feed: f64,
 }
 
 impl Default for Tool {
@@ -398,6 +427,8 @@ impl Default for Tool {
             fin_feed: 0.0,
             fin_rpm: 0.0,
             drill_feed: 0.0,
+            material: String::new(),
+            schnitt: Vec::new(),
         }
     }
 }
@@ -510,6 +541,8 @@ pub fn default_tools() -> Vec<Tool> {
         Tool { id: 3, name: "Bohrer".into(), kind: ToolKind::Bohrer, diameter: 5.0, flutes: 2, rpm: 3000.0, feed: 300.0, plunge: 150.0, stepdown: 2.0, angle: 118.0, teeth: 1, ..Tool::default() },
         Tool { id: 4, name: "Gravierstichel 60°".into(), kind: ToolKind::Gravierstichel, diameter: 3.175, flutes: 1, rpm: 18000.0, feed: 600.0, plunge: 200.0, stepdown: 0.3, angle: 60.0, teeth: 1, ..Tool::default() },
         Tool { id: 5, name: "Gewindefräser Einzahn".into(), kind: ToolKind::Gewindefraeser, diameter: 6.0, flutes: 3, rpm: 10000.0, feed: 400.0, plunge: 200.0, stepdown: 1.0, angle: 60.0, teeth: 1, ..Tool::default() },
+        Tool { id: 6, name: "Kugelfräser".into(), kind: ToolKind::Kugelfraeser, diameter: 6.0, flutes: 2, rpm: 16000.0, feed: 1200.0, plunge: 400.0, stepdown: 1.0, teeth: 1, ..Tool::default() },
+        Tool { id: 7, name: "Kugelfräser".into(), kind: ToolKind::Kugelfraeser, diameter: 3.0, flutes: 2, rpm: 18000.0, feed: 900.0, plunge: 300.0, stepdown: 0.5, teeth: 1, ..Tool::default() },
         Tool { id: 10, name: "Fasenfräser 90°".into(), kind: ToolKind::Fasenfraeser, diameter: 10.0, flutes: 2, rpm: 12000.0, feed: 800.0, plunge: 250.0, stepdown: 1.0, angle: 90.0, teeth: 1, tip_d: 0.5, ..Tool::default() },
     ]
 }
@@ -531,6 +564,10 @@ pub enum OpKind {
     Fase,
     /// V-Carving: Tiefe folgt der Breite der Form
     VCarve,
+    /// 3D-Fläche ebenenweise ausräumen
+    Schruppen3d,
+    /// 3D-Fläche glatt nachfahren
+    Schlichten3d,
 }
 
 impl OpKind {
@@ -546,6 +583,8 @@ impl OpKind {
             OpKind::Kreistasche => "Kreistasche",
             OpKind::Fase => "Fase",
             OpKind::VCarve => "V-Carving",
+            OpKind::Schruppen3d => "3D Schruppen",
+            OpKind::Schlichten3d => "3D Schlichten",
         }
     }
     pub fn help(&self) -> &'static str {
@@ -560,9 +599,11 @@ impl OpKind {
             OpKind::Kreistasche => "Wie in Estlcam: Bohrungen, die größer als der Fräser sind. Helix nach unten und Kreisbahnen nach außen – schneller und schonender als Kontur innen + Tasche. Kleine Löcher in einer durchgehenden Helix bis zum Grund.",
             OpKind::Fase => "Fase an der Oberkante mit dem Fasenfräser (oder Gravierstichel). Außenkonturen werden außen, Löcher und Taschen innen angefast. Fasenbreite eintragen – Lage und Tiefe rechnet das Programm aus Spitzenwinkel und Spitzen-Ø.",
             OpKind::VCarve => "Schriften und Verzierungen mit dem V-Stichel: Wo die Form breit ist, fährt er tief, in den Ecken läuft er spitz nach oben aus – wie mit dem Schnitzmesser gemacht. Bei Buchstaben alle Konturen wählen, auch die Innenteile.",
+            OpKind::Schruppen3d => "Räumt eine 3D-Fläche (aus STEP oder STL) Ebene für Ebene aus und lässt ein Aufmaß stehen. Am besten mit einem Schaftfräser. Umriss des 3D-Teils anklicken.",
+            OpKind::Schlichten3d => "Fährt die 3D-Fläche glatt ab, am besten mit einem Kugelfräser. Flache Bereiche in Zeilen, steile in Höhenlinien. Vorher mit „3D Schruppen“ ausräumen.",
         }
     }
-    pub const ALL: [OpKind; 10] = [
+    pub const ALL: [OpKind; 12] = [
         OpKind::KonturAussen,
         OpKind::KonturInnen,
         OpKind::AufLinie,
@@ -573,7 +614,12 @@ impl OpKind {
         OpKind::Kreistasche,
         OpKind::Fase,
         OpKind::VCarve,
+        OpKind::Schruppen3d,
+        OpKind::Schlichten3d,
     ];
+    pub fn ist_3d(&self) -> bool {
+        matches!(self, OpKind::Schruppen3d | OpKind::Schlichten3d)
+    }
     pub fn is_thread(&self) -> bool {
         matches!(self, OpKind::GewindeInnen | OpKind::GewindeAussen)
     }
@@ -589,6 +635,8 @@ impl OpKind {
             OpKind::GewindeInnen | OpKind::GewindeAussen => [236, 72, 153],
             OpKind::Fase => [20, 184, 166],
             OpKind::VCarve => [110, 120, 250],
+            OpKind::Schruppen3d => [214, 106, 60],
+            OpKind::Schlichten3d => [30, 176, 220],
         }
     }
 }
@@ -729,6 +777,39 @@ pub struct Operation {
     /// Fase: innen oder außen an der Kontur (None = nach Verschachtelung)
     #[serde(default)]
     pub fase_innen: Option<bool>,
+    /// 3D Schlichten: Zeilen, Höhenlinien oder beides
+    #[serde(default)]
+    pub bahn3d: Bahn3d,
+    /// 3D Schlichten: waagrechte Flächen auslassen
+    #[serde(default)]
+    pub ohne_eben: bool,
+}
+
+/// Bahnen beim 3D-Schlichten
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Bahn3d {
+    #[default]
+    Beides,
+    Zeilen,
+    Hoehenlinien,
+}
+
+impl Bahn3d {
+    pub const ALL: [Bahn3d; 3] = [Bahn3d::Beides, Bahn3d::Zeilen, Bahn3d::Hoehenlinien];
+    pub fn label(&self) -> &'static str {
+        match self {
+            Bahn3d::Beides => "Automatisch",
+            Bahn3d::Zeilen => "Zeilen",
+            Bahn3d::Hoehenlinien => "Höhenlinien",
+        }
+    }
+    pub fn help(&self) -> &'static str {
+        match self {
+            Bahn3d::Beides => "Flache Bereiche in Zeilen, steile in Höhenlinien. Überall gleichmäßig glatt.",
+            Bahn3d::Zeilen => "Parallele Bahnen über die ganze Fläche. Gut für flache Reliefs; an steilen Wänden bleiben Rillen.",
+            Bahn3d::Hoehenlinien => "Rundherum auf gleicher Höhe, Ebene für Ebene. Gut für steile Wände; flache Bereiche werden grob.",
+        }
+    }
 }
 
 fn adapt_default() -> f64 {
@@ -893,24 +974,25 @@ impl Operation {
                 OpKind::GewindeInnen | OpKind::GewindeAussen => 10.0,
                 OpKind::Fase => 0.0,
                 OpKind::VCarve => 5.0,
+                OpKind::Schruppen3d | OpKind::Schlichten3d => 10.0,
                 _ => 3.0,
             },
             stepdown: 0.0,
             climb: true,
-            allowance: 0.0,
+            allowance: if kind == OpKind::Schruppen3d { 0.3 } else { 0.0 },
             ramp_angle: 3.0,
             tabs: false,
             tab_count: 4,
             tab_width: 4.0,
             tab_height: 1.0,
             tab_at: Vec::new(),
-            stepover_pct: 45.0,
+            stepover_pct: if kind == OpKind::Schlichten3d { 8.0 } else { 45.0 },
             peck: 0.0,
             dwell: 0.0,
             thread: ThreadParams::default(),
             strategy: PocketStrategy::Konturparallel,
             line_angle: 0.0,
-            entry: if matches!(kind, OpKind::Tasche | OpKind::Kreistasche) { Entry::Helix } else { Entry::Rampe },
+            entry: if matches!(kind, OpKind::Tasche | OpKind::Kreistasche | OpKind::Schruppen3d) { Entry::Helix } else { Entry::Rampe },
             helix_pct: helix_default(),
             finish_pass: false,
             finish_allow: finish_allow_default(),
@@ -932,6 +1014,8 @@ impl Operation {
             islands: Vec::new(),
             nur_inseln: false,
             fase_innen: None,
+            bahn3d: Bahn3d::Beides,
+            ohne_eben: false,
         }
     }
 }
@@ -1013,11 +1097,18 @@ pub struct WorkArea {
     /// höchster Arbeitsvorschub mm/min (0 = keine Prüfung)
     #[serde(default)]
     pub max_feed: f64,
+    /// Steifigkeit für die Schnittwert-Vorschläge: 0 leicht, 1 mittel, 2 stabil
+    #[serde(default = "mittel")]
+    pub steif: u8,
+}
+
+fn mittel() -> u8 {
+    1
 }
 
 impl Default for WorkArea {
     fn default() -> Self {
-        WorkArea { enabled: false, x: 600.0, y: 400.0, z: 100.0, zero: None, name: "Meine Fräse".into(), max_rpm: 0.0, min_rpm: 0.0, spindle_kw: 0.0, max_feed: 0.0 }
+        WorkArea { enabled: false, x: 600.0, y: 400.0, z: 100.0, zero: None, name: "Meine Fräse".into(), max_rpm: 0.0, min_rpm: 0.0, spindle_kw: 0.0, max_feed: 0.0, steif: 1 }
     }
 }
 
@@ -1159,6 +1250,9 @@ pub struct Project {
     /// mehrere Teile: jedes fertig fräsen, bevor das nächste kommt (soweit es ohne Werkzeugwechsel geht)
     #[serde(default)]
     pub teilweise: bool,
+    /// nur in gespeicherten Dateien: die Netze der 3D-Flächen (siehe `relief`)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub netze: Vec<super::relief::NetzDatei>,
 }
 
 impl Project {
@@ -1300,9 +1394,14 @@ pub fn pocket_areas(p: &Project, op: &Operation) -> Vec<(usize, Vec<usize>)> {
                     }
                     op.islands.contains(&j) || !op.nur_inseln && p.ops.iter().any(|o| o.enabled && o.kind == OpKind::KonturAussen && o.contours.contains(&j))
                 };
-                let all: Vec<usize> = (0..p.contours.len()).filter(|&j| closed(j) && is_inside(p, j, ci) && stays(j)).collect();
+                // Gewählte Inseln nach der Geometrie: Liegen gleiche Umrisse übereinander, kennt die Verschachtelung nur einen davon
+                let drin = |j: usize, k: usize| is_inside(p, j, k) || op.islands.contains(&j) && j != k && {
+                    let (a, b) = (&p.contours[j], &p.contours[k]);
+                    area(&a.pts).abs() < area(&b.pts).abs() && a.pts.iter().step_by((a.pts.len() / 24).max(1)).all(|q| point_in_poly(*q, &b.pts) || (0..b.pts.len()).any(|x| dist_point_seg(*q, b.pts[x], b.pts[(x + 1) % b.pts.len()]) < 0.02))
+                };
+                let all: Vec<usize> = (0..p.contours.len()).filter(|&j| closed(j) && drin(j, ci) && stays(j)).collect();
                 // Insel in einer Insel zählt nicht
-                all.iter().copied().filter(|&j| !all.iter().any(|&k| k != j && is_inside(p, j, k))).collect()
+                all.iter().copied().filter(|&j| !all.iter().any(|&k| k != j && drin(j, k))).collect()
             }
         };
         out.push((ci, isl));
@@ -1330,6 +1429,7 @@ pub fn tool_fits(k: OpKind, t: &Tool) -> bool {
         OpKind::GewindeInnen | OpKind::GewindeAussen => t.kind == ToolKind::Gewindefraeser,
         OpKind::Fase => t.kind.is_vbit() || t.kind == ToolKind::Bohrer,
         OpKind::VCarve => t.kind.is_vbit(),
+        OpKind::Schruppen3d | OpKind::Schlichten3d => matches!(t.kind, ToolKind::Schaftfraeser | ToolKind::Kugelfraeser | ToolKind::Torusfraeser),
         OpKind::AufLinie => !matches!(t.kind, ToolKind::Gewindefraeser | ToolKind::Bohrer),
         _ => t.kind.is_endmill(),
     }

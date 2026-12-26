@@ -6,7 +6,7 @@ use crate::fraes::model::*;
 use std::collections::BTreeSet;
 
 /// Lineare Abbildung mit Verschiebung
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Abb {
     pub m: [f64; 4],
     pub t: P,
@@ -46,6 +46,9 @@ impl Abb {
         let (a, b) = (P::new(self.m[0], self.m[2]), P::new(self.m[1], self.m[3]));
         o.circle = c.circle.filter(|_| (a.len() - b.len()).abs() < 1e-9 && a.dot(b).abs() < 1e-9).map(|(m, r)| (self.p(m), r * a.len()));
         o.from_sketch = false;
+        if let Some(r) = o.relief.as_mut() {
+            r.lage = r.lage.dann(self);
+        }
         o
     }
 }
@@ -267,7 +270,7 @@ pub fn ersetzen(p: &mut Project, group: u32, neu: Vec<(Vec<P>, bool)>) -> BTreeS
     let first = p.contours.len();
     for (pts, closed) in neu {
         let circle = if closed { fit_circle(&pts, 0.01) } else { None };
-        p.contours.push(Contour { pts, closed, circle, depth: 0, parent: None, from_sketch: false, group });
+        p.contours.push(Contour { pts, closed, circle, depth: 0, parent: None, from_sketch: false, group, relief: None });
     }
     let ids: BTreeSet<usize> = (first..p.contours.len()).collect();
     for o in ops {
@@ -326,7 +329,7 @@ pub fn verbinden(p: &mut Project, ids: &BTreeSet<usize>, schliessen: bool) -> Re
     loeschen(p, &weg);
     let l = simplify(&l, zu, 1e-5);
     let circle = if zu { fit_circle(&l, 0.01) } else { None };
-    p.contours.push(Contour { pts: l, closed: zu, circle, depth: 0, parent: None, from_sketch: false, group: 0 });
+    p.contours.push(Contour { pts: l, closed: zu, circle, depth: 0, parent: None, from_sketch: false, group: 0, relief: None });
     let n = p.contours.len() - 1;
     for o in ops {
         p.ops[o].contours.push(n);

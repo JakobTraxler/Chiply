@@ -112,7 +112,7 @@ impl App {
             let b = r.bbox();
             vec![b.min, P::new(b.max.x, b.min.y), b.max, P::new(b.min.x, b.max.y)]
         });
-        let w = Wunsch { rohteil: r.clone(), durch: a.durch, planen: false, stege: a.stege, fasen: false, gewinde: a.zeilen.iter().filter(|z| z.schneiden).filter_map(|z| z.gewinde.map(|g| g.1)).collect(), lage_fest: true, ohne_aussen: !umriss };
+        let w = Wunsch { rohteil: r.clone(), durch: a.durch, planen: false, stege: a.stege, fasen: false, gewinde: a.zeilen.iter().filter(|z| z.schneiden).filter_map(|z| z.gewinde.map(|g| g.1)).collect(), lage_fest: true, ohne_aussen: !umriss, flaechen: true };
         let (cs, tools, set) = (self.project.contours.clone(), self.project.tools.clone(), self.project.settings.clone());
         let (tx, rx) = channel();
         std::thread::spawn(move || {
@@ -175,7 +175,7 @@ impl App {
             hin.push(format!("{} offene Linien wurden nicht gefräst. Zum Gravieren die Funktion „Gravur“ nehmen.", a.offen));
         }
         let min = e.minuten;
-        self.auto_bericht = Some((format!("{} Bearbeitungen · {} {} · rund {}:{:02} min", n, e.werkzeuge + 1, if e.werkzeuge == 0 { "Werkzeug" } else { "Werkzeugeinsätze" }, min as i64, ((min - min.floor()) * 60.0) as i64), hin));
+        self.auto_bericht = Some((format!("{} Bearbeitungen · {} {} · rund {}:{:02} min", n, e.werkzeuge, if e.werkzeuge == 1 { "Werkzeug" } else { "Werkzeugeinsätze" }, min as i64, ((min - min.floor()) * 60.0) as i64), hin));
     }
 
     pub(super) fn auto_zeichnung_fenster(&mut self, ctx: &egui::Context, rect: Rect) {

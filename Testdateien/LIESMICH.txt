@@ -114,3 +114,9 @@ test_ausrichten_puzzle_8_schraeg.dxf / test_ausrichten_puzzle_12_gerade.dxf
     nehmen und vergleichen, wie nahe Chiply herankommt.
 test_ausrichten_4_grosse.dxf
     vier große Teile für eine Platte 1250 x 2000.
+test_3d_griffschale.step / test_3d_kuppel.step
+    Rundungen, Mulde und Kuppel für „Automatik“ mit 3D-Flächen.
+test_3d_relief.stl
+    Relief ohne ebene Oberseite: Die Unterseite ist die Auflage („liegt unten“).
+test_dreh_bauchige_bohrung.step
+    Drehteil mit bauchiger Bohrung.

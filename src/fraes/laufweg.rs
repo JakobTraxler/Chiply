@@ -111,8 +111,9 @@ fn rank(k: OpKind) -> i32 {
         OpKind::Bohren => 1,
         OpKind::GewindeInnen => 2,
         OpKind::Tasche | OpKind::Kreistasche => 3,
+        OpKind::Schruppen3d => -1,
         OpKind::KonturInnen => 4,
-        OpKind::Fase | OpKind::GewindeAussen => 5,
+        OpKind::Fase | OpKind::GewindeAussen | OpKind::Schlichten3d => 5,
         OpKind::KonturAussen => 6,
     }
 }

@@ -16,6 +16,7 @@ pub(super) enum Fly {
     Gravur,
     Loch,
     Gewinde,
+    Flaeche,
 }
 
 /// Funktion ist aktiv: Klicks in der Zeichnung nehmen Konturen dazu oder weg
@@ -202,7 +203,7 @@ impl App {
             Auto,
         }
         // in der Reihenfolge, in der man arbeitet; None = Trennlinie
-        let list: [Option<(F, Icon, &str, &str)>; 17] = [
+        let list: [Option<(F, Icon, &str, &str)>; 18] = [
             Some((F::Wahl, Icon::Select, "Auswählen", "Konturen und Bearbeitungen anklicken. Strg+Klick wählt mehrere, Rahmen aufziehen wählt alles darin. Esc führt immer hierher zurück.")),
             None,
             Some((F::Laden, Icon::Dxf, "Laden", "Zeichnungen (DXF, SVG) oder 3D-Teile (STEP, STL) laden, auch mehrere auf einmal oder zu einer vorhandenen Zeichnung dazu – geht auch durch Hineinziehen. Beim 3D-Teil wählst du die Fläche, die oben liegt.")),
@@ -220,8 +221,9 @@ impl App {
             Some((F::Fly(Fly::Gravur), Icon::Engrave, "Gravur", "Auf der Linie gravieren oder V-Carving für Schriften und Verzierungen")),
             Some((F::Fly(Fly::Gewinde), Icon::ThreadMillIn, "Gewinde", "Gewinde fräsen – innen oder außen")),
             Some((F::Op(OpKind::Fase), Icon::Chamfer, "Fase", OpKind::Fase.help())),
+            Some((F::Fly(Fly::Flaeche), Icon::Fine3d, "3D", "Gewölbte und schräge Flächen aus einem 3D-Teil (STEP, STL) fräsen: erst schruppen, dann schlichten. Am einfachsten geht es mit „Automatik“.")),
         ];
-        let bh = crate::uikit::spalte_hoehe(rect.height(), 13, 4);
+        let bh = crate::uikit::spalte_hoehe(rect.height(), 14, 4);
         let cur = self.mu.pick.map(|p| p.kind).or(self.sel_op.and_then(|i| self.project.ops.get(i)).map(|o| o.kind));
         let is = |f: F| match f {
             F::Wahl => cur.is_none() && self.mu.fly.is_none() && !self.zero_open && !self.mu.roh,
@@ -236,6 +238,7 @@ impl App {
             match g {
                 Fly::Zeichnen => Vec::new(),
                 Fly::Gravur => vec![(Icon::Engrave, "Auf Linie", OpKind::AufLinie), (Icon::VCarve, "V-Carving", OpKind::VCarve)],
+                Fly::Flaeche => vec![(Icon::Rough3d, "Schruppen", OpKind::Schruppen3d), (Icon::Fine3d, "Schlichten", OpKind::Schlichten3d)],
                 Fly::Loch => vec![(Icon::DrillTop, "Bohren", OpKind::Bohren), (Icon::CirclePocket, "Kreistasche", OpKind::Kreistasche)],
                 Fly::Gewinde => vec![(Icon::ThreadMillIn, "Innen", OpKind::GewindeInnen), (Icon::ThreadMillOut, "Außen", OpKind::GewindeAussen)],
             }
@@ -370,6 +373,12 @@ impl App {
         };
         o.name = k.label().into();
         o.tool_id = self.cur_tool();
+        if k == OpKind::Schlichten3d && self.project.tool(o.tool_id).map_or(true, |t| t.corner_r_eff() <= 0.0) {
+            // zum Schlichten gehört ein Kugelfräser
+            if let Some(t) = self.project.tools.iter().filter(|t| t.kind == ToolKind::Kugelfraeser).max_by(|a, b| a.diameter.total_cmp(&b.diameter)) {
+                o.tool_id = t.id;
+            }
+        }
         o.contours.clear();
         o.islands.clear();
         o.start_pt = None;
@@ -577,7 +586,7 @@ impl App {
                 });
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Zustellung in mm, Vorschub in mm/min").size(11.0).color(MUTED));
+                    self.material_wahl(ui);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.add(egui::Button::new(RichText::new("+ Werkzeugliste").size(11.5).color(theme::accent())).frame(false)).on_hover_text("Werkzeuge anlegen, löschen und ordnen").clicked() {
                             list_page = true;
@@ -613,6 +622,57 @@ impl App {
                     self.status = format!("„{}“ verwendet jetzt T{}", o.name, id);
                 }
             }
+        }
+    }
+
+    /// Material unter der Werkzeugtabelle: stellt alle Werkzeuge um, eigene Werte bleiben je Material gespeichert
+    fn material_wahl(&mut self, ui: &mut Ui) {
+        use super::super::material;
+        let jetzt = self.project.tools.first().map(|t| t.material.clone()).unwrap_or_default();
+        ui.label(RichText::new("Material").size(12.0).color(MUTED));
+        let mut neu: Option<String> = None;
+        let mut rechnen = false;
+        egui::ComboBox::from_id_salt("mmat").selected_text(material::name(&jetzt)).width(190.0).height(420.0).show_ui(ui, |ui| {
+            if ui.selectable_label(jetzt.is_empty(), "eigene Werte").on_hover_text("Die Werte, die du selbst eingetragen hast").clicked() {
+                neu = Some(String::new());
+            }
+            for m in &material::LISTE {
+                if ui.selectable_label(jetzt == m.key, m.name).on_hover_text(m.tipp).clicked() {
+                    neu = Some(m.key.into());
+                }
+            }
+        }).response.on_hover_text("Setzt Drehzahl, Vorschub, Eintauchen und Zustellung aller Werkzeuge auf Startwerte für dieses Material. Was du danach änderst, merkt sich Chiply je Material. Deine bisherigen Werte findest du unter „eigene Werte“.");
+        ui.label(RichText::new("Fräse").size(12.0).color(MUTED));
+        const ST: [&str; 3] = ["leicht", "mittel", "stabil"];
+        let alt = self.area.steif.min(2);
+        let mut st = alt;
+        egui::ComboBox::from_id_salt("msteif").selected_text(ST[st as usize]).width(74.0).show_ui(ui, |ui| {
+            for (i, (t, h)) in ST.iter().zip(["Holz- oder Kunststoffrahmen, Riemen, Oberfräse", "Aluprofile mit Kugelumlaufspindeln", "Stahl- oder Gussrahmen"]).enumerate() {
+                ui.selectable_value(&mut st, i as u8, *t).on_hover_text(h);
+            }
+        }).response.on_hover_text("Wie steif deine Fräse ist. Bestimmt, wie tief ein Durchgang in den Vorschlägen geht.");
+        if st != alt {
+            self.area.steif = st;
+            if let Err(e) = save_area(&self.area) {
+                self.status = e;
+            }
+            rechnen = !jetzt.is_empty();
+        }
+        if !jetzt.is_empty() && ui.add(egui::Button::new(RichText::new("⟲").size(13.0).color(theme::accent())).frame(false)).on_hover_text("Startwerte für dieses Material neu berechnen. Eigene Änderungen daran gehen verloren.").clicked() {
+            rechnen = true;
+        }
+        if let Some(k) = neu.filter(|k| *k != jetzt) {
+            let n = material::umstellen(&mut self.project.tools, &k, &self.area);
+            self.mu.tools_dirty = true;
+            let eigen = self.project.ops.iter().filter(|o| o.stepdown > 0.0).count();
+            self.status = match material::von(&k) {
+                Some(m) => format!("{}: {}{}{}", m.name, if n > 0 { "Startwerte gesetzt – vor dem ersten Teil einen Probeschnitt machen. " } else { "deine gespeicherten Werte sind wieder da. " }, m.tipp, if eigen > 0 { format!(" · {} Bearbeitungen haben eine eigene Zustellung, die bleibt.", eigen) } else { String::new() }),
+                None => "Deine eigenen Werte sind wieder da.".into(),
+            };
+        } else if rechnen {
+            material::neu_berechnen(&mut self.project.tools, &self.area);
+            self.mu.tools_dirty = true;
+            self.status = format!("Startwerte für {} neu berechnet", material::name(&jetzt));
         }
     }
 
@@ -1148,6 +1208,70 @@ impl App {
                     ui.end_row();
                     if let Some(t) = &tool {
                         info = if t.kind.is_vbit() { format!("Stichel {}° – die Tiefe folgt der Breite der Form", komma(t.angle, 0)) } else { "Achtung: Gravierstichel (V) wählen".into() };
+                    }
+                }
+                OpKind::Schruppen3d => {
+                    lab(ui, "Strategie", "wie geräumt wird");
+                    egui::ComboBox::from_id_salt("m3str").selected_text(op.strategy.short()).width(combo).show_ui(ui, |ui| {
+                        for s in PocketStrategy::ALL {
+                            ui.selectable_value(&mut op.strategy, s, s.label()).on_hover_text(s.help());
+                        }
+                    }).response.on_hover_text(op.strategy.help());
+                    if op.strategy.adaptiv() {
+                        lab(ui, "Eingriff", "seitlich");
+                        fld(ui, dvk(&mut op.adapt_pct).speed(0.2).range(3.0..=60.0).max_decimals(0).suffix(" % Ø"), true, "So viel Material ist seitlich höchstens im Eingriff");
+                    } else {
+                        lab(ui, "Bahnabstand", "");
+                        fld(ui, dvk(&mut op.stepover_pct).speed(0.5).range(5.0..=95.0).max_decimals(0).suffix(" % Ø"), true, "Abstand der Bahnen in Prozent vom Fräserdurchmesser");
+                    }
+                    ui.end_row();
+                    step(ui, &mut op, sd, "Höhe der Stufen. Kleinere Stufen lassen für das Schlichten weniger stehen.");
+                    surf(ui, &mut op);
+                    ui.end_row();
+                    entry(ui, &mut op, &[Entry::Helix, Entry::Rampe, Entry::Senkrecht]);
+                    lab(ui, "Aufmaß", "fürs Schlichten");
+                    fld(ui, dvk(&mut op.allowance).speed(0.01).range(0.0..=20.0).max_decimals(2).suffix(" mm"), true, "So viel bleibt überall auf der Fläche für das Schlichten stehen");
+                    ui.end_row();
+                    let n = n_of(&op, sd);
+                    info = format!("mindestens {} {}, dazu eine über jeder waagrechten Fläche", n, if n == 1 { "Ebene" } else { "Ebenen" });
+                }
+                OpKind::Schlichten3d => {
+                    lab(ui, "Bahnen", "");
+                    egui::ComboBox::from_id_salt("m3bahn").selected_text(op.bahn3d.label()).width(combo).show_ui(ui, |ui| {
+                        for b in Bahn3d::ALL {
+                            ui.selectable_value(&mut op.bahn3d, b, b.label()).on_hover_text(b.help());
+                        }
+                    }).response.on_hover_text(op.bahn3d.help());
+                    lab(ui, "Bahnabstand", "");
+                    fld(ui, dvk(&mut op.stepover_pct).speed(0.1).range(1.0..=50.0).max_decimals(1).suffix(" % Ø"), true, "Kleiner = glatter, dauert aber länger. 5–10 % sind üblich.");
+                    ui.end_row();
+                    surf(ui, &mut op);
+                    lab(ui, "Winkel", "der Zeilen");
+                    fld(ui, dvk(&mut op.line_angle).speed(0.5).range(-180.0..=180.0).max_decimals(1).suffix("°"), false, "0° = Zeilen entlang X. Bei Holz am besten mit der Faser.");
+                    ui.end_row();
+                    lab(ui, "Nur Reste", "eines größeren");
+                    let gr: Vec<(u32, String)> = self.project.tools.iter().filter(|t| t.diameter > d + 1e-6 && tool_fits(OpKind::Schlichten3d, t)).map(|t| (t.id, format!("nach T{} Ø{}", t.id, komma(t.diameter, 1)))).collect();
+                    egui::ComboBox::from_id_salt("m3rest").selected_text(gr.iter().find(|g| g.0 == op.rest_tool).map_or("aus", |g| &g.1)).width(combo).show_ui(ui, |ui| {
+                        ui.selectable_value(&mut op.rest_tool, 0, "aus");
+                        for (id, t) in &gr {
+                            ui.selectable_value(&mut op.rest_tool, *id, t);
+                        }
+                    }).response.on_hover_text("Nur die engen Stellen fräsen, in die der größere Fräser nicht hineingekommen ist");
+                    lab(ui, "Aufmaß", "bleibt stehen");
+                    fld(ui, dvk(&mut op.allowance).speed(0.01).range(0.0..=20.0).max_decimals(2).suffix(" mm"), false, "0 = genau auf Maß");
+                    ui.end_row();
+                    lab(ui, "Ebene Flächen", "");
+                    let mut mit = !op.ohne_eben;
+                    if ui.checkbox(&mut mit, "auch").on_hover_text("Waagrechte Flächen mitschlichten. Mit einem Schaftfräser als Tasche geht das viel schneller.").changed() {
+                        op.ohne_eben = !mit;
+                    }
+                    ui.end_row();
+                    if let Some(t) = &tool {
+                        let a = t.diameter * op.stepover_pct / 100.0;
+                        info = match super::super::relief::rille(t, a) {
+                            Some(r) => format!("Abstand {} mm · Rillen etwa {} mm hoch", komma(a, 2), komma(r, 3)),
+                            None => "Mit einem Kugelfräser wird die Fläche glatt, ein Schaftfräser lässt Stufen".into(),
+                        };
                     }
                 }
                 OpKind::Fase => {
@@ -1962,6 +2086,7 @@ impl App {
     }
 
     fn mill_windows(&mut self, ctx: &egui::Context, rect: Rect) {
+        self.rechnet_anzeige(ctx, rect);
         if self.mu.msg_open {
             let mut open = true;
             egui::Window::new("Hinweise").id(Id::new("mill_msgs")).open(&mut open).collapsible(false).default_width(420.0).pivot(Align2::RIGHT_BOTTOM).default_pos(rect.right_bottom() - Vec2::new(440.0, 10.0)).show(ctx, |ui| {

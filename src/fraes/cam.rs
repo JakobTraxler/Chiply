@@ -383,7 +383,7 @@ fn cut_loop_layers(em: &mut Em, lp: &[P], zs: &[f64], z_start: f64, tool: &Tool,
 }
 
 /// Werkzeug mit den Werten für die Schlichtbahn
-fn fin_tool(t: &Tool) -> Tool {
+pub(super) fn fin_tool(t: &Tool) -> Tool {
     let mut f = t.clone();
     if t.fin_feed > 0.0 {
         f.feed = if t.max_feed > 0.0 { t.fin_feed.min(t.max_feed) } else { t.fin_feed };
@@ -392,7 +392,7 @@ fn fin_tool(t: &Tool) -> Tool {
 }
 
 /// Drehzahl fürs Schlichten umstellen bzw. zurück
-fn fin_speed(em: &mut Em, t: &Tool, on: bool) {
+pub(super) fn fin_speed(em: &mut Em, t: &Tool, on: bool) {
     if t.fin_rpm > 0.0 && (t.fin_rpm - t.rpm).abs() > 0.5 {
         let lim = |v: f64| if t.max_rpm > 0.0 { v.min(t.max_rpm) } else { v };
         em.retract_safe();
@@ -1288,7 +1288,7 @@ fn op_on_line(em: &mut Em, p: &Project, op: &Operation, tool: &Tool, warn: &mut 
     }
 }
 
-fn op_pocket(em: &mut Em, p: &Project, op: &Operation, tool: &Tool, warn: &mut Vec<String>) {
+pub(super) fn op_pocket(em: &mut Em, p: &Project, op: &Operation, tool: &Tool, warn: &mut Vec<String>) {
     let r = tool.diameter / 2.0;
     let tol = p.settings.arc_tol;
     let fa = if op.finish_pass { op.finish_allow.max(0.0) } else { 0.0 };
@@ -2106,7 +2106,7 @@ pub fn generate(p: &Project) -> Program {
                 let Some(c) = p.contours.get(i) else { return true };
                 p.ops[..oi].iter().any(|o| {
                     o.enabled
-                        && matches!(o.kind, OpKind::Tasche | OpKind::Kreistasche)
+                        && matches!(o.kind, OpKind::Tasche | OpKind::Kreistasche | OpKind::Schruppen3d)
                         && o.z_top - o.depth <= op.z_top + 1e-6
                         && o.contours.iter().filter_map(|&k| p.contours.get(k)).any(|k| k.closed && (point_in_poly(c.pts[0], &k.pts) || point_in_poly(c.center(), &k.pts)))
                 })
@@ -2146,6 +2146,7 @@ pub fn generate(p: &Project) -> Program {
             OpKind::Kreistasche => op_circle_pocket(&mut em, p, op, tool, &mut warnings),
             OpKind::Fase => op_chamfer(&mut em, p, op, tool, &mut warnings),
             OpKind::VCarve => op_vcarve(&mut em, p, op, tool, &mut warnings),
+            OpKind::Schruppen3d | OpKind::Schlichten3d => super::relief::fahren(&mut em, p, op, tool, &mut warnings),
         }
         em.retract_safe();
     }
@@ -2195,9 +2196,9 @@ pub fn apply_limits(op: &Operation, tool: &Tool, warnings: &mut Vec<String>) -> 
     }
     if t.max_ramp > 0.0 && t.max_ramp < 89.9 {
         match o.kind {
-            OpKind::KonturAussen | OpKind::KonturInnen | OpKind::Tasche | OpKind::Kreistasche => {
+            OpKind::KonturAussen | OpKind::KonturInnen | OpKind::Tasche | OpKind::Kreistasche | OpKind::Schruppen3d => {
                 if o.entry == Entry::Senkrecht && o.rest_tool == 0 {
-                    o.entry = if matches!(o.kind, OpKind::Tasche | OpKind::Kreistasche) { Entry::Helix } else { Entry::Rampe };
+                    o.entry = if matches!(o.kind, OpKind::Tasche | OpKind::Kreistasche | OpKind::Schruppen3d) { Entry::Helix } else { Entry::Rampe };
                     warnings.push(format!("{}: {} darf nicht senkrecht eintauchen – taucht mit {}° ein", name, t.label(), fmt_num(t.max_ramp.min(o.ramp_angle.max(0.5)))));
                 }
                 if o.ramp_angle > t.max_ramp + 1e-9 || o.ramp_angle <= 0.1 {
