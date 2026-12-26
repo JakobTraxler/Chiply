@@ -4,7 +4,7 @@ use std::sync::Arc;
 use crate::fraes::geom::*;
 use crate::fraes::laufweg::{order_items, order_points};
 use crate::fraes::model::*;
-use crate::fraes::raeumen::{adaptive, nachraeumen, nearest_s, nest_order, plan, rotate_to_point, spiral, troch_air, Ctx, Cut, Enter, Step};
+use crate::fraes::raeumen::{adaptive, nachraeumen, nearest_s, nest_order, plan, rotate_to_point, route, spiral, troch_air, Ctx, Cut, Enter, Step};
 use crate::fraes::thread;
 use crate::fraes::vcarve;
 use std::f64::consts::PI;
@@ -696,10 +696,11 @@ fn troch_run(em: &mut Em, pts: &[P], z: f64, tool: &Tool, fast: f64) {
 fn run_plan(em: &mut Em, op: &Operation, tool: &Tool, steps: &[Step], zs: &[f64], safe_link: &dyn Fn(P, P) -> bool, rapid: f64) {
     let ang = op.ramp_angle.clamp(0.5, 89.0);
     let mut zp = op.z_top;
+    let mut wege: std::collections::HashMap<(usize, bool), Option<Vec<P>>> = Default::default();
     for (li, &z) in zs.iter().enumerate() {
         for (si, st) in steps.iter().enumerate() {
             // über schon geräumter Ebene zur Stelle q
-            let over = |em: &mut Em, q: P| {
+            let mut over = |em: &mut Em, q: P| {
                 if li == 0 && si == 0 {
                     em.go_above(q, op.z_top);
                 } else if safe_link(em.pos.xy(), q) {
@@ -707,8 +708,27 @@ fn run_plan(em: &mut Em, op: &Operation, tool: &Tool, steps: &[Step], zs: &[f64]
                     em.rapid(P3::new(em.pos.x, em.pos.y, zh));
                     em.rapid(P3::new(q.x, q.y, zh));
                 } else {
-                    em.retract_clear(op.z_top);
-                    em.go_above_z(q, zp + 0.5);
+                    // um die Ecke oder Insel herum knapp über dem Material, wenn das kürzer als ganz abheben ist.
+                    // Nie über Inseln oder den Rand hinweg: dort können Schrauben und Spannpratzen sitzen.
+                    let p = em.pos.xy();
+                    let umweg = wege.entry((si, li == 0)).or_insert_with(|| {
+                        let hub = 2.0 * (em.safe_z - zp).max(0.0);
+                        route(p, q, tool.diameter / 5.0, safe_link, p.dist(q) + hub)
+                    });
+                    match umweg {
+                        Some(w) => {
+                            let zh = (zp + 0.5).max(em.pos.z);
+                            em.rapid(P3::new(p.x, p.y, zh));
+                            for c in w.iter() {
+                                em.rapid(P3::new(c.x, c.y, zh));
+                            }
+                            em.rapid(P3::new(q.x, q.y, zh));
+                        }
+                        None => {
+                            em.retract_clear(op.z_top);
+                            em.go_above_z(q, zp + 0.5);
+                        }
+                    }
                 }
             };
             match st {
@@ -770,6 +790,19 @@ fn run_plan(em: &mut Em, op: &Operation, tool: &Tool, steps: &[Step], zs: &[f64]
                     for q in l {
                         em.feed(P3::new(q.x, q.y, z), tool.feed);
                     }
+                }
+                Step::Luft(l) => {
+                    for q in l {
+                        em.feed(P3::new(q.x, q.y, z), troch_back(tool, rapid));
+                    }
+                }
+                Step::Frei(l) => {
+                    let zf = (z + 0.2).min(zp + 0.5);
+                    em.rapid(P3::new(em.pos.x, em.pos.y, zf));
+                    for q in l {
+                        em.rapid(P3::new(q.x, q.y, zf));
+                    }
+                    em.feed(P3::new(em.pos.x, em.pos.y, z), air_down(tool));
                 }
                 Step::Troch(l) => troch_run(em, l, z, tool, troch_back(tool, rapid)),
             }
@@ -983,8 +1016,11 @@ fn oneway_rows(bnd: &[Vec<P>], angle_deg: f64, stepover: f64, climb: bool, safe:
     let n = (h / stepover).ceil().max(1.0) as usize;
     let sp = h / n as f64;
     let ys: Vec<f64> = if n <= 1 { vec![(ymin + ymax) / 2.0] } else { (1..n).map(|i| ymin + sp * i as f64).collect() };
-    let mut out = Vec::new();
+    // Zeilenstücke mit den Stücken der vorigen Zeile, die vorher gefahren sein müssen
+    let mut rows: Vec<(f64, f64, Vec<P>, Vec<usize>)> = Vec::new();
+    let mut prev = 0..0;
     for &y in &ys {
+        let first = rows.len();
         let mut xs: Vec<f64> = Vec::new();
         for l in &loops {
             let m = l.len();
@@ -1000,8 +1036,37 @@ fn oneway_rows(bnd: &[Vec<P>], angle_deg: f64, stepover: f64, climb: bool, safe:
             // Zeilen werden von unten nach oben abgearbeitet: noch stehendes Material liegt bei +y.
             // Gleichlauf = Material rechts der Fahrtrichtung → in −x fahren.
             let (a, b) = if climb { (c.1, c.0) } else { (c.0, c.1) };
-            out.push(vec![unrot(P::new(a, y)), unrot(P::new(b, y))]);
+            let (lo, hi) = (c.0.min(c.1), c.0.max(c.1));
+            let need = prev.clone().filter(|&k: &usize| rows[k].0 < hi + stepover && rows[k].1 > lo - stepover).collect();
+            rows.push((lo, hi, vec![unrot(P::new(a, y)), unrot(P::new(b, y))], need));
         }
+        prev = first..rows.len();
+    }
+    // Arm für Arm statt Zeile für Zeile quer über die ganze Tasche: immer das nächste freie Stück
+    let mut out: Vec<Vec<P>> = Vec::with_capacity(rows.len());
+    let mut offen: Vec<usize> = rows.iter().map(|r| r.3.len()).collect();
+    let mut folge: Vec<Vec<usize>> = vec![Vec::new(); rows.len()];
+    for (k, r) in rows.iter().enumerate() {
+        for &n in &r.3 {
+            folge[n].push(k);
+        }
+    }
+    let mut bereit: Vec<usize> = (0..rows.len()).filter(|&k| offen[k] == 0).collect();
+    let mut cur: Option<P> = None;
+    while !bereit.is_empty() {
+        let i = match cur {
+            None => 0,
+            Some(c) => (0..bereit.len()).min_by(|&a, &b| rows[bereit[a]].2[0].dist(c).total_cmp(&rows[bereit[b]].2[0].dist(c))).unwrap(),
+        };
+        let k = bereit.swap_remove(i);
+        for &f in &folge[k] {
+            offen[f] -= 1;
+            if offen[f] == 0 {
+                bereit.push(f);
+            }
+        }
+        cur = Some(rows[k].2[1]);
+        out.push(std::mem::take(&mut rows[k].2));
     }
     out
 }
@@ -1221,6 +1286,7 @@ fn op_pocket(em: &mut Em, p: &Project, op: &Operation, tool: &Tool, warn: &mut V
         } else {
             None
         };
+        let wand = |q: P| !idx.clear_of(q, d0 + 0.02);
         let helix_on = matches!(op.entry, Entry::Helix | Entry::Vorgebohrt) && op.ramp_angle > 0.1;
         let mk = |pre: Option<&dyn Fn(P) -> bool>, seq: Vec<Cut>, depth: f64| -> Vec<Step> {
             let cx = Ctx {
@@ -1235,6 +1301,8 @@ fn op_pocket(em: &mut Em, p: &Project, op: &Operation, tool: &Tool, warn: &mut V
                 pre,
                 s_per_mm: 60.0 / tool.feed.max(1.0),
                 hop_s: (depth + 0.5) / air_down(tool).max(1.0) * 60.0 + 0.5,
+                s_rapid: 60.0 / p.settings.rapid_feed.max(tool.feed).max(1.0),
+                wand: &wand,
             };
             plan(seq, &cx)
         };
@@ -1374,6 +1442,11 @@ fn op_pocket(em: &mut Em, p: &Project, op: &Operation, tool: &Tool, warn: &mut V
                     if l.len() > 1 {
                         seq.push(if fresh { Cut::Line(l) } else { Cut::Row(l) });
                     }
+                }
+                // lauter ganz kurze Bögen = enge Kanäle: da ist man mehr unterwegs als am Schneiden
+                let len: Vec<f64> = seq.iter().filter_map(|c| if let Cut::Row(l) = c { Some(perimeter(l, false)) } else { None }).collect();
+                if len.len() > 200 && len.iter().filter(|l| **l < 3.0 * r).count() * 3 > len.len() * 2 {
+                    warn.push(format!("{}: enge Kanäle – hier ist „Wirbelfräsen“ oder „Konturparallel“ deutlich schneller als „Adaptiv“", op.name));
                 }
                 let bnd: Vec<Vec<P>> = bnd.into_iter().map(dir).map(|l| if op.corners { dogbone(&l, &region, d0, op.corner_style) } else { l }).collect();
                 for l in order_nearest(bnd, cur, |l| l[0]) {
@@ -1594,8 +1667,9 @@ fn op_circle_pocket(em: &mut Em, p: &Project, op: &Operation, tool: &Tool, warn:
             continue;
         }
         let rho0 = (0.5 * r).min(rr);
-        if rr <= 0.5 * r + 1e-9 {
-            // kleines Loch: durchgehende Helix bis zum Grund, dann ein Kreis am Grund
+        if rr <= 0.95 * r + 1e-9 {
+            // Loch bis knapp 2 × Fräser-Ø: durchgehende Helix gleich an der Wand (die Mitte wird mit
+            // abgetragen, weil der Bahnradius kleiner als der Fräserradius ist), dann ein Kreis am Grund
             em.go_above(P::new(cc.x + rr, cc.y), op.z_top);
             em.feed(at(rr, op.z_top), tool.plunge);
             let dz = pitch(rr);
@@ -1615,15 +1689,17 @@ fn op_circle_pocket(em: &mut Em, p: &Project, op: &Operation, tool: &Tool, warn:
                     em.feed(at(rho0, op.z_top), tool.plunge);
                 } else {
                     // innen über der vorigen Ebene zurück zum innersten Kreis
-                    em.feed(at(rings[n], zp), tool.feed);
-                    em.feed(at(rho0, zp), tool.feed);
+                    em.feed(at(rho0, zp), troch_back(tool, p.settings.rapid_feed));
                 }
                 let dz = pitch(rho0);
                 let turns = (((zp - z) / dz).ceil() as usize).clamp(1, 5000);
                 for t in 1..=turns {
                     em.arc(at(rho0, zp - (zp - z) * t as f64 / turns as f64), cc, ccw, tool.feed);
                 }
-                em.arc(at(rho0, z), cc, ccw, tool.feed);
+                // Grund glätten: nicht nötig, wenn der nächste Kreis die Mitte mit überstreicht
+                if rings[1] > 0.98 * r {
+                    em.arc(at(rho0, z), cc, ccw, tool.feed);
+                }
                 for &rho in &rings[1..] {
                     em.feed(at(rho, z), tool.feed);
                     em.arc(at(rho, z), cc, ccw, tool.feed);
@@ -2114,7 +2190,14 @@ pub fn timed(moves: &[Mv], start: P3, rapid_feed: f64) -> (Vec<TimedSeg>, f64) {
 /// Stempel innerhalb dieser Höhe gelten als „gleiche Tiefe“ (Helix, Rampen)
 const LVL_TOL: f32 = 0.1;
 
+/// Kantenlänge der Kacheln, in denen sich das Höhenfeld Änderungen merkt (Zellen)
+pub const KACHEL: usize = 64;
+
 pub struct HeightMap {
+    /// eindeutige Nummer (für zwischengespeicherte Bilder und Netze)
+    pub id: u64,
+    /// Zähler je Kachel: steigt, wenn sich dort etwas geändert hat
+    pub stand: Vec<u32>,
     pub x0: f64,
     pub y0: f64,
     pub cell: f64,
@@ -2147,6 +2230,13 @@ impl HeightMap {
         }
         self.done_until = 0.0;
         self.dirty = true;
+        for k in &mut self.stand {
+            *k = k.wrapping_add(1);
+        }
+    }
+    /// Anzahl der Kacheln in X und Y
+    pub fn kacheln(&self) -> (usize, usize) {
+        (self.nx.div_ceil(KACHEL), self.ny.div_ceil(KACHEL))
     }
     pub fn new(bb: BBox, top: f64, bottom: f64) -> Self {
         Self::with_res(bb, top, bottom, 900.0)
@@ -2158,10 +2248,20 @@ impl HeightMap {
         let nx = ((bb.max.x - bb.min.x) / cell).ceil() as usize + 1;
         let ny = ((bb.max.y - bb.min.y) / cell).ceil() as usize + 1;
         let n = nx * ny;
-        HeightMap { x0: bb.min.x, y0: bb.min.y, cell, nx, ny, top, bottom, h: vec![top as f32; n], sd: vec![f32::INFINITY; n], zn: vec![f32::INFINITY; n], sdn: vec![f32::INFINITY; n], sda: vec![f32::INFINITY; n], done_until: 0.0, dirty: true, round: None, thick: false }
+        static NR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = NR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let stand = vec![0; nx.div_ceil(KACHEL) * ny.div_ceil(KACHEL)];
+        HeightMap { id, stand, x0: bb.min.x, y0: bb.min.y, cell, nx, ny, top, bottom, h: vec![top as f32; n], sd: vec![f32::INFINITY; n], zn: vec![f32::INFINITY; n], sdn: vec![f32::INFINITY; n], sda: vec![f32::INFINITY; n], done_until: 0.0, dirty: true, round: None, thick: false }
     }
     fn whole(&mut self) -> Streifen<'_> {
-        Streifen { x0: self.x0, y0: self.y0, cell: self.cell, nx: self.nx, top: self.top, from: 0, h: &mut self.h, sd: &mut self.sd, zn: &mut self.zn, sdn: &mut self.sdn, sda: &mut self.sda, dirty: false }
+        Streifen { x0: self.x0, y0: self.y0, cell: self.cell, nx: self.nx, top: self.top, from: 0, h: &mut self.h, sd: &mut self.sd, zn: &mut self.zn, sdn: &mut self.sdn, sda: &mut self.sda, dirty: false, neu: vec![false; self.stand.len()] }
+    }
+    fn merken(&mut self, neu: &[bool]) {
+        for (k, n) in self.stand.iter_mut().zip(neu) {
+            if *n {
+                *k = k.wrapping_add(1);
+            }
+        }
     }
     pub fn advance(&mut self, segs: &[TimedSeg], t: f64) {
         let from = self.done_until;
@@ -2176,17 +2276,21 @@ impl HeightMap {
         if segs.len() < 3000 || cores < 2 || self.ny < 64 {
             let mut w = self.whole();
             w.run(segs, from, t);
-            self.dirty |= w.dirty;
+            let (dirty, neu) = (w.dirty, w.neu);
+            self.dirty |= dirty;
+            self.merken(&neu);
         } else {
             // viele Bewegungen: das Feld in Streifen teilen, jeder Kern rechnet alle Bewegungen in seinen
             let rows = self.ny.div_ceil(cores * 4).max(8);
             let n = rows * self.nx;
+            let kn = self.stand.len();
             let (x0, y0, cell, nx, top) = (self.x0, self.y0, self.cell, self.nx, self.top);
             let parts: Vec<Streifen> = self.h.chunks_mut(n).zip(self.sd.chunks_mut(n)).zip(self.zn.chunks_mut(n)).zip(self.sdn.chunks_mut(n)).zip(self.sda.chunks_mut(n)).enumerate()
-                .map(|(i, ((((h, sd), zn), sdn), sda))| Streifen { x0, y0, cell, nx, top, from: i * rows, h, sd, zn, sdn, sda, dirty: false })
+                .map(|(i, ((((h, sd), zn), sdn), sda))| Streifen { x0, y0, cell, nx, top, from: i * rows, h, sd, zn, sdn, sda, dirty: false, neu: vec![false; kn] })
                 .collect();
             let queue = std::sync::Mutex::new(parts);
             let dirty = std::sync::atomic::AtomicBool::new(false);
+            let alle = std::sync::Mutex::new(vec![false; kn]);
             std::thread::scope(|sc| {
                 for _ in 0..cores {
                     sc.spawn(|| loop {
@@ -2195,10 +2299,16 @@ impl HeightMap {
                         if w.dirty {
                             dirty.store(true, std::sync::atomic::Ordering::Relaxed);
                         }
+                        let mut a = alle.lock().unwrap();
+                        for (x, y) in a.iter_mut().zip(&w.neu) {
+                            *x |= *y;
+                        }
                     });
                 }
             });
             self.dirty |= dirty.into_inner();
+            let neu = alle.into_inner().unwrap();
+            self.merken(&neu);
         }
         self.done_until = t;
     }
@@ -2218,6 +2328,8 @@ struct Streifen<'a> {
     sdn: &'a mut [f32],
     sda: &'a mut [f32],
     dirty: bool,
+    /// Kacheln, in denen sich etwas geändert hat
+    neu: Vec<bool>,
 }
 
 impl Streifen<'_> {
@@ -2254,7 +2366,11 @@ impl Streifen<'_> {
             _ => r,
         };
         let m = 1.5 * self.cell;
+        // Kegel: außerhalb des Randes an der Oberfläche wird nichts abgetragen
+        let kegel = r_edge < r;
+        let r = r.min(r_edge);
         let rr = r + m;
+        let mut neu = false;
         let i0 = (((p.x - rr - self.x0) / self.cell).floor().max(0.0)) as usize;
         let i1 = ((((p.x + rr - self.x0) / self.cell).ceil()) as isize).clamp(-1, self.nx as isize - 1);
         let j0 = (((p.y - rr - self.y0) / self.cell).floor().max(0.0) as usize).max(self.from);
@@ -2271,11 +2387,12 @@ impl Streifen<'_> {
                 let k = (j - self.from) * self.nx + i;
                 let sdv = (dd - r_edge) as f32;
                 if dd <= rr && sdv < self.sda[k] {
+                    neu |= self.sda[k] > sdv + 1e-4;
                     self.sda[k] = sdv;
                 }
                 if dd > r {
                     // knapp daneben: tiefere Nachbarstufe merken (für die Lage der Wand)
-                    if dd <= rr {
+                    if dd <= rr && !kegel {
                         if zf < self.zn[k] - LVL_TOL {
                             self.zn[k] = zf;
                             self.sdn[k] = sdv.max(0.0);
@@ -2291,6 +2408,7 @@ impl Streifen<'_> {
                     self.h[k] = z;
                     self.sd[k] = sdv;
                     self.dirty = true;
+                    neu = true;
                 } else if (z - self.h[k]).abs() <= LVL_TOL * 1.01 {
                     if z < self.h[k] {
                         self.h[k] = z;
@@ -2298,6 +2416,15 @@ impl Streifen<'_> {
                     }
                     self.sd[k] = self.sd[k].min(sdv);
                 }
+            }
+        }
+        if neu {
+            // Normalen und Wände schauen auf die Nachbarzellen: zwei Zellen Zugabe
+            let (tx, ty) = (self.nx.div_ceil(KACHEL), self.neu.len() / self.nx.div_ceil(KACHEL));
+            let (a0, a1) = (i0.saturating_sub(2) / KACHEL, ((i1 as usize + 2) / KACHEL).min(tx - 1));
+            let (b0, b1) = (j0.saturating_sub(2) / KACHEL, ((j1 as usize + 2) / KACHEL).min(ty - 1));
+            for b in b0..=b1 {
+                self.neu[b * tx + a0..=b * tx + a1].fill(true);
             }
         }
     }

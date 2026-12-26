@@ -1604,7 +1604,7 @@ impl App {
             let o = v.sc(rect, P::new(0.0, 0.0));
             painter.line_segment([Pos2::new(rect.left(), o.y), Pos2::new(rect.right(), o.y)], Stroke::new(1.0f32, Color32::from_rgb(150, 70, 70)));
             painter.line_segment([Pos2::new(o.x, rect.top()), Pos2::new(o.x, rect.bottom())], Stroke::new(1.0f32, Color32::from_rgb(70, 150, 80)));
-            painter.text(rect.left_bottom() + Vec2::new(6.0, -6.0), egui::Align2::LEFT_BOTTOM, format!("Raster {} mm", fmtn(step)), egui::FontId::proportional(11.0), Color32::GRAY);
+            painter.text(rect.left_bottom() + Vec2::new(6.0, -6.0), egui::Align2::LEFT_BOTTOM, if self.mode == Mode::Sim { String::new() } else { format!("Raster {} mm", fmtn(step)) }, egui::FontId::proportional(11.0), Color32::GRAY);
             painter.circle_stroke(o, 5.0, Stroke::new(1.5f32, Color32::from_rgb(90, 200, 255)));
             painter.text(o + Vec2::new(6.0, 6.0), egui::Align2::LEFT_TOP, "X0 Y0", egui::FontId::proportional(11.0), Color32::from_rgb(90, 200, 255));
             painter.text(Pos2::new(rect.right() - 6.0, o.y - 4.0), egui::Align2::RIGHT_BOTTOM, "X", egui::FontId::proportional(12.0), Color32::from_rgb(220, 110, 110));
@@ -1619,7 +1619,7 @@ impl App {
             painter.line_segment([Pos2::new(xx + 22.0, a.y), Pos2::new((xx + 25.0).min(b.x), a.y)], Stroke::new(1.2f32, Color32::from_rgb(220, 90, 90)));
             xx += 29.0;
         }
-        painter.text(rect.left_bottom() + Vec2::new(6.0, -6.0), egui::Align2::LEFT_BOTTOM, format!("Raster {} mm", fmtn(step)), egui::FontId::proportional(11.0), Color32::GRAY);
+        painter.text(rect.left_bottom() + Vec2::new(6.0, -6.0), egui::Align2::LEFT_BOTTOM, if self.mode == Mode::Sim { String::new() } else { format!("Raster {} mm", fmtn(step)) }, egui::FontId::proportional(11.0), Color32::GRAY);
         // Z0: im CAM und in der Simulation am gewählten Werkstück-Nullpunkt
         let zx = if !self.sk_mode && (self.mode == Mode::Cam || self.mode == Mode::Sim) {
             let su = if self.mode == Mode::Sim { self.sim.as_ref().map_or(self.setup, |s| s.setup) } else { self.setup };
@@ -5818,8 +5818,6 @@ impl App {
 
     /// Anzeige, Schild und Legende über der Simulation (2D und 3D)
     fn sim_overlay(&self, painter: &egui::Painter, rect: Rect, cur: Option<(usize, P)>, steps: &[SimStep], cur_step: Option<usize>) {
-        // Anzeigen über der Simulation (bleiben auch im hellen Modus dunkel)
-        crate::theme::protect(rect);
         {
             let s = self.sim.as_ref().unwrap();
             let zz = self.p.zero_z(s.setup);

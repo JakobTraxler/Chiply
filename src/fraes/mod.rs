@@ -12,6 +12,8 @@ pub mod gcode;
 pub mod geom;
 pub mod laufweg;
 pub mod model;
+#[cfg(not(test))]
+pub mod netz;
 pub mod raeumen;
 pub mod schrift;
 pub mod sender;

@@ -1689,7 +1689,7 @@ fn adaptive_keeps_engagement_low() {
             fr.stamp(q);
         }
     }
-    println!("adaptiv: {:.1}% des Weges über doppeltem Eingriff", 100.0 * big / all);
+    println!("adaptiv: {:.1} von {:.0} mm über doppeltem Eingriff", big, all);
     assert!(big / all < 0.05, "{}", big / all);
 }
 
@@ -2229,4 +2229,52 @@ fn heightmap_parallel_is_identical() {
     assert!(d < 0.02, "Unterschied {d}");
     a.reset();
     assert!(a.h.iter().all(|h| *h == 0.0));
+}
+
+/// Unter der Sicherheitshöhe bleibt der Fräser seitlich immer in der Tasche: auf Inseln und außen sitzen Schrauben und Spannpratzen
+#[test]
+fn low_travel_never_leaves_the_pocket() {
+    let mut kurz = 0;
+    for st in PocketStrategy::ALL {
+        let p = hard_pocket(st, Entry::Helix);
+        let region: Vec<Vec<P>> = p.contours.iter().map(|c| c.pts.clone()).collect();
+        let idx = EdgeIndex::new(&region, 1.0);
+        let (alle, _) = timed(&generate(&p).moves, P3::new(0.0, 0.0, p.settings.safe_z), 3000.0);
+        for s in alle.iter().filter(|s| s.a.xy().dist(s.b.xy()) > 1e-6 && s.a.z.min(s.b.z) < p.settings.safe_z - 1e-6) {
+            let n = (s.a.dist(s.b) / 0.5).ceil() as usize;
+            for k in 0..=n {
+                let q = s.a.xy().lerp(s.b.xy(), k as f64 / n as f64);
+                assert!(idx.inside(q) && idx.min_dist(q) >= 3.0 - 0.005, "{:?}: {:?} auf Z {} verlässt die Tasche", st, q, s.a.z);
+            }
+            kurz += s.rapid as usize;
+        }
+    }
+    assert!(kurz > 0, "keine kurzen Wege");
+}
+
+/// Jede Änderung am Werkstück muss ihre Kachel melden, sonst bleibt in der Anzeige altes Material stehen
+#[test]
+fn changed_cells_are_always_reported() {
+    let mut p = hard_pocket(PocketStrategy::Adaptiv, Entry::Helix);
+    let v = p.tools.iter().find(|t| t.kind.is_vbit()).unwrap().id;
+    let mut o = Operation::new(OpKind::VCarve, v, vec![2]);
+    o.depth = 1.5;
+    p.ops.push(o);
+    let (ts, tot) = timed(&generate(&p).moves, P3::new(0.0, 0.0, 5.0), 3000.0);
+    let bb = BBox { min: P::new(-2.0, -2.0), max: P::new(82.0, 62.0) };
+    let mut hm = HeightMap::with_res(bb, 0.0, -6.0, 400.0);
+    let (tx, _) = hm.kacheln();
+    let mut wenig = 0;
+    for k in 1..=60 {
+        let (h, stand) = (hm.h.clone(), hm.stand.clone());
+        hm.advance(&ts, tot * k as f64 / 60.0);
+        for (c, (a, b)) in h.iter().zip(&hm.h).enumerate() {
+            if a != b {
+                let t = c / hm.nx / KACHEL * tx + c % hm.nx / KACHEL;
+                assert!(stand[t] != hm.stand[t], "Zelle {} geändert, Kachel {} nicht gemeldet", c, t);
+            }
+        }
+        wenig += (stand.iter().zip(&hm.stand).filter(|(a, b)| a != b).count() * 2 < stand.len()) as usize;
+    }
+    assert!(wenig > 30, "meist soll nur ein kleiner Teil neu gezeichnet werden: {}", wenig);
 }

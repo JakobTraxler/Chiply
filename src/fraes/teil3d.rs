@@ -212,8 +212,6 @@ impl Teil3d {
 
     fn bild(&mut self, ui: &mut egui::Ui, resp: &egui::Response, painter: &egui::Painter) {
         let rect = resp.rect;
-        // wie die 3D-Ansicht im CAM: bleibt auch im hellen Modus dunkel
-        crate::theme::protect(rect);
         painter.rect_filled(rect, 6.0, BG3);
         let text = |t: &str, c: Color32| {
             painter.text(rect.center(), egui::Align2::CENTER_CENTER, t, egui::FontId::proportional(17.0), c);

@@ -171,7 +171,8 @@ struct MSim {
     seg_line: Vec<usize>,
     /// Beginn jedes Arbeitsschritts: Bearbeitung, G-Code-Zeile, Zeit
     starts: Vec<(usize, usize, f64)>,
-    tex_at: Instant,
+    /// Stand der Kacheln im 2D-Bild
+    tex_stand: Vec<u32>,
 }
 
 pub struct App {
@@ -187,11 +188,11 @@ pub struct App {
     paths3d: bool,
     /// Feinheit des Höhenfelds (Zellen über die längste Seite) für 3D und Simulation
     mesh_res: f64,
-    hm_mesh_at: Instant,
+    path_at: Instant,
     /// nur für Bildschirmtests: nach dem Einpassen auf (x, y) mit Faktor zoomen
     demo_zoom: Option<(f64, f64, f64)>,
     /// Netz des Höhenfelds (Schlüssel, Netz)
-    hm_mesh: Option<(String, std::sync::Arc<crate::gl3d::MeshData>)>,
+    hm_mesh: super::netz::Netz,
     sim_on: bool,
     project: Project,
     sel: BTreeSet<usize>,
@@ -322,9 +323,9 @@ impl App {
             path_mesh: None,
             paths3d: true,
             mesh_res: 600.0,
-            hm_mesh_at: Instant::now(),
+            path_at: Instant::now(),
             demo_zoom: None,
-            hm_mesh: None,
+            hm_mesh: Default::default(),
             sim_on: false,
             project: Project { tools, ..Default::default() },
             sel: BTreeSet::new(),
@@ -437,6 +438,12 @@ impl App {
                         app.build_sim();
                         if let (Ok(f), Some(s)) = (x[2..].parse::<f64>(), app.sim.as_mut()) {
                             s.t = s.total * f;
+                        }
+                    }
+                    x if x.starts_with("tempo=") => {
+                        if let (Ok(f), Some(s)) = (x[6..].parse::<f64>(), app.sim.as_mut()) {
+                            s.speed = f;
+                            s.playing = true;
                         }
                     }
                     x if x.starts_with("op") => app.sel_op = x[2..].parse().ok(),
@@ -881,9 +888,15 @@ impl App {
     /// Rohteil für Simulation und Vorschau: eingezeichnetes Rohteil, sonst ein Rechteck um Teil und Bahnen
     fn sim_stock(&self, segs: &[cam::TimedSeg]) -> Option<cam::HeightMap> {
         let (bb, top, deep) = self.sim_box(segs)?;
-        let Some(s) = &self.project.stock else { return Some(cam::HeightMap::with_res(bb, top, deep, self.mesh_res)) };
+        // feine Spitzen (V-Nut, Gravur) brauchen ein feineres Raster, sonst verschwimmt die Kontur
+        let fein = self.project.ops.iter().enumerate().any(|(i, o)| o.enabled && self.ist_gravur(i));
+        let res = |b: &BBox| {
+            let span = (b.max.x - b.min.x).max(b.max.y - b.min.y);
+            if fein { self.mesh_res.max((span / 0.05).min(1500.0)) } else { self.mesh_res }
+        };
+        let Some(s) = &self.project.stock else { return Some(cam::HeightMap::with_res(bb, top, deep, res(&bb))) };
         let bottom = if s.z > 0.0 { -s.z } else { deep };
-        let mut hm = cam::HeightMap::with_res(s.bbox(), top, bottom.min(top - 0.1), self.mesh_res);
+        let mut hm = cam::HeightMap::with_res(s.bbox(), top, bottom.min(top - 0.1), res(&s.bbox()));
         hm.round = s.rund.then_some((s.c, s.w / 2.0));
         hm.thick = s.z > 0.0;
         Some(hm)
@@ -954,7 +967,7 @@ impl App {
                 starts.push((oi, seg_line[k], g.t0));
             }
         }
-        self.sim = Some(MSim { starts, tex_at: Instant::now(), segs, total, t: 0.0, playing: false, speed, last: Instant::now(), hm, tex: None, lines, seg_line });
+        self.sim = Some(MSim { starts, tex_stand: Vec::new(), segs, total, t: 0.0, playing: false, speed, last: Instant::now(), hm, tex: None, lines, seg_line });
     }
 
     /// aktuelles Segment und Position zur Simulationszeit
@@ -1034,7 +1047,6 @@ impl App {
     fn sim_overlay(&self, painter: &egui::Painter, rect: Rect) {
         let (steps, cs) = self.sim_steps();
         let Some(s) = self.sim.as_ref() else { return };
-        crate::theme::protect(rect);
         let (zp, dz) = self.project.zero_xyz();
         let (pos, sg) = match self.sim_cursor() {
             Some((k, p)) => (P3::new(p.x - zp.x, p.y - zp.y, p.z + dz), Some(&s.segs[k])),
@@ -1123,37 +1135,25 @@ impl App {
         // Material abtragen und Textur erneuern
         if let Some(s) = self.sim.as_mut() {
             s.hm.advance(&s.segs, s.t);
-            // beim Abspielen reichen etwa 25 neue Bilder des Werkstücks je Sekunde
-            if s.tex.is_none() || s.hm.dirty && (!s.playing || s.tex_at.elapsed().as_secs_f64() > 0.04) {
-                s.tex_at = Instant::now();
-                let hm = &s.hm;
-                let mut img = egui::ColorImage::new([hm.nx, hm.ny], vec![Color32::TRANSPARENT; hm.nx * hm.ny]);
-                let span = (hm.top - hm.bottom).max(0.01) as f32;
-                for j in 0..hm.ny {
-                    let row = hm.ny - 1 - j;
-                    for i in 0..hm.nx {
-                        let h = hm.h[j * hm.nx + i];
-                        let f = ((hm.top as f32 - h) / span).clamp(0.0, 1.0);
-                        let outside = hm.round.map_or(false, |(c, r)| P::new(hm.x0 + (i as f64 + 0.5) * hm.cell, hm.y0 + (j as f64 + 0.5) * hm.cell).dist(c) > r);
-                        let col = if outside || hm.thick && h as f64 <= hm.bottom + 1e-4 {
-                            // neben dem runden Rohteil oder ganz durchgefräst
-                            Color32::TRANSPARENT
-                        } else if f < 1e-4 {
-                            simkit::ROH
-                        } else {
-                            // bearbeitet: golden mit Schraffur wie beim Drehen, tiefer = dunkler
-                            let c = if (i + row) % 9 < 2 { simkit::SCHRAFFUR } else { simkit::FERTIG };
-                            let l = 1.0 - 0.55 * f;
-                            Color32::from_rgb((c.r() as f32 * l) as u8, (c.g() as f32 * l) as u8, (c.b() as f32 * l) as u8)
-                        };
-                        img.pixels[row * hm.nx + i] = col;
+            // nur die Kacheln erneuern, in denen sich etwas geändert hat
+            if s.tex.is_none() || s.tex_stand.len() != s.hm.stand.len() {
+                let img = hm_bild(&s.hm, 0, 0, s.hm.nx, s.hm.ny);
+                s.tex = Some(ui.ctx().load_texture("hm", img, egui::TextureOptions::LINEAR));
+                s.tex_stand = s.hm.stand.clone();
+            } else if s.tex_stand != s.hm.stand {
+                let (tx, _) = s.hm.kacheln();
+                let n = s.tex_stand.iter().zip(&s.hm.stand).filter(|(a, b)| a != b).count();
+                let tex = s.tex.as_mut().unwrap();
+                if n * 3 > s.hm.stand.len() {
+                    tex.set(hm_bild(&s.hm, 0, 0, s.hm.nx, s.hm.ny), egui::TextureOptions::LINEAR);
+                } else {
+                    for k in (0..s.hm.stand.len()).filter(|&k| s.tex_stand[k] != s.hm.stand[k]) {
+                        let (i0, j0) = (k % tx * cam::KACHEL, k / tx * cam::KACHEL);
+                        let (w, h) = (cam::KACHEL.min(s.hm.nx - i0), cam::KACHEL.min(s.hm.ny - j0));
+                        tex.set_partial([i0, s.hm.ny - j0 - h], hm_bild(&s.hm, i0, j0, w, h), egui::TextureOptions::LINEAR);
                     }
                 }
-                match s.tex.as_mut() {
-                    Some(t) => t.set(img, egui::TextureOptions::LINEAR),
-                    None => s.tex = Some(ui.ctx().load_texture("hm", img, egui::TextureOptions::LINEAR)),
-                }
-                s.hm.dirty = false;
+                s.tex_stand = s.hm.stand.clone();
             }
         }
     }
@@ -1170,7 +1170,7 @@ impl App {
             }
             let tl = v.to_world(rect, rect.left_top());
             let br = v.to_world(rect, rect.right_bottom());
-            let col = Color32::from_rgb(36, 39, 45);
+            let col = Color32::from_rgb(34, 37, 43);
             let mut x = (tl.x / step).floor() * step;
             let mut n = 0;
             while x <= br.x && n < 400 {
@@ -1324,11 +1324,24 @@ impl App {
         }
     }
 
+    /// Schneidet dieser Schritt mit einer Spitze (V-Nut, Gravur, Fase)?
+    fn ist_gravur(&self, op: usize) -> bool {
+        self.project.ops.get(op).map_or(false, |o| o.kind == OpKind::VCarve || o.kind != OpKind::Bohren && self.project.tool(o.tool_id).map_or(false, |t| t.kind.is_vbit()))
+    }
+
     fn paths_mesh(&self, sim: bool) -> crate::gl3d::MeshData {
         let mut m = crate::gl3d::MeshData::default();
         let rgb = |c: Color32| crate::gl3d::rgba(c);
         let p3 = |p: &P3| [p.x, p.y, p.z];
-        for c in &self.project.contours {
+        // Gravuren: das Netz zeichnet die Kanten selbst, Striche darüber würden die Nut verdecken
+        let spitz = |o: Option<usize>| sim && o.map_or(false, |o| self.ist_gravur(o));
+        let mut weg = vec![false; self.project.contours.len()];
+        for (o, op) in self.project.ops.iter().enumerate() {
+            if op.enabled && spitz(Some(o)) {
+                op.contours.iter().for_each(|&c| if let Some(w) = weg.get_mut(c) { *w = true });
+            }
+        }
+        for (_, c) in self.project.contours.iter().enumerate().filter(|(i, _)| !weg[*i]) {
             let n = c.pts.len();
             for k in 0..if c.closed { n } else { n.saturating_sub(1) } {
                 let (a, b) = (c.pts[k], c.pts[(k + 1) % n]);
@@ -1339,7 +1352,7 @@ impl App {
         let rapid = rgb(Color32::from_rgb(178, 72, 72));
         match self.sim.as_ref().filter(|_| sim) {
             Some(s) => {
-                for g in self.bahn3.iter().flat_map(|b| b.1.iter()).take_while(|g| g.t0 <= s.t) {
+                for g in self.bahn3.iter().flat_map(|b| b.1.iter()).take_while(|g| g.t0 <= s.t).filter(|g| g.rapid || !spitz(g.op)) {
                     let f = if g.dur > 0.0 { ((s.t - g.t0) / g.dur).clamp(0.0, 1.0) } else { 1.0 };
                     let b = P3::new(g.a.x + (g.b.x - g.a.x) * f, g.a.y + (g.b.y - g.a.y) * f, g.a.z + (g.b.z - g.a.z) * f);
                     m.stroke(p3(&g.a), p3(&b), if g.rapid { rapid } else { rgb(col(g.op)) });
@@ -1436,7 +1449,7 @@ impl App {
         if self.view.d3 {
             if resp.dragged_by(egui::PointerButton::Primary) {
                 let d = resp.drag_delta();
-                self.view.yaw -= d.x as f64 * 0.01;
+                self.view.yaw += d.x as f64 * 0.01;
                 self.view.tilt = (self.view.tilt + d.y as f64 * 0.01).clamp(0.0, std::f64::consts::FRAC_PI_2);
             }
         } else if self.mu.roh && !self.sim_on && !self.pick_zero {
@@ -1615,40 +1628,33 @@ impl App {
             let mut meshes: Vec<std::sync::Arc<crate::gl3d::MeshData>> = Vec::new();
             if sim_active {
                 let s = self.sim.as_ref().unwrap();
-                let key = format!("sim|{}|{}|{}", s.hm.done_until.to_bits(), s.hm.nx, s.hm.ny);
-                // beim Abspielen höchstens etwa 8× pro Sekunde neu aufbauen
-                let due = !s.playing || self.hm_mesh_at.elapsed().as_secs_f64() > 0.12 || self.hm_mesh.as_ref().map_or(true, |m| !m.0.starts_with("sim|"));
-                if self.hm_mesh.as_ref().map_or(true, |m| m.0 != key) && due {
-                    let m = heightmap_mesh(&s.hm);
-                    self.hm_mesh = Some((key, std::sync::Arc::new(m)));
-                    self.hm_mesh_at = Instant::now();
-                }
-                meshes.push(self.hm_mesh.as_ref().unwrap().1.clone());
+                self.hm_mesh.update(&s.hm);
+                meshes.extend(self.hm_mesh.meshes());
                 if let Some((p, Some(t))) = self.sim_cursor().map(|(k, p)| (p, self.sim.as_ref().unwrap().segs[k].tool.clone())) {
                     meshes.push(std::sync::Arc::new(mill_tool_mesh(&t, p, true)));
                 }
             } else if self.prog.is_some() {
                 // Vorschau: fertiges Werkstück nach allen Bearbeitungen
                 self.ensure_preview_hm();
-                if let Some((pk, hm)) = &self.preview_hm {
-                    let key = format!("pre|{}|{}|{}|{:?}", pk.len(), hm.done_until.to_bits(), hm.nx, self.project.stock);
-                    if self.hm_mesh.as_ref().map_or(true, |m| m.0 != key) {
-                        let m = heightmap_mesh(hm);
-                        self.hm_mesh = Some((key, std::sync::Arc::new(m)));
-                    }
-                    meshes.push(self.hm_mesh.as_ref().unwrap().1.clone());
+                if let Some((_, hm)) = &self.preview_hm {
+                    self.hm_mesh.update(hm);
+                    meshes.extend(self.hm_mesh.meshes());
                 }
             }
             if self.paths3d {
                 // Bahnen und Konturen als Striche im Raum: hinter dem Werkstück sind sie verdeckt
                 let key = match self.sim.as_ref().filter(|_| sim_active) {
-                    Some(s) => format!("sim|{}|{}", self.hm_mesh.as_ref().map_or("", |m| m.0.as_str()), s.playing),
-                    None => format!("pre|{}|{}|{}", self.hm_mesh.as_ref().map_or("", |m| m.0.as_str()), self.show_rapids, self.prog_key),
+                    Some(s) => format!("sim|{}|{}|{}", s.t.to_bits(), s.playing, self.prog_key),
+                    None => format!("pre|{}|{}", self.show_rapids, self.prog_key),
                 };
                 if self.bahn3.as_ref().map_or(true, |b| b.0 != self.prog_key) {
                     self.bahn3 = Some((self.prog_key.clone(), self.prog.as_ref().map(|p| flach::strecken(&p.segs)).unwrap_or_default()));
                 }
-                if self.path_mesh.as_ref().map_or(true, |m| m.0 != key) {
+                // bei langen Programmen beim Abspielen nicht in jedem Bild neu
+                let lang = self.bahn3.as_ref().map_or(0, |b| b.1.len()) > 4000;
+                let warten = lang && sim_active && self.sim.as_ref().map_or(false, |s| s.playing) && self.path_at.elapsed().as_secs_f64() < 0.1;
+                if self.path_mesh.as_ref().map_or(true, |m| m.0 != key && !(warten && m.0.starts_with("sim|"))) {
+                    self.path_at = Instant::now();
                     let m = self.paths_mesh(sim_active);
                     self.path_mesh = Some((key, std::sync::Arc::new(m)));
                 }
@@ -1719,7 +1725,7 @@ impl App {
             if let Some(p) = self.prog.as_ref().filter(|_| !v.d3) {
                 let ops = &self.project.ops;
                 let st = |rapid: bool, op: Option<usize>| {
-                    let c = if rapid { Color32::from_rgba_unmultiplied(200, 80, 80, 90) } else { op.and_then(|o| ops.get(o)).map_or(Color32::LIGHT_BLUE, |o| c32(o.kind.color())).gamma_multiply(0.75) };
+                    let c = if rapid { Color32::from_rgba_unmultiplied(200, 80, 80, 90) } else { op.and_then(|o| ops.get(o)).map_or(Color32::LIGHT_BLUE, |o| c32(o.kind.color())).gamma_multiply(if op.map_or(false, |o| self.ist_gravur(o)) { 0.12 } else { 0.75 }) };
                     Some(Strich::new(1.0, c, false))
                 };
                 painter.extend(p.flach.shapes(rect, v.to_screen(rect, p.flach.base.x, p.flach.base.y, 0.0), v.s, Some(s.t), &st));
@@ -3077,7 +3083,7 @@ impl App {
             self.mview.pan(resp.drag_delta());
         } else if self.mview.d3 && resp.dragged_by(egui::PointerButton::Primary) {
             let d = resp.drag_delta();
-            self.mview.yaw -= d.x as f64 * 0.01;
+            self.mview.yaw += d.x as f64 * 0.01;
             self.mview.tilt = (self.mview.tilt + d.y as f64 * 0.01).clamp(0.0, std::f64::consts::FRAC_PI_2);
         }
         let v = &self.mview;
@@ -3291,14 +3297,9 @@ impl eframe::App for App {
                         }).response.on_hover_text("Auflösung des Werkstücks in 3D und in der Simulation. Wände und Bohrungen werden in jeder Stufe rund dargestellt; feiner zeigt kleine Details (Gravuren, Schriften) genauer, braucht aber mehr Rechenzeit.");
                         if self.mesh_res != old {
                             self.preview_hm = None;
-                            self.hm_mesh = None;
-                            if let Some(sim) = self.sim.as_mut() {
-                                let o = &sim.hm;
-                                let (round, thick) = (o.round, o.thick);
-                                let bb = BBox { min: P::new(o.x0, o.y0), max: P::new(o.x0 + (o.nx - 1) as f64 * o.cell, o.y0 + (o.ny - 1) as f64 * o.cell) };
-                                sim.hm = cam::HeightMap::with_res(bb, o.top, o.bottom, self.mesh_res);
-                                sim.hm.round = round;
-                                sim.hm.thick = thick;
+                            let neu = self.sim.as_ref().and_then(|x| self.sim_stock(&x.segs));
+                            if let (Some(sim), Some(hm)) = (self.sim.as_mut(), neu) {
+                                sim.hm = hm;
                                 sim.tex = None;
                             }
                         }
@@ -3587,261 +3588,48 @@ fn mill_tool_drawing(ui: &mut egui::Ui, t: &Tool) {
     }
 }
 
-/// Höhenfeld als Netz (Oberfläche mit Normalen, Seitenwände, Boden)
-fn heightmap_mesh(hm: &cam::HeightMap) -> crate::gl3d::MeshData {
-    use crate::gl3d::MeshData;
-    let mut m = MeshData::default();
-    let (nx, ny) = (hm.nx, hm.ny);
-    if nx < 2 || ny < 2 {
-        return m;
-    }
-    let c = hm.cell;
-    let h = |i: usize, j: usize| (hm.h[j * nx + i] as f64).max(hm.bottom);
-    let xs = |i: usize| hm.x0 + (i as f64 + 0.5) * c;
-    let ys = |j: usize| hm.y0 + (j as f64 + 0.5) * c;
-    // rundes Rohteil: Punkte außerhalb auf den Rand ziehen, Dreiecke ganz außerhalb weglassen
-    let out = |i: usize, j: usize| hm.round.map_or(false, |(m, r)| P::new(xs(i), ys(j)).dist(m) > r);
-    let xy = |i: usize, j: usize| -> [f64; 2] {
-        let p = P::new(xs(i), ys(j));
-        match hm.round {
-            Some((m, r)) if p.dist(m) > r => {
-                let k = r / p.dist(m);
-                [m.x + (p.x - m.x) * k, m.y + (p.y - m.y) * k]
-            }
-            _ => [p.x, p.y],
-        }
-    };
-    // ab diesem Höhensprung zwischen Nachbarn ist es eine Wand (keine Schräge)
-    let steep = (2.5 * c).max(0.05);
-    let span = (hm.top - hm.bottom).max(0.01);
-    let top_col = crate::gl3d::rgba(simkit::ROH3);
-    let cut = crate::gl3d::rgba(simkit::FERTIG3);
-    let col_at = |z: f64| -> [f32; 4] {
-        let f = ((hm.top - z) / span).clamp(0.0, 1.0) as f32;
-        if f < 1e-3 {
-            top_col
-        } else {
-            let l = 1.0 - 0.18 * f;
-            [cut[0] * l, cut[1] * l, cut[2] * l, 1.0]
-        }
-    };
-    let wall_col = |z_lo: f64, z_hi: f64| -> [f32; 4] {
-        let c = col_at(0.5 * (z_lo + z_hi));
-        [c[0] * 0.92, c[1] * 0.92, c[2] * 0.95, 1.0]
-    };
-    // gemeinsame Gitterpunkte für alle glatten Stellen (Normale nur aus Nachbarn ohne Wand)
-    for j in 0..ny {
-        for i in 0..nx {
-            let hc = h(i, j);
-            let grad = |a: Option<f64>, b: Option<f64>| -> f64 {
-                let mut g = 0.0;
-                let mut n = 0.0;
-                if let Some(v) = a.filter(|v| (v - hc).abs() < steep) {
-                    g += hc - v;
-                    n += 1.0;
-                }
-                if let Some(v) = b.filter(|v| (v - hc).abs() < steep) {
-                    g += v - hc;
-                    n += 1.0;
-                }
-                if n > 0.0 {
-                    g / (n * c)
-                } else {
-                    0.0
-                }
-            };
-            let gx = grad((i > 0).then(|| h(i - 1, j)), (i + 1 < nx).then(|| h(i + 1, j)));
-            let gy = grad((j > 0).then(|| h(i, j - 1)), (j + 1 < ny).then(|| h(i, j + 1)));
-            m.vertex([xy(i, j)[0], xy(i, j)[1], hc], [-gx, -gy, 1.0], col_at(hc));
-        }
-    }
-    // Schnittpunkt der Wand auf der Kante zwischen tieferer Zelle lo und höherer Zelle hi
-    let cross = |lo: (usize, usize), hi: (usize, usize)| -> [f64; 2] {
-        let (kl, kh) = (lo.1 * nx + lo.0, hi.1 * nx + hi.0);
-        let pl = xy(lo.0, lo.1);
-        let ph = xy(hi.0, hi.1);
-        let len = ((ph[0] - pl[0]).powi(2) + (ph[1] - pl[1]).powi(2)).sqrt().max(1e-9);
-        let hl = hm.h[kl];
-        // Wand von der unberührten Oberfläche: Abstand zur gesamten gefrästen Fläche (jede Tiefe)
-        if hm.h[kh] as f64 >= hm.top - 1e-3 && hm.sda[kl].is_finite() && hm.sda[kh].is_finite() && hm.sda[kl] < 0.0 && hm.sda[kh] >= 0.0 {
-            let (a, b) = (-hm.sda[kl] as f64, hm.sda[kh] as f64);
-            let t = if a + b > 1e-9 { (a / (a + b)).clamp(0.02, 0.98) } else { 0.5 };
-            return [pl[0] + (ph[0] - pl[0]) * t, pl[1] + (ph[1] - pl[1]) * t];
-        }
-        let dl = if hm.sd[kl].is_finite() { (-hm.sd[kl] as f64).max(0.0) } else { 0.5 * len };
-        let t = if (hm.zn[kh] - hl).abs() <= 0.15 && hm.sdn[kh].is_finite() && dl + (hm.sdn[kh] as f64) > 1e-9 {
-            dl / (dl + hm.sdn[kh] as f64)
-        } else {
-            dl / len
-        };
-        let t = t.clamp(0.02, 0.98);
-        [pl[0] + (ph[0] - pl[0]) * t, pl[1] + (ph[1] - pl[1]) * t]
-    };
-    let up = [0.0, 0.0, 1.0];
-    let tri = |m: &mut MeshData, a: (usize, usize), b: (usize, usize), cc: (usize, usize)| {
-        let ids = [a, b, cc];
-        if ids.iter().all(|q| out(q.0, q.1)) {
-            return;
-        }
-        let hs = [h(a.0, a.1), h(b.0, b.1), h(cc.0, cc.1)];
-        let hmax = hs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        let hmin = hs.iter().copied().fold(f64::INFINITY, f64::min);
-        // ganz durchgefräst: offen
-        if hm.thick && hmax <= hm.bottom + 1e-4 {
-            return;
-        }
-        if hmax - hmin < steep {
-            let v = |q: (usize, usize)| (q.1 * nx + q.0) as u32;
-            m.tri(v(a), v(b), v(cc));
-            return;
-        }
-        // Wand: eine Ecke steht allein auf der einen Seite
-        let mid = 0.5 * (hmax + hmin);
-        let high = [hs[0] > mid, hs[1] > mid, hs[2] > mid];
-        let lone = if high[0] != high[1] && high[0] != high[2] {
-            0
-        } else if high[1] != high[0] && high[1] != high[2] {
-            1
-        } else {
-            2
-        };
-        let (o1, o2) = ((lone + 1) % 3, (lone + 2) % 3);
-        let (pl, p1, p2) = (ids[lone], ids[o1], ids[o2]);
-        let (hl, h1, h2) = (hs[lone], hs[o1], hs[o2]);
-        let x1 = if high[lone] { cross(p1, pl) } else { cross(pl, p1) };
-        let x2 = if high[lone] { cross(p2, pl) } else { cross(pl, p2) };
-        let pos = |q: (usize, usize), z: f64| [xy(q.0, q.1)[0], xy(q.0, q.1)[1], z];
-        let open = |z: f64| hm.thick && z <= hm.bottom + 1e-4;
-        // allein stehende Ecke
-        let cl = col_at(hl);
-        if !open(hl) {
-            let a0 = m.vertex(pos(pl, hl), up, cl);
-            let a1 = m.vertex([x1[0], x1[1], hl], up, cl);
-            let a2 = m.vertex([x2[0], x2[1], hl], up, cl);
-            m.tri(a0, a1, a2);
-        }
-        // die beiden anderen
-        if !open(h1.max(h2)) {
-        let b1 = m.vertex([x1[0], x1[1], h1], up, col_at(h1));
-        let b2 = m.vertex(pos(p1, h1), up, col_at(h1));
-        let b3 = m.vertex(pos(p2, h2), up, col_at(h2));
-        let b4 = m.vertex([x2[0], x2[1], h2], up, col_at(h2));
-        m.tri(b1, b2, b3);
-        m.tri(b1, b3, b4);
-        }
-        // senkrechte Wand zwischen den Schnittpunkten, Normale zur tieferen Seite
-        let d = [x2[0] - x1[0], x2[1] - x1[1]];
-        let l = (d[0] * d[0] + d[1] * d[1]).sqrt();
-        if l > 1e-9 {
-            let mut n = [-d[1] / l, d[0] / l, 0.0];
-            let lowp = if high[lone] { xy(p1.0, p1.1) } else { xy(pl.0, pl.1) };
-            if (lowp[0] - x1[0]) * n[0] + (lowp[1] - x1[1]) * n[1] < 0.0 {
-                n = [-n[0], -n[1], 0.0];
-            }
-            let wc = wall_col(hl.min(h1).min(h2), hl.max(h1).max(h2));
-            let w0 = m.vertex([x1[0], x1[1], hl], n, wc);
-            let w1 = m.vertex([x2[0], x2[1], hl], n, wc);
-            let w2 = m.vertex([x2[0], x2[1], h2], n, wc);
-            let w3 = m.vertex([x1[0], x1[1], h1], n, wc);
-            m.tri(w0, w1, w2);
-            m.tri(w0, w2, w3);
-            let ec = col_at(hl.max(h1).max(h2));
-            m.edge([x1[0], x1[1], hl], [x2[0], x2[1], hl], ec);
-            m.edge([x1[0], x1[1], h1], [x2[0], x2[1], h2], ec);
-        }
-    };
-    for j in 0..ny - 1 {
-        for i in 0..nx - 1 {
-            let (a, b, cc, d) = ((i, j), (i + 1, j), (i + 1, j + 1), (i, j + 1));
-            // Diagonale mit dem kleineren Höhenunterschied
-            if (h(a.0, a.1) - h(cc.0, cc.1)).abs() <= (h(b.0, b.1) - h(d.0, d.1)).abs() {
-                tri(&mut m, a, b, cc);
-                tri(&mut m, a, cc, d);
+/// Draufsicht auf einen Ausschnitt des Werkstücks (oberste Bildzeile = größtes Y)
+fn hm_bild(hm: &cam::HeightMap, i0: usize, j0: usize, w: usize, h: usize) -> egui::ColorImage {
+    let mut img = egui::ColorImage::new([w, h], vec![Color32::TRANSPARENT; w * h]);
+    let span = (hm.top - hm.bottom).max(0.01) as f32;
+    let voll = hm.top as f32 - 1e-3;
+    let at = |i: isize, j: isize| hm.h[j.clamp(0, hm.ny as isize - 1) as usize * hm.nx + i.clamp(0, hm.nx as isize - 1) as usize];
+    let steep = (2.5 * hm.cell).max(0.05) as f32;
+    for j in j0..j0 + h {
+        for i in i0..i0 + w {
+            let z = hm.h[j * hm.nx + i];
+            let outside = hm.round.map_or(false, |(c, r)| P::new(hm.x0 + (i as f64 + 0.5) * hm.cell, hm.y0 + (j as f64 + 0.5) * hm.cell).dist(c) > r);
+            let col = if outside || hm.thick && z as f64 <= hm.bottom + 1e-4 {
+                // neben dem runden Rohteil oder ganz durchgefräst
+                Color32::TRANSPARENT
+            } else if z >= voll {
+                simkit::ROH
             } else {
-                tri(&mut m, a, b, d);
-                tri(&mut m, b, cc, d);
-            }
+                let f = ((hm.top as f32 - z) / span).clamp(0.0, 1.0);
+                let (a, b) = (i as isize, j as isize);
+                let nb = [at(a - 1, b), at(a + 1, b), at(a, b - 1), at(a, b + 1)];
+                // Schräge (V-Nut, Fase): Licht von links hinten, sonst eben
+                let g = |lo: f32, hi: f32| if (lo - z).abs() < steep && (hi - z).abs() < steep { (hi - lo) / (2.0 * hm.cell as f32) } else { 0.0 };
+                let (gx, gy) = (g(nb[0], nb[1]), g(nb[2], nb[3]));
+                let n = (1.0 + gx * gx + gy * gy).sqrt();
+                let schraeg = n > 1.02;
+                // bearbeitet: golden mit Schraffur wie beim Drehen, tiefer = dunkler; Schrägen ohne Schraffur
+                let c = if !schraeg && (i + hm.ny - 1 - j) % 9 < 2 { simkit::SCHRAFFUR } else { simkit::FERTIG };
+                let mut l = 1.0 - 0.55 * f;
+                if schraeg {
+                    l *= 1.0 + 0.45 * (gx * 0.6 - gy * 0.8) / n;
+                    if nb.iter().any(|x| *x >= voll) {
+                        // Rand der Nut deutlich absetzen
+                        l *= 0.35;
+                    }
+                }
+                let q = |v: u8| (v as f32 * l).clamp(0.0, 255.0) as u8;
+                Color32::from_rgb(q(c.r()), q(c.g()), q(c.b()))
+            };
+            img.pixels[(j0 + h - 1 - j) * w + i - i0] = col;
         }
     }
-    // Seitenwände bis zum Boden und Boden
-    let wall = [top_col[0] * 0.88, top_col[1] * 0.88, top_col[2] * 0.88, 1.0];
-    let bot = hm.bottom - 0.01;
-    if let Some((c0, r)) = hm.round {
-        // Mantel und Boden des runden Rohteils
-        let n = 360usize;
-        let mid = m.vertex([c0.x, c0.y, bot], [0.0, 0.0, -1.0], wall);
-        let at = |k: usize| {
-            let a = std::f64::consts::TAU * k as f64 / n as f64;
-            let (x, y) = (c0.x + r * a.cos(), c0.y + r * a.sin());
-            let q = |v: f64, o: f64, m: usize| (((v - o) / c - 0.5).round().max(0.0) as usize).min(m - 1);
-            (x, y, h(q(x - 0.7 * c * a.cos(), hm.x0, nx), q(y - 0.7 * c * a.sin(), hm.y0, ny)), a)
-        };
-        for k in 0..n {
-            let (p, q) = (at(k), at(k + 1));
-            let nn = |a: f64| [a.cos(), a.sin(), 0.0];
-            let v = [m.vertex([p.0, p.1, p.2], nn(p.3), wall), m.vertex([q.0, q.1, q.2], nn(q.3), wall), m.vertex([q.0, q.1, bot], nn(q.3), wall), m.vertex([p.0, p.1, bot], nn(p.3), wall)];
-            m.tri(v[0], v[1], v[2]);
-            m.tri(v[0], v[2], v[3]);
-            m.edge([p.0, p.1, p.2], [q.0, q.1, q.2], wall);
-            m.edge([p.0, p.1, bot], [q.0, q.1, bot], wall);
-            let b = [m.vertex([p.0, p.1, bot], [0.0, 0.0, -1.0], wall), m.vertex([q.0, q.1, bot], [0.0, 0.0, -1.0], wall)];
-            m.tri(mid, b[1], b[0]);
-        }
-        shadow(&mut m, &(0..60).map(|k| k as f64 / 60.0 * std::f64::consts::TAU).map(|a| [c0.x + r * a.cos(), c0.y + r * a.sin()]).collect::<Vec<_>>(), bot, hm.top - bot);
-        return m;
-    }
-    let edges: [(Vec<(usize, usize)>, [f64; 3]); 4] = [
-        ((0..nx).map(|i| (i, 0)).collect(), [0.0, -1.0, 0.0]),
-        ((0..nx).map(|i| (i, ny - 1)).collect(), [0.0, 1.0, 0.0]),
-        ((0..ny).map(|j| (0, j)).collect(), [-1.0, 0.0, 0.0]),
-        ((0..ny).map(|j| (nx - 1, j)).collect(), [1.0, 0.0, 0.0]),
-    ];
-    for (pts, n) in edges.iter() {
-        for w in pts.windows(2) {
-            let (i0, j0) = w[0];
-            let (i1, j1) = w[1];
-            m.flat_quad([[xs(i0), ys(j0), h(i0, j0)], [xs(i1), ys(j1), h(i1, j1)], [xs(i1), ys(j1), bot], [xs(i0), ys(j0), bot]], *n, wall);
-        }
-    }
-    let cs = [[xs(0), ys(0)], [xs(nx - 1), ys(0)], [xs(nx - 1), ys(ny - 1)], [xs(0), ys(ny - 1)]];
-    for (pts, _) in edges.iter() {
-        // Oberkante: lange gerade Stücke zusammenfassen
-        let mut a = 0;
-        for k in 1..pts.len() {
-            let z = |q: usize| h(pts[q].0, pts[q].1);
-            if k + 1 == pts.len() || (z(k + 1) - z(a)).abs() > 1e-6 {
-                m.edge([xs(pts[a].0), ys(pts[a].1), z(a)], [xs(pts[k].0), ys(pts[k].1), z(k)], wall);
-                a = k;
-            }
-        }
-        let (p, q) = (pts[0], pts[pts.len() - 1]);
-        m.edge([xs(p.0), ys(p.1), bot], [xs(q.0), ys(q.1), bot], wall);
-    }
-    for (i, j) in [(0, 0), (nx - 1, 0), (nx - 1, ny - 1), (0, ny - 1)] {
-        m.edge([xs(i), ys(j), h(i, j)], [xs(i), ys(j), bot], wall);
-    }
-    shadow(&mut m, &cs, bot, hm.top - bot);
-    m
-}
-
-/// Einfarbiger Schlagschatten auf dem Tisch: Umriss in Lichtrichtung verschoben
-fn shadow(m: &mut crate::gl3d::MeshData, outline: &[[f64; 2]], z: f64, height: f64) {
-    let bg = crate::view3d::BG3;
-    let k = if crate::theme::is_light() { 2.9 } else { 0.68 };
-    let c = crate::gl3d::rgba(Color32::from_rgb((bg.r() as f32 * k + 45.0 * (k - 0.68)) as u8, (bg.g() as f32 * k + 45.0 * (k - 0.68)) as u8, (bg.b() as f32 * k + 30.0 * (k - 0.68)) as u8));
-    // Töne gelten auch für den Boden (Faktor 1 von oben)
-    let d = height.clamp(4.0, 25.0);
-    let (dx, dy) = (-0.55 * d, 0.9 * d);
-    let n = outline.len();
-    let up = [0.0, 0.0, 1.0];
-    let p = |q: [f64; 2], s: f64| [q[0] + dx * s, q[1] + dy * s, z - 0.05];
-    for i in 0..n {
-        let (a, b) = (outline[i], outline[(i + 1) % n]);
-        m.flat_quad([p(a, 0.0), p(b, 0.0), p(b, 1.0), p(a, 1.0)], up, c);
-        if i > 0 && i + 1 < n {
-            m.flat_tri([p(outline[0], 1.0), p(a, 1.0), p(b, 1.0)], up, c);
-        }
-    }
+    img
 }
 
 /// Fräser als 3D-Körper (Schneide hell, Schaft dunkler), Spitze bei p

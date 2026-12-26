@@ -2,6 +2,13 @@
 
 CAM-Programm für die eigene CNC-Drehmaschine (grblHAL) und Fräse (grblHAL oder Estlcam als Sender).
 
+## Neu in Version 0.10 (26.12.2026)
+
+* **Taschen:** kurze Wege im geräumten Bereich im Eilgang knapp über dem Grund, sonst knapp über dem Material innerhalb der Tasche. Über Inseln und außerhalb immer auf Sicherheitshöhe (Schrauben, Spannpratzen).
+* **Zeilen einseitig** arbeitet Bereich für Bereich. **Adaptiv** meldet, wenn die Tasche fast nur aus engen Kanälen besteht: dort ist Wirbelfräsen oder Konturparallel schneller.
+* **Simulation:** V-Carve und Gravuren mit klaren Kanten, flüssig auch bei hohem Tempo.
+* **Heller Modus** gilt für alles, auch Simulation und 3D. **3D drehen:** das Teil folgt der Maus.
+
 ## Neu in Version 0.9 (25.12.2026)
 
 * **3D-Teil in eine Zeichnung umwandeln:** Im Fräsen unten links „Laden“ und eine STEP- oder STL-Datei wählen (oder hineinziehen). Es öffnet sich ein Fenster mit dem Teil in 3D: links ziehen dreht, rechts verschiebt, das Mausrad zoomt.
@@ -91,7 +98,7 @@ Beispiele: `Testdateien/fraesteil_schild.fcam`, `Testdateien/zeichnung_herz.svg`
 * **Spannen:** Bauteil am blauen Griff ziehen, das Futter bleibt stehen. Oder das Maß „Ausspannung“ anklicken und tippen (0 im Feld unten rechts = automatisch).
 * **Unten die Reihenfolge:** Schritte ziehen, Doppelklick = alle Einstellungen, Rechtsklick = Menü.
 * **Werkzeuge** maßstäblich mit genormtem Inkreis: echte Dreiecke, Trigon-Platten, Eckenradien, Halter, Spiralbohrer.
-* **Heller Modus:** weiße Zeichenfläche, die Simulation bleibt dunkel.
+* **Heller Modus:** weiße Zeichenfläche, ab 0.10 auch in Simulation und 3D-Ansicht.
 
 ## Neu: Mit Estlcam CNC fräsen (22.12.2026)
 
@@ -110,7 +117,7 @@ Fräsen CAM, blauer Knopf oben rechts (auch im Menü Datei): speichert das Progr
 | Einstellungen | **Aussehen** (Hell / Dunkel / wie System, 9 Farbschemata + eigene Farbe, Abrundung, Schriftgröße), **Drehmaschine** (Arbeitsraum, Leistung, Drehzahl), **Fräse** (Spindel, Vorschub, Arbeitsbereich, G-Code), **Sicherung** |
 
 * **Werkzeugliste:** Werkzeug anklicken → rechts die bemaßte Wendeschneidplatte (IC, l, rε, ε, s, Freiwinkel), alle Werte änderbar. Im Reiter „📦 ISO-Katalog“ liegen CNMG, CCMT, DNMG, DCMT, VNMG, VCMT, VBMT, TNMG, TCMT, WNMG, SNMG, SCMT, RCMT, MGMN/MRMN und Gewindeplatten 16ER/16IR/11IR mit passendem Halter – anklicken legt das Werkzeug an. Änderungen an der Drehwerkzeugliste werden automatisch als Standard gespeichert.
-* **Simulation** im neuen Stil: Positionsanzeige oben links (X, Z, S, Vc, F), farbiges Schild mit dem aktuellen Schritt und Werkzeugcode oben rechts, Rohteil kupferbraun, bearbeitete Fläche golden schraffiert, orange Wendeplatte auf dunklem Halter, Schritt-Karten links (aktiv gefüllt, erledigt mit Haken, anklicken springt hin), G-Code farbig mit gelb markierter aktueller Zeile. Die Simulation bleibt auch im hellen Modus dunkel.
+* **Simulation** im neuen Stil: Positionsanzeige oben links (X, Z, S, Vc, F), farbiges Schild mit dem aktuellen Schritt und Werkzeugcode oben rechts, Rohteil kupferbraun, bearbeitete Fläche golden schraffiert, orange Wendeplatte auf dunklem Halter, Schritt-Karten links (aktiv gefüllt, erledigt mit Haken, anklicken springt hin), G-Code farbig mit gelb markierter aktueller Zeile.
 * **Schlichten außen – Materialabtrag:** *Stufen parallel zur Kontur* (wie bisher), *Stufen parallel zur Achse* (Längsschnitte bis knapp über die Kontur) oder *nur Kontur*. Die Kontur kommt immer zum Schluss.
 * **Sicherung:** Einstellungen → Sicherung → „Sicherung erstellen…“ schreibt eine ZIP-Datei mit allen Einstellungen, Werkzeugen, Werkstoffen, den offenen Projekten und optional einem Projektordner. „Sicherung auswählen…“ zeigt den Inhalt, „Jetzt wiederherstellen“ spielt sie zurück – der aktuelle Stand wird vorher automatisch in `%APPDATA%\SpanCAM\Sicherungen` gesichert. Projektdateien landen ohne Haken in `Dokumente\SpanCAM wiederhergestellt` (nichts wird überschrieben).
 * **Testdateien:** Ordner `Testdateien` mit Dreh- und Frästeilen, STEP/DXF-Dateien und einem Beispiel für „Stufen parallel zur Achse“.

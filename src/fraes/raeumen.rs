@@ -103,6 +103,11 @@ impl Frei {
     pub fn clear(&self, c: P) -> bool {
         !self.rows(c, self.r - 1.3 * self.h, |a, b| self.v[a..b].iter().any(|x| !*x))
     }
+    /// streng geprüft: hier steht höchstens noch ein Hauch (unter einer Rasterbreite), Eilgang erlaubt
+    pub fn frei_fuer_eilgang(&self, a: P, b: P) -> bool {
+        let n = (a.dist(b) / (self.r * 0.15)).ceil().max(1.0) as usize;
+        (0..=n).all(|k| !self.rows(a.lerp(b, k as f64 / n as f64), self.r - 0.4 * self.h, |x, y| self.v[x..y].iter().any(|c| !*c)))
+    }
     pub fn corridor(&self, a: P, b: P) -> bool {
         let n = (a.dist(b) / (self.r * 0.3)).ceil().max(1.0) as usize;
         (0..=n).all(|k| self.clear(a.lerp(b, k as f64 / n as f64)))
@@ -238,6 +243,10 @@ pub enum Step {
     Hop(P),
     /// in der Tiefe fahren
     Go(Vec<P>),
+    /// in der Tiefe durch geräumten Bereich, schneller als beim Schneiden; das letzte Stück normal
+    Luft(Vec<P>),
+    /// im schon geräumten Bereich im Eilgang knapp über dem Grund fahren
+    Frei(Vec<P>),
     /// Wirbelbahn
     Troch(Vec<P>),
 }
@@ -257,19 +266,35 @@ pub struct Ctx<'a> {
     /// Sekunden je mm in der Tiefe und fester Aufwand für einmal Abheben
     pub s_per_mm: f64,
     pub hop_s: f64,
+    /// Sekunden je mm im Eilgang
+    pub s_rapid: f64,
+    /// Bahn an der Wand (wird immer ganz gefahren)
+    pub wand: &'a dyn Fn(P) -> bool,
 }
 
 /// Ablauf einer Ebene planen (gilt für alle Ebenen gleich)
 pub fn plan(seq: Vec<Cut>, cx: &Ctx) -> Vec<Step> {
-    let mut frei = Frei::new(cx.bb, cx.r, cx.r / 9.0, 2.0e6);
+    let mut frei = Frei::new(cx.bb, cx.r, cx.r / 14.0, 3.0e6);
     if let Some(f) = cx.pre {
         frei.fill(f);
     }
     let mut out: Vec<Step> = Vec::new();
     let mut pos: Option<P> = None;
     let mut drill = cx.drill;
-    for cut in seq {
+    let mut seq: std::collections::VecDeque<Cut> = seq.into();
+    while let Some(cut) = seq.pop_front() {
         let mut cut = cut;
+        // Innere Schleifen nur dort fahren, wo wirklich noch etwas steht
+        if let (Cut::Loop(l), Some(p)) = (&cut, pos) {
+            if !(cx.wand)(l[0]) {
+                if let Some(parts) = noch_voll(&frei, l, p, cx.r) {
+                    for l in parts.into_iter().rev() {
+                        seq.push_front(Cut::Row(l));
+                    }
+                    continue;
+                }
+            }
+        }
         match (&mut cut, pos.or(drill)) {
             (Cut::Loop(l), Some(p)) => *l = rotate_to_point(l, p),
             (Cut::Line(l), Some(p)) if pos.is_some() && l.len() > 1 && l[l.len() - 1].dist(p) + 1e-6 < l[0].dist(p) => l.reverse(),
@@ -320,6 +345,29 @@ pub fn plan(seq: Vec<Cut>, cx: &Ctx) -> Vec<Step> {
                 }
             }
             if let Some(q) = q {
+                // im Eilgang durch den freien Bereich, wenn das schneller ist als abheben
+                let fast = pos.and_then(|p| {
+                    let hop = cx.hop_s + p.dist(q) * cx.s_rapid;
+                    let max = (hop - 0.12) / cx.s_rapid;
+                    if p.dist(q) > max {
+                        return None;
+                    }
+                    let w = route(p, q, cx.r / 2.5, &|a, b| (cx.safe)(a, b) && frei.frei_fuer_eilgang(a, b), max)?;
+                    let mut len = 0.0;
+                    let mut a = p;
+                    for b in &w {
+                        len += a.dist(*b);
+                        a = *b;
+                    }
+                    // jede Ecke kostet Bremsen und Beschleunigen
+                    (len * cx.s_rapid + 0.12 + 0.06 * w.len() as f64 <= hop).then_some(w)
+                });
+                if let Some(w) = fast {
+                    out.push(Step::Frei(w));
+                    if q.dist(start) > 1e-9 {
+                        out.push(Step::Go(vec![start]));
+                    }
+                } else {
                 let way = pos.and_then(|p| {
                     let hop = cx.hop_s + p.dist(q) / 50.0;
                     let max = (hop / cx.s_per_mm).max(1.0);
@@ -329,11 +377,11 @@ pub fn plan(seq: Vec<Cut>, cx: &Ctx) -> Vec<Step> {
                     route(p, q, cx.r / 2.5, &|a, b| (cx.safe)(a, b) && frei.corridor(a, b), max)
                 });
                 match way {
-                    Some(mut w) => {
+                    Some(w) => {
+                        out.push(Step::Luft(w));
                         if q.dist(start) > 1e-9 {
-                            w.push(start);
+                            out.push(Step::Go(vec![start]));
                         }
-                        out.push(Step::Go(w));
                     }
                     None => {
                         out.push(Step::Hop(q));
@@ -341,6 +389,7 @@ pub fn plan(seq: Vec<Cut>, cx: &Ctx) -> Vec<Step> {
                             out.push(Step::Go(vec![start]));
                         }
                     }
+                }
                 }
             } else {
                 // ins volle Material
@@ -421,6 +470,58 @@ pub fn plan(seq: Vec<Cut>, cx: &Ctx) -> Vec<Step> {
         pos = Some(end);
     }
     out
+}
+
+/// Stücke der Schleife, an denen noch Material steht, der Reihe nach ab dem nächsten bei `p`.
+/// None = überall (Schleife ganz fahren), leer = nirgends.
+fn noch_voll(frei: &Frei, l: &[P], p: P, r: f64) -> Option<Vec<Vec<P>>> {
+    let w = LoopWalker::new(l);
+    let n = ((w.per / (r / 8.0)).ceil() as usize).max(12);
+    let at = |i: usize| w.at(w.per * (i % n) as f64 / n as f64);
+    let mut hot: Vec<bool> = (0..n).map(|i| frei.new_cells(at(i)) > 0).collect();
+    if hot.iter().all(|x| !*x) {
+        return Some(Vec::new());
+    }
+    // je eine Stelle Zugabe an beiden Enden; kurze freie Stücke mitfahren (Umweg lohnt nicht)
+    let h = hot.clone();
+    for i in 0..n {
+        hot[i] = h[i] || h[(i + 1) % n] || h[(i + n - 1) % n];
+    }
+    let gap = ((2.0 * r / (w.per / n as f64)).ceil() as usize).max(2);
+    let Some(s0) = hot.iter().position(|x| !*x) else { return None };
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0;
+    while i < n {
+        if !hot[(s0 + i) % n] {
+            i += 1;
+            continue;
+        }
+        let a = i;
+        while i < n && hot[(s0 + i) % n] {
+            i += 1;
+        }
+        match runs.last_mut() {
+            Some(q) if a - q.1 < gap => q.1 = i - 1,
+            _ => runs.push((a, i - 1)),
+        }
+    }
+    // Lücke über den Anfang hinweg
+    if runs.len() > 1 && runs[0].0 + n - runs[runs.len() - 1].1 < gap {
+        let f = runs.remove(0);
+        runs.last_mut().unwrap().1 = f.1 + n;
+    }
+    if runs.len() == 1 && runs[0].1 - runs[0].0 + gap >= n {
+        return None;
+    }
+    let first = (0..runs.len()).min_by(|&a, &b| at(s0 + runs[a].0).dist(p).total_cmp(&at(s0 + runs[b].0).dist(p)))?;
+    let m = runs.len();
+    Some(
+        (0..m)
+            .map(|k| runs[(first + k) % m])
+            .map(|(a, b)| simplify(&(a..=b).map(|i| at(s0 + i)).collect::<Vec<_>>(), false, 0.001))
+            .filter(|l| l.len() > 1)
+            .collect(),
+    )
 }
 
 fn loop_dist(l: &[P], p: P) -> f64 {
@@ -834,10 +935,16 @@ fn welle(bb: BBox, r: f64, ae: f64, rh: f64, climb: bool, mut first: Option<P>, 
             }
             prev = here;
         }
+        let mut kurz: Vec<bool> = arcs.iter().map(|a| perimeter(&a.l, false) < 3.0 * r).collect();
+        // nur wenn der Bereich fast nur aus engen Kanälen besteht – sonst bleibt der Eingriff mit einer Richtung gleichmäßiger
+        if kurz.iter().filter(|k| **k).count() * 3 < kurz.len() * 2 {
+            kurz.fill(false);
+        }
         let mut done = vec![false; arcs.len()];
         let mut cur = out.last().and_then(|x| x.1.last().copied()).unwrap_or(c);
         for _ in 0..arcs.len() {
             let mut best: Option<(f64, usize)> = None;
+            let mut dreh = false;
             for (k, a) in arcs.iter().enumerate() {
                 if done[k] || !a.need.iter().all(|x| done[*x]) {
                     continue;
@@ -845,10 +952,22 @@ fn welle(bb: BBox, r: f64, ae: f64, rh: f64, climb: bool, mut first: Option<P>, 
                 let d = a.l[0].dist(cur);
                 if best.map_or(true, |b| d < b.0) {
                     best = Some((d, k));
+                    dreh = false;
+                }
+                // in engen Kanälen hin und her: der Rückweg wäre so lang wie der Schnitt selbst
+                if kurz[k] {
+                    let d = a.l[a.l.len() - 1].dist(cur);
+                    if best.map_or(true, |b| d < b.0) {
+                        best = Some((d, k));
+                        dreh = true;
+                    }
                 }
             }
             let Some((_, k)) = best else { break };
             done[k] = true;
+            if dreh {
+                arcs[k].l.reverse();
+            }
             cur = *arcs[k].l.last().unwrap();
             out.push((false, arcs[k].l.clone()));
         }

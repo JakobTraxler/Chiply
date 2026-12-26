@@ -237,7 +237,8 @@ fn hsv_to_rgb(h: f32, s: f32, v: f32) -> (f32, f32, f32) {
 /// Schrift auf Akzentflächen: bleibt auch im hellen Modus weiß
 pub const ON_ACCENT: Color32 = Color32::from_rgb(255, 255, 254);
 
-const SURFACES: [([u8; 3], [u8; 3]); 10] = [
+const SURFACES: [([u8; 3], [u8; 3]); 11] = [
+    ([38, 43, 52], [236, 239, 244]),  // Hintergrund der 3D-Ansicht
     ([47, 52, 62], [229, 233, 239]),  // Knöpfe und Felder
     ([24, 26, 30], [252, 253, 254]),  // Zeichenfläche
     ([34, 37, 43], [233, 236, 241]),  // Raster der Zeichenfläche

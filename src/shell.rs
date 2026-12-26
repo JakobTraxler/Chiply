@@ -347,7 +347,7 @@ impl Shell {
     fn appearance(&mut self, ui: &mut egui::Ui) {
         let acc = theme::accent();
         card(ui, |ui| {
-            section(ui, "Darstellung", "Die Simulation bleibt auch hell dunkel, damit Material und Bahnen gut sichtbar sind.");
+            section(ui, "Darstellung", "Gilt für das ganze Programm, auch für Simulation und 3D-Ansicht.");
             ui.horizontal(|ui| {
                 for (m, lbl) in [(ThemeMode::Dunkel, "Dunkel"), (ThemeMode::Hell, "Hell"), (ThemeMode::System, "Wie System")] {
                     if mode_card(ui, m, lbl, theme::mode() == m, acc).clicked() {

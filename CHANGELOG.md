@@ -2,6 +2,17 @@
 
 Der Abschnitt zur aktuellen Version erscheint auf GitHub und in Chiply unter „Was ist neu?“.
 
+## 0.10.0 (26.12.2026)
+
+- **Schnellere Taschen:** Im schon geräumten Bereich fährt der Fräser im Eilgang knapp über dem Grund statt abzuheben. Um Ecken und Inseln herum bleibt er knapp über dem Material, solange er dabei in der Tasche bleibt. Über Inseln und außerhalb der Tasche fährt er weiterhin auf Sicherheitshöhe, weil dort Spannmittel sitzen können.
+- **„Zeilen einseitig“** arbeitet Bereich für Bereich statt quer über das ganze Teil und braucht bei verwinkelten Taschen weniger als die halbe Zeit.
+- **„Adaptiv“** fährt Rückwege schneller und in engen Kanälen hin und her. Sind Wirbelfräsen oder Konturparallel dort deutlich schneller, kommt ein Hinweis.
+- **Kreistaschen** bis knapp zum doppelten Fräser-Ø werden in einer durchgehenden Helix gefräst.
+- **V-Carve und Gravuren in der Simulation:** feineres Raster, klare Kanten und Licht auf den Schrägen, in 2D und 3D.
+- **Simulation läuft bei hohem Tempo flüssig mit:** Das abgetragene Material verschwindet nicht mehr ruckweise.
+- **Heller Modus:** Simulation, 3D-Ansicht und das Fenster für 3D-Teile sind jetzt ebenfalls hell.
+- **3D drehen:** Das Teil folgt der Maus, auch waagrecht.
+
 ## 0.9.0 (25.12.2026)
 
 - **3D-Teile laden:** STEP- und STL-Dateien direkt im Fräsen öffnen. Teil in 3D drehen, die ebene Fläche anklicken, die oben liegen soll, und Chiply macht daraus die Zeichnung. Auf Wunsch kommen Taschen und Absätze darunter mit. Die Zeichnung lässt sich auch als DXF speichern.

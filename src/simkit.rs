@@ -92,7 +92,7 @@ fn step_card(ui: &mut egui::Ui, n: usize, st: &SimStep, active: bool, done: bool
     let rr = crate::theme::rounding() + 4.0;
     let soft = |c: Color32, f: f32| Color32::from_rgb((c.r() as f32 * f + 30.0 * (1.0 - f)) as u8, (c.g() as f32 * f + 33.0 * (1.0 - f)) as u8, (c.b() as f32 * f + 40.0 * (1.0 - f)) as u8);
     let (fill, txt, sub) = if active {
-        (c, Color32::WHITE, Color32::from_rgba_unmultiplied(255, 255, 255, 210))
+        (c, crate::theme::ON_ACCENT, crate::theme::ON_ACCENT)
     } else {
         (soft(c, if resp.hovered() { 0.32 } else { 0.22 }), soft(c, 1.0).gamma_multiply(1.0), Color32::from_gray(170))
     };
@@ -100,15 +100,15 @@ fn step_card(ui: &mut egui::Ui, n: usize, st: &SimStep, active: bool, done: bool
     // Kennzeichen links: Nummer
     let badge = Rect::from_min_size(r.left_top() + Vec2::new(10.0, 12.0), Vec2::new(34.0, 34.0));
     p.rect_filled(badge, rr - 2.0, if active { Color32::from_rgba_unmultiplied(0, 0, 0, 60) } else { soft(c, 0.45) });
-    p.text(badge.center(), egui::Align2::CENTER_CENTER, if done { "✔".to_string() } else { format!("{:02}", n) }, egui::FontId::monospace(13.0), if active { Color32::WHITE } else { soft(c, 1.0) });
+    p.text(badge.center(), egui::Align2::CENTER_CENTER, if done { "✔".to_string() } else { format!("{:02}", n) }, egui::FontId::monospace(13.0), if active { crate::theme::ON_ACCENT } else { soft(c, 1.0) });
     let name = if st.name.chars().count() > 22 { format!("{}…", st.name.chars().take(21).collect::<String>()) } else { st.name.clone() };
-    p.text(r.left_top() + Vec2::new(54.0, 19.0), egui::Align2::LEFT_CENTER, name, egui::FontId::proportional(13.5), if active { Color32::WHITE } else { txt });
+    p.text(r.left_top() + Vec2::new(54.0, 19.0), egui::Align2::LEFT_CENTER, name, egui::FontId::proportional(13.5), if active { crate::theme::ON_ACCENT } else { txt });
     let dur = (st.t1 - st.t0).max(0.0);
     p.text(r.left_top() + Vec2::new(54.0, 39.0), egui::Align2::LEFT_CENTER, format!("{}  ·  {}", st.tool, min_sec(dur)), egui::FontId::proportional(11.5), sub);
     if active && dur > 0.0 {
         let f = ((t - st.t0) / dur).clamp(0.0, 1.0) as f32;
         let bar = Rect::from_min_size(r.left_bottom() + Vec2::new(10.0, -5.0), Vec2::new((r.width() - 20.0) * f, 2.5));
-        p.rect_filled(bar, 1.5, Color32::from_rgba_unmultiplied(255, 255, 255, 200));
+        p.rect_filled(bar, 1.5, crate::theme::ON_ACCENT);
     }
     resp
 }
@@ -138,11 +138,11 @@ pub fn dro_tile(p: &egui::Painter, rect: Rect, axes: &[(&str, f64)], low: [(&str
 /// Farbiges Schild mit dem aktuellen Schritt (oben rechts)
 pub fn step_pill(p: &egui::Painter, rect: Rect, name: &str, col: Color32, code: &str) {
     let font = egui::FontId::proportional(14.0);
-    let g = p.layout_no_wrap(name.to_string(), font, Color32::WHITE);
+    let g = p.layout_no_wrap(name.to_string(), font, crate::theme::ON_ACCENT);
     let w = g.size().x + 32.0;
     let r = Rect::from_min_size(Pos2::new(rect.right() - 16.0 - w, rect.top() + 16.0), Vec2::new(w, 32.0));
     p.rect_filled(r, 16.0, col);
-    p.galley(r.center() - g.size() / 2.0, g, Color32::WHITE);
+    p.galley(r.center() - g.size() / 2.0, g, crate::theme::ON_ACCENT);
     if !code.is_empty() {
         p.text(Pos2::new(r.right() - 4.0, r.bottom() + 14.0), egui::Align2::RIGHT_CENTER, code, egui::FontId::monospace(12.0), Color32::from_rgb(170, 178, 190));
     }
@@ -154,8 +154,12 @@ pub fn footer(p: &egui::Painter, rect: Rect, badge_txt: &str, name: &str, desc: 
     let y = rect.bottom() - 18.0;
     // Legende
     let mut lx = x;
+    let alles = p.clone();
     for (col, txt, hatch) in [(if d3 { ROH3 } else { ROH }, "ROHTEIL", false), (if d3 { FERTIG3 } else { FERTIG }, "BEARBEITET", !d3)] {
         let sw = Rect::from_min_size(Pos2::new(lx, y - 6.0), Vec2::new(14.0, 12.0));
+        // Farben wie am Werkstück, auch in der hellen Ansicht
+        crate::theme::protect_clip(sw);
+        let p = &p.with_clip_rect(sw);
         p.rect_filled(sw, 3.0, col);
         if hatch {
             for k in 0..3 {
@@ -163,16 +167,17 @@ pub fn footer(p: &egui::Painter, rect: Rect, badge_txt: &str, name: &str, desc: 
                 p.line_segment([Pos2::new(sw.left() + o, sw.bottom()), Pos2::new((sw.left() + o + 6.0).min(sw.right()), sw.top().max(sw.bottom() - 6.0 - (sw.right() - sw.left() - o - 6.0).min(0.0)))], Stroke::new(1.0f32, SCHRAFFUR));
             }
         }
+        let p = &alles;
         let g = p.layout_no_wrap(txt.to_string(), egui::FontId::proportional(11.0), Color32::from_rgb(170, 178, 190));
         let gw = g.size().x;
         p.galley(Pos2::new(lx + 20.0, y - g.size().y / 2.0), g, Color32::WHITE);
         lx += 20.0 + gw + 18.0;
     }
     // Kennzeichen + Name + Beschreibung
-    let g = p.layout_no_wrap(badge_txt.to_string(), egui::FontId::proportional(10.5), Color32::WHITE);
+    let g = p.layout_no_wrap(badge_txt.to_string(), egui::FontId::proportional(10.5), crate::theme::ON_ACCENT);
     let br = Rect::from_min_size(Pos2::new(x, y - 58.0), Vec2::new(g.size().x + 16.0, 20.0));
     p.rect_filled(br, 10.0, crate::theme::accent());
-    p.galley(br.center() - g.size() / 2.0, g, Color32::WHITE);
+    p.galley(br.center() - g.size() / 2.0, g, crate::theme::ON_ACCENT);
     p.text(Pos2::new(br.right() + 10.0, br.center().y), egui::Align2::LEFT_CENTER, name, egui::FontId::proportional(17.0), Color32::WHITE);
     p.text(Pos2::new(x, y - 26.0), egui::Align2::LEFT_CENTER, desc, egui::FontId::proportional(11.5), Color32::from_rgb(140, 148, 160));
 }

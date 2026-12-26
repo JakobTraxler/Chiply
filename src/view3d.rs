@@ -60,7 +60,8 @@ impl Cam3 {
     pub fn input(&mut self, ui: &egui::Ui, resp: &egui::Response, rotate_with_left: bool) {
         if rotate_with_left && resp.dragged_by(egui::PointerButton::Primary) {
             let d = resp.drag_delta();
-            self.yaw -= d.x as f64 * 0.01;
+            // das Teil folgt der Maus: nach rechts ziehen dreht die Vorderseite nach rechts
+            self.yaw += d.x as f64 * 0.01;
             self.elev = (self.elev + d.y as f64 * 0.01).clamp(-1.45, 1.55);
         }
         if resp.dragged_by(egui::PointerButton::Secondary) || resp.dragged_by(egui::PointerButton::Middle) {
