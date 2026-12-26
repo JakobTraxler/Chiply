@@ -1106,7 +1106,7 @@ fn all_mill_examples_load() {
 
 #[test]
 fn pocket_new_strategies_clear_everything() {
-    for strategy in [PocketStrategy::ZeilenEinseitig, PocketStrategy::Wirbel, PocketStrategy::Spirale, PocketStrategy::Adaptiv] {
+    for strategy in [PocketStrategy::ZeilenEinseitig, PocketStrategy::Wirbel, PocketStrategy::Spirale, PocketStrategy::Adaptiv, PocketStrategy::AdaptivSpeed] {
         for (corners, finish) in [(false, false), (true, true)] {
             let mut p = pocket_project(strategy, Entry::Helix, corners, finish);
             if strategy == PocketStrategy::Wirbel {
@@ -2277,4 +2277,48 @@ fn changed_cells_are_always_reported() {
         wenig += (stand.iter().zip(&hm.stand).filter(|(a, b)| a != b).count() * 2 < stand.len()) as usize;
     }
     assert!(wenig > 30, "meist soll nur ein kleiner Teil neu gezeichnet werden: {}", wenig);
+}
+
+/// Adaptiv Speed: in einer eckigen Tasche hin und her fräsen, kaum Leerwege, trotzdem gleichmäßiger Eingriff
+#[test]
+fn adaptive_speed_has_hardly_any_idle_travel() {
+    let mut werte = Vec::new();
+    for st in [PocketStrategy::Adaptiv, PocketStrategy::AdaptivSpeed] {
+        let mut o = Operation::new(OpKind::Tasche, 2, vec![0]);
+        o.depth = 4.0;
+        o.stepdown = 4.0;
+        o.strategy = st;
+        o.entry = Entry::Helix;
+        let p = Project { contours: vec![rect(0.0, 0.0, 80.0, 50.0)], ops: vec![o], tools: default_tools(), settings: Settings::default(), source_name: "t".into(), sketch: None, ..Default::default() };
+        let prog = generate(&p);
+        let (segs, tot) = timed(&prog.moves, P3::new(0.0, 0.0, p.settings.safe_z), p.settings.rapid_feed);
+        let mut fr = crate::fraes::raeumen::Frei::new(BBox { min: P::new(0.0, 0.0), max: P::new(80.0, 50.0) }, 3.0, 0.1, 1e7);
+        let (mut leer, mut schnitt, mut viel) = (0.0, 0.0, 0.0);
+        for s in &segs {
+            let d = s.a.xy().dist(s.b.xy());
+            let tief = s.a.z < -3.99 && s.b.z < -3.99;
+            let n = (d / 0.5).ceil().max(1.0) as usize;
+            for k in 1..=n {
+                let q = s.a.xy().lerp(s.b.xy(), k as f64 / n as f64);
+                let l = d / n as f64;
+                let ae = fr.new_cells(q) as f64 * fr.h * fr.h / l.max(0.25);
+                if !tief || ae < 0.02 {
+                    leer += l;
+                } else {
+                    schnitt += l;
+                    if ae > 2.0 * 0.2 * 6.0 {
+                        viel += l;
+                    }
+                }
+                if s.b.z < -3.99 {
+                    fr.stamp(q);
+                }
+            }
+        }
+        println!("{:?}: {:.0} s, Schnitt {:.0} mm, leer {:.0} mm, über doppeltem Eingriff {:.0} mm", st, tot, schnitt, leer, viel);
+        werte.push((tot, leer, schnitt, viel));
+    }
+    assert!(werte[1].0 < 0.9 * werte[0].0, "nicht schneller: {:?}", werte);
+    assert!(werte[1].1 < 0.4 * werte[0].1, "zu viele Leerwege: {:?}", werte);
+    assert!(werte[1].3 < 0.08 * werte[1].2, "zu viel Eingriff: {:?}", werte);
 }

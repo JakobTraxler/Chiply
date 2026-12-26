@@ -2,6 +2,11 @@
 
 Der Abschnitt zur aktuellen Version erscheint auf GitHub und in Chiply unter „Was ist neu?“.
 
+## 0.11.0 (26.12.2026)
+
+- **Neue Taschen-Strategie „Adaptiv Speed“:** wie Adaptiv, aber ohne Rückweg. Am Ende jedes Bogens fährt der Fräser direkt seitlich ins Material und fräst in Gegenrichtung weiter, also abwechselnd im Gleichlauf und Gegenlauf. In eckigen Taschen bleiben fast nur noch die Wege von Ecke zu Ecke übrig. Das kurze Stück ins Material fährt er mit halbem Vorschub.
+- „Adaptiv“ heißt in der Auswahl jetzt „Adaptiv (Schälen)“, wie in Estlcam.
+
 ## 0.10.0 (26.12.2026)
 
 - **Schnellere Taschen:** Im schon geräumten Bereich fährt der Fräser im Eilgang knapp über dem Grund statt abzuheben. Um Ecken und Inseln herum bleibt er knapp über dem Material, solange er dabei in der Tasche bleibt. Über Inseln und außerhalb der Tasche fährt er weiterhin auf Sicherheitshöhe, weil dort Spannmittel sitzen können.

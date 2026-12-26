@@ -2,6 +2,10 @@
 
 CAM-Programm für die eigene CNC-Drehmaschine (grblHAL) und Fräse (grblHAL oder Estlcam als Sender).
 
+## Neu in Version 0.11 (26.12.2026)
+
+* **Adaptiv Speed** (Tasche → Strategie): fräst hin und her statt immer in eine Richtung. Am Ende eines Bogens geht es direkt seitlich ins Material und zurück, abwechselnd Gleichlauf und Gegenlauf. Für eckige Taschen die schnellste Strategie. Der Gegenlauf belastet Fräser und Maschine etwas mehr; für schwer zerspanbares Material oder eine weiche Maschine weiter „Adaptiv (Schälen)“ nehmen. In sehr engen Nuten sind Wirbelfräsen oder Konturparallel schneller.
+
 ## Neu in Version 0.10 (26.12.2026)
 
 * **Taschen:** kurze Wege im geräumten Bereich im Eilgang knapp über dem Grund, sonst knapp über dem Material innerhalb der Tasche. Über Inseln und außerhalb immer auf Sicherheitshöhe (Schrauben, Spannpratzen).

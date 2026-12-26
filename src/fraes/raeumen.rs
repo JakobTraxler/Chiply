@@ -243,6 +243,8 @@ pub enum Step {
     Hop(P),
     /// in der Tiefe fahren
     Go(Vec<P>),
+    /// kurz seitlich ins Material zum Anfang der nächsten Bahn (Adaptiv Speed)
+    Seite(P),
     /// in der Tiefe durch geräumten Bereich, schneller als beim Schneiden; das letzte Stück normal
     Luft(Vec<P>),
     /// im schon geräumten Bereich im Eilgang knapp über dem Grund fahren
@@ -262,6 +264,8 @@ pub struct Ctx<'a> {
     pub helix: Option<f64>,
     pub ramp: bool,
     pub drill: Option<P>,
+    /// so weit darf es vom Ende einer Bahn direkt durchs Material zur nächsten gehen (0 = nie)
+    pub direkt: f64,
     pub pre: Option<&'a dyn Fn(P) -> bool>,
     /// Sekunden je mm in der Tiefe und fester Aufwand für einmal Abheben
     pub s_per_mm: f64,
@@ -320,6 +324,13 @@ pub fn plan(seq: Vec<Cut>, cx: &Ctx) -> Vec<Step> {
             if p.dist(start) > 1e-9 {
                 out.push(Step::Go(vec![start]));
             }
+        } else if let Some(p) = pos.filter(|p| {
+            // weiter weg nur, wo der Bogen flach an der Wand ausläuft und auf dem Weg kaum noch etwas steht
+            let d = p.dist(start);
+            row && cx.direkt > 0.0 && d <= cx.direkt.max(4.0 * cx.r) && (cx.safe)(*p, start) && (d <= cx.direkt || frei.new_cells(start) as f64 * frei.h * frei.h <= d * cx.direkt)
+        }) {
+            frei.stamp_path(&[p, start]);
+            out.push(if p.dist(start) <= cx.direkt { Step::Seite(start) } else { Step::Go(vec![start]) });
         } else {
             // freie Stelle neben dem Anfang suchen
             let mut q = None;
@@ -699,7 +710,7 @@ static CACHE: Mutex<Vec<(u64, Bahnen)>> = Mutex::new(Vec::new());
 /// Zuerst eine Spirale bis zur ersten Wand, danach Bögen von Wand zu Wand – das Werkzeug steckt nie
 /// ganz im Material. `bnd` = erlaubte Fläche der Werkzeugmitte. true = Bahn beginnt im vollen Material.
 #[allow(clippy::too_many_arguments)]
-pub fn adaptive(bnd: &[Vec<P>], bb: BBox, r: f64, ae: f64, rh: f64, climb: bool, first: Option<P>, inside: &dyn Fn(P) -> bool, room: &dyn Fn(P, f64) -> bool) -> Bahnen {
+pub fn adaptive(bnd: &[Vec<P>], bb: BBox, r: f64, ae: f64, rh: f64, climb: bool, speed: bool, first: Option<P>, inside: &dyn Fn(P) -> bool, room: &dyn Fn(P, f64) -> bool) -> Bahnen {
     use std::hash::{Hash, Hasher};
     let mut hs = std::collections::hash_map::DefaultHasher::new();
     for l in bnd {
@@ -708,14 +719,14 @@ pub fn adaptive(bnd: &[Vec<P>], bb: BBox, r: f64, ae: f64, rh: f64, climb: bool,
         }
         7u8.hash(&mut hs);
     }
-    (r.to_bits(), ae.to_bits(), rh.to_bits(), climb, first.map(|p| (p.x.to_bits(), p.y.to_bits()))).hash(&mut hs);
+    (r.to_bits(), ae.to_bits(), rh.to_bits(), climb, speed, first.map(|p| (p.x.to_bits(), p.y.to_bits()))).hash(&mut hs);
     let key = hs.finish();
     if let Ok(c) = CACHE.lock() {
         if let Some(e) = c.iter().find(|e| e.0 == key) {
             return e.1.clone();
         }
     }
-    let out = welle(bb, r, ae, rh, climb, first, inside, room);
+    let out = welle(bb, r, ae, rh, climb, speed, first, inside, room);
     if let Ok(mut c) = CACHE.lock() {
         c.push((key, out.clone()));
         if c.len() > 24 {
@@ -726,7 +737,7 @@ pub fn adaptive(bnd: &[Vec<P>], bb: BBox, r: f64, ae: f64, rh: f64, climb: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
-fn welle(bb: BBox, r: f64, ae: f64, rh: f64, climb: bool, mut first: Option<P>, inside: &dyn Fn(P) -> bool, room: &dyn Fn(P, f64) -> bool) -> Bahnen {
+fn welle(bb: BBox, r: f64, ae: f64, rh: f64, climb: bool, speed: bool, mut first: Option<P>, inside: &dyn Fn(P) -> bool, room: &dyn Fn(P, f64) -> bool) -> Bahnen {
     let (w, d) = (bb.max.x - bb.min.x, bb.max.y - bb.min.y);
     let g = (ae / 3.0).min(r / 8.0).max((w * d / 900_000.0).sqrt());
     let (nx, ny) = ((w / g).ceil() as usize + 2, (d / g).ceil() as usize + 2);
@@ -940,6 +951,11 @@ fn welle(bb: BBox, r: f64, ae: f64, rh: f64, climb: bool, mut first: Option<P>, 
         if kurz.iter().filter(|k| **k).count() * 3 < kurz.len() * 2 {
             kurz.fill(false);
         }
+        // Adaptiv Speed: jeder offene Bogen darf an beiden Enden anfangen, geschlossene Runden überall
+        let rund: Vec<bool> = arcs.iter().map(|a| speed && a.l.len() > 3 && a.l[0].dist(a.l[a.l.len() - 1]) < 1.5 * g).collect();
+        if speed {
+            kurz.iter_mut().zip(&rund).for_each(|(k, r)| *k = !*r);
+        }
         let mut done = vec![false; arcs.len()];
         let mut cur = out.last().and_then(|x| x.1.last().copied()).unwrap_or(c);
         for _ in 0..arcs.len() {
@@ -949,7 +965,7 @@ fn welle(bb: BBox, r: f64, ae: f64, rh: f64, climb: bool, mut first: Option<P>, 
                 if done[k] || !a.need.iter().all(|x| done[*x]) {
                     continue;
                 }
-                let d = a.l[0].dist(cur);
+                let d = if rund[k] { loop_dist(&a.l, cur) } else { a.l[0].dist(cur) };
                 if best.map_or(true, |b| d < b.0) {
                     best = Some((d, k));
                     dreh = false;
@@ -967,6 +983,13 @@ fn welle(bb: BBox, r: f64, ae: f64, rh: f64, climb: bool, mut first: Option<P>, 
             done[k] = true;
             if dreh {
                 arcs[k].l.reverse();
+            }
+            if rund[k] {
+                let mut l = std::mem::take(&mut arcs[k].l);
+                l.pop();
+                let mut l = rotate_to_point(&l, cur);
+                l.push(l[0]);
+                arcs[k].l = l;
             }
             cur = *arcs[k].l.last().unwrap();
             out.push((false, arcs[k].l.clone()));

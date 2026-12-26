@@ -2124,7 +2124,7 @@ impl App {
                         }
                         ui.end_row();
                         num(ui, "Vorschub je Kreis", &mut op.troch_step, 0.5, 1.0..=100.0, " % Ø");
-                    } else if op.strategy == PocketStrategy::Adaptiv {
+                    } else if op.strategy.adaptiv() {
                         num(ui, "Eingriff seitlich", &mut op.adapt_pct, 0.5, 3.0..=60.0, " % Ø");
                     } else {
                         num(ui, "Bahnabstand", &mut op.stepover_pct, 1.0, 5.0..=95.0, " % Ø");

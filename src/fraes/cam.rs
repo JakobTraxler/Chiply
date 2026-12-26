@@ -791,6 +791,8 @@ fn run_plan(em: &mut Em, op: &Operation, tool: &Tool, steps: &[Step], zs: &[f64]
                         em.feed(P3::new(q.x, q.y, z), tool.feed);
                     }
                 }
+                // seitlich ins Material für den nächsten Bogen: kurz rundum im Eingriff, darum halber Vorschub
+                Step::Seite(q) => em.feed(P3::new(q.x, q.y, z), tool.feed * 0.5),
                 Step::Luft(l) => {
                     for q in l {
                         em.feed(P3::new(q.x, q.y, z), troch_back(tool, rapid));
@@ -1298,6 +1300,7 @@ fn op_pocket(em: &mut Em, p: &Project, op: &Operation, tool: &Tool, warn: &mut V
                 helix: helix_on.then_some(op.helix_pct.clamp(10.0, 95.0) / 100.0 * r),
                 ramp: op.entry != Entry::Senkrecht && op.ramp_angle > 0.1 && op.ramp_angle < 89.0,
                 drill,
+                direkt: if op.strategy == PocketStrategy::AdaptivSpeed { 2.0 * tool.diameter * op.adapt_pct.clamp(3.0, 60.0) / 100.0 } else { 0.0 },
                 pre,
                 s_per_mm: 60.0 / tool.feed.max(1.0),
                 hop_s: (depth + 0.5) / air_down(tool).max(1.0) * 60.0 + 0.5,
@@ -1427,7 +1430,7 @@ fn op_pocket(em: &mut Em, p: &Project, op: &Operation, tool: &Tool, warn: &mut V
                     seq.extend(order.into_iter().map(|(l, _)| Cut::Loop(l)));
                 }
             }
-            PocketStrategy::Adaptiv => {
+            PocketStrategy::Adaptiv | PocketStrategy::AdaptivSpeed => {
                 let bnd = offset_region(&region, d0, tol);
                 if bnd.is_empty() {
                     warn.push(format!("{}: Werkzeug Ø{} zu groß für Tasche ({})", op.name, fmt_num(tool.diameter), c.describe()));
@@ -1438,7 +1441,7 @@ fn op_pocket(em: &mut Em, p: &Project, op: &Operation, tool: &Tool, warn: &mut V
                 // etwas Luft zur Wand für die Sehnen der Bahn, die Wandbahn am Schluss nimmt den Rest mit
                 let inside = |q: P| idx.inside(q) && idx.clear_of(q, d0 + 0.01);
                 let room = |q: P, m: f64| idx.inside(q) && idx.clear_of(q, d0 + m);
-                for (fresh, l) in adaptive(&bnd, BBox::of(&c.pts), r, ae, rh, op.climb, drill, &inside, &room) {
+                for (fresh, l) in adaptive(&bnd, BBox::of(&c.pts), r, ae, rh, op.climb, op.strategy == PocketStrategy::AdaptivSpeed, drill, &inside, &room) {
                     if l.len() > 1 {
                         seq.push(if fresh { Cut::Line(l) } else { Cut::Row(l) });
                     }
@@ -1446,7 +1449,7 @@ fn op_pocket(em: &mut Em, p: &Project, op: &Operation, tool: &Tool, warn: &mut V
                 // lauter ganz kurze Bögen = enge Kanäle: da ist man mehr unterwegs als am Schneiden
                 let len: Vec<f64> = seq.iter().filter_map(|c| if let Cut::Row(l) = c { Some(perimeter(l, false)) } else { None }).collect();
                 if len.len() > 200 && len.iter().filter(|l| **l < 3.0 * r).count() * 3 > len.len() * 2 {
-                    warn.push(format!("{}: enge Kanäle – hier ist „Wirbelfräsen“ oder „Konturparallel“ deutlich schneller als „Adaptiv“", op.name));
+                    warn.push(format!("{}: enge Kanäle – hier ist „Wirbelfräsen“ oder „Konturparallel“ deutlich schneller als „{}“", op.name, op.strategy.short()));
                 }
                 let bnd: Vec<Vec<P>> = bnd.into_iter().map(dir).map(|l| if op.corners { dogbone(&l, &region, d0, op.corner_style) } else { l }).collect();
                 for l in order_nearest(bnd, cur, |l| l[0]) {
@@ -1539,13 +1542,13 @@ fn op_pocket(em: &mut Em, p: &Project, op: &Operation, tool: &Tool, warn: &mut V
             }
         }
         // was die Bahnen stehen lassen (große Überlappung, schmale Arme), noch nachräumen
-        if !seq.is_empty() && (op.strategy == PocketStrategy::Wirbel || op.stepover_pct > 50.0) && op.strategy != PocketStrategy::Adaptiv {
+        if !seq.is_empty() && (op.strategy == PocketStrategy::Wirbel || op.stepover_pct > 50.0) && !op.strategy.adaptiv() {
             nachraeumen(&mut seq, BBox::of(&c.pts), r, stepover, &|off| offset_region(&region, d0 + off, tol).into_iter().map(dir).collect());
         }
         let zs_used = match op.strategy {
             PocketStrategy::Wirbel if op.stepdown <= 0.0 => layers(op.z_top, op.depth, tool.flute_len_eff().max(0.1)),
             // wenig seitliche Zustellung, dafür tief – aber nicht tiefer als 1,5 × Ø
-            PocketStrategy::Adaptiv if op.stepdown <= 0.0 => layers(op.z_top, op.depth, tool.flute_len_eff().min(1.5 * tool.diameter).max(0.1)),
+            PocketStrategy::Adaptiv | PocketStrategy::AdaptivSpeed if op.stepdown <= 0.0 => layers(op.z_top, op.depth, tool.flute_len_eff().min(1.5 * tool.diameter).max(0.1)),
             _ => zs.clone(),
         };
         let steps = mk(None, seq, op.depth / zs_used.len() as f64);

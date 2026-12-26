@@ -749,6 +749,8 @@ pub enum PocketStrategy {
     Spirale,
     /// gleichbleibender Eingriff: wenig seitlich, dafür tief
     Adaptiv,
+    /// wie Adaptiv, aber hin und her: am Bogenende direkt seitlich ins Material, kaum Leerwege
+    AdaptivSpeed,
 }
 
 impl PocketStrategy {
@@ -759,7 +761,8 @@ impl PocketStrategy {
             PocketStrategy::ZeilenEinseitig => "Zeilen einseitig",
             PocketStrategy::Wirbel => "Wirbelfräsen (trochoidal)",
             PocketStrategy::Spirale => "Spirale",
-            PocketStrategy::Adaptiv => "Adaptiv (gleicher Eingriff)",
+            PocketStrategy::Adaptiv => "Adaptiv (Schälen)",
+            PocketStrategy::AdaptivSpeed => "Adaptiv Speed (hin und her)",
         }
     }
     /// kurzer Name für schmale Felder
@@ -771,22 +774,29 @@ impl PocketStrategy {
             PocketStrategy::Wirbel => "Wirbelfräsen",
             PocketStrategy::Spirale => "Spirale",
             PocketStrategy::Adaptiv => "Adaptiv",
+            PocketStrategy::AdaptivSpeed => "Adaptiv Speed",
         }
+    }
+    /// gleichbleibender seitlicher Eingriff (Adaptiv und Adaptiv Speed)
+    pub fn adaptiv(&self) -> bool {
+        matches!(self, PocketStrategy::Adaptiv | PocketStrategy::AdaptivSpeed)
     }
     pub fn help(&self) -> &'static str {
         match self {
             PocketStrategy::Konturparallel => "Bahnen parallel zur Kontur, von innen nach außen. Der Allrounder.",
             PocketStrategy::Spirale => "Wie konturparallel, aber ohne Absatz zwischen den Bahnen: eine durchgehende Spirale nach außen. Gut für runde und offene Taschen.",
-            PocketStrategy::Adaptiv => "Der Eingriff bleibt überall gleich, auch in Ecken. Wenig seitliche Zustellung, dafür tief – schont den Fräser in hartem Material.",
+            PocketStrategy::Adaptiv => "Wie „Schälen“ in Estlcam: Der Eingriff bleibt überall gleich, auch in Ecken. Wenig seitliche Zustellung, dafür tief, immer in dieselbe Richtung – schont den Fräser in hartem Material.",
+            PocketStrategy::AdaptivSpeed => "Wie Adaptiv, aber ohne Rückweg: Am Ende jedes Bogens geht es direkt seitlich ins Material und in Gegenrichtung weiter, also abwechselnd Gleichlauf und Gegenlauf. Deutlich schneller, vor allem in eckigen Taschen. Belastet Fräser und Maschine etwas mehr.",
             PocketStrategy::Wirbel => "Kleine Kreise entlang der Bahn. Für schmale Bereiche und harte Werkstoffe.",
             PocketStrategy::Zeilen => "Gerade Bahnen hin und her, am Ende einmal an der Kontur entlang. Für große Flächen.",
             PocketStrategy::ZeilenEinseitig => "Gerade Bahnen immer in dieselbe Richtung (nur Gleichlauf). Schönere Fläche, dauert länger.",
         }
     }
-    pub const ALL: [PocketStrategy; 6] = [
+    pub const ALL: [PocketStrategy; 7] = [
         PocketStrategy::Konturparallel,
         PocketStrategy::Spirale,
         PocketStrategy::Adaptiv,
+        PocketStrategy::AdaptivSpeed,
         PocketStrategy::Zeilen,
         PocketStrategy::ZeilenEinseitig,
         PocketStrategy::Wirbel,

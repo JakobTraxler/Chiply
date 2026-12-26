@@ -916,7 +916,7 @@ impl App {
                         }
                     }).response.on_hover_text(op.strategy.help());
                     match op.strategy {
-                        PocketStrategy::Adaptiv => {
+                        PocketStrategy::Adaptiv | PocketStrategy::AdaptivSpeed => {
                             lab(ui, "Eingriff", "seitlich");
                             fld(ui, dvk(&mut op.adapt_pct).speed(0.2).range(3.0..=60.0).max_decimals(0).suffix(" % Ø"), true, "So viel Material ist seitlich höchstens im Eingriff. Stahl 5–10 %, Alu 15–25 %, Holz bis 40 %.");
                         }
@@ -931,11 +931,11 @@ impl App {
                     }
                     ui.end_row();
                     let auto = match op.strategy {
-                        PocketStrategy::Adaptiv => fl.min(1.5 * d).min(op.depth.max(0.1)),
+                        PocketStrategy::Adaptiv | PocketStrategy::AdaptivSpeed => fl.min(1.5 * d).min(op.depth.max(0.1)),
                         PocketStrategy::Wirbel => fl.min(op.depth.max(0.1)),
                         _ => sd,
                     };
-                    let deep = matches!(op.strategy, PocketStrategy::Adaptiv | PocketStrategy::Wirbel);
+                    let deep = op.strategy.adaptiv() || op.strategy == PocketStrategy::Wirbel;
                     step(ui, &mut op, auto, if deep { "Tiefe je Durchgang. Bei dieser Strategie darf es tief sein, weil seitlich wenig im Eingriff ist – für schwache Maschinen kleiner wählen." } else { step_tip });
                     surf(ui, &mut op);
                     ui.end_row();
