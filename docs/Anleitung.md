@@ -36,6 +36,8 @@ CAM-Programm für die eigene CNC-Drehmaschine (grblHAL) und Fräse (grblHAL oder
 * **Einstellungen › Bedienung:** Welche Maustaste in 3D dreht und verschiebt, Richtungen, Tempo und Zoom zur Maus, mit Vorlagen (Onshape, Fusion 360, SolidWorks) und Würfel zum Ausprobieren. Das Verschieben in 3D folgt jetzt genau der Maus.
 * **Eintauchen „mit der Kontur“:** Der Fräser senkt sich beim Umfahren laufend ab und bleibt zwischen den Tiefen nicht mehr stehen.
 
+**G-Code automatisch, Kreise:** Gibt es einen passenden Bohrer, wird gebohrt. Sonst fräst Chiply bis Ø20 ein Loch, darüber eine Tasche oder einen Durchbruch. Weite Durchbrüche werden nur umfahren, Haltestege halten das Mittelstück.
+
 **G-Code automatisch, was es nicht kann:** Freiformflächen, Bearbeitung von unten oder von der Seite, Gewinde erkennen (im STEP steht nur das Kernloch, darum anhaken). Spannpratzen, Backen und Reitstock kennt das Programm nicht. Immer zuerst die Simulation ansehen.
 
 ## Neu in Version 0.11 (26.12.2026)

@@ -339,6 +339,11 @@ pub fn loecher(l: &Liegend, h: &Hoehen) -> Vec<Loch> {
         }
         let oben = aussen.iter().flatten().fold(f64::NEG_INFINITY, |m, v| m.max(*v));
         let boden = innen.iter().map(tief).fold(f64::NEG_INFINITY, f64::max);
+        // steht darin noch etwas (Zapfen, Steg), ist es kein Loch, sondern eine Tasche mit Insel
+        let ri = r - 0.05;
+        if l.tris.iter().flatten().any(|v| v[2] > boden + 0.05 && (v[0] - c.x).abs() < ri && (v[1] - c.y).abs() < ri && (v[0] - c.x).hypot(v[1] - c.y) < ri) {
+            continue;
+        }
         let durch = boden < grund + 0.01;
         let spitze = if durch { grund } else { h.bei(c.x, c.y).unwrap_or(boden).min(boden) };
         out.push(Loch { mitte: c, d: 2.0 * r, oben, tief: if durch { grund } else { boden }, spitze, durch });
@@ -593,6 +598,7 @@ pub fn planen_liegend(l: &Liegend, tools: &[Tool], settings: &Settings, w: &Wuns
             None => gruppen.push((o.clone(), top, z0 + o.tief, vec![o.mitte])),
         }
     }
+    let mut kreise: Vec<usize> = Vec::new();
     // breite Löcher zuerst: das kleinere darin beginnt dann auf dem Absatz
     for i in 0..gruppen.len() {
         let (o, _, ende, mitten) = gruppen[i].clone();
@@ -605,6 +611,8 @@ pub fn planen_liegend(l: &Liegend, tools: &[Tool], settings: &Settings, w: &Wuns
         let n = mitten.len() as f64;
         let bohrer = tools.iter().filter(|t| t.kind == ToolKind::Bohrer && (t.diameter - o.d).abs() <= 0.06).min_by(|p, q| (p.diameter - o.d).abs().total_cmp(&(q.diameter - o.d).abs()));
         let mut op = Operation::new(OpKind::Kreistasche, 0, Vec::new());
+        // große Kreise sind keine Bohrungen: mit Boden eine Tasche, durchgehend ein Durchbruch
+        let gross = o.d > GROSSER_KREIS;
         // flacher Boden: nur mit dem Fräser
         let kegel = o.durch || o.spitze < o.tief - 0.05;
         if let Some(t) = bohrer.filter(|_| kegel) {
@@ -633,8 +641,20 @@ pub fn planen_liegend(l: &Liegend, tools: &[Tool], settings: &Settings, w: &Wuns
                 }
                 kann = spaet;
             }
-            op.depth = tiefe;
             op.name = name("Loch");
+            if gross {
+                op = Operation::new(OpKind::Tasche, 0, Vec::new());
+                op.insel = Some(false);
+                op.name = format!("{}{} Ø{}{}", if mitten.len() > 1 { format!("{} × ", mitten.len()) } else { String::new() }, if o.durch { "Durchbruch" } else { "Tasche" }, fmt(o.d), if o.durch { String::new() } else { format!(" · {} tief", fmt(tiefe)) });
+                if o.durch {
+                    if let Some(k) = umfahren(&kann, tools, o.d / 2.0, n * std::f64::consts::PI * o.d, tiefe) {
+                        kann = k;
+                        op.kind = OpKind::KonturInnen;
+                        stege_setzen(&mut op, w, std::f64::consts::PI * o.d, l.dicke);
+                    }
+                }
+            }
+            op.depth = tiefe;
         }
         if kann.is_empty() {
             b.hinweise.push(format!("{}: Dafür ist kein Werkzeug in der Liste (Bohrer Ø{} oder kleinerer Fräser) – ausgelassen.", name("Loch"), fmt(o.d)));
@@ -647,6 +667,7 @@ pub fn planen_liegend(l: &Liegend, tools: &[Tool], settings: &Settings, w: &Wuns
             b.frei.push((vec![vec![zu(&circle_points(*c, o.d / 2.0 + 0.005, 0.02))]], unten_z));
         }
         let ks = op.contours.clone();
+        kreise.extend(&ks);
         m.push(Merkmal { op, kann, region: None, z_ende: unten_z });
         if w.gewinde.iter().any(|g| (g - o.d).abs() < 0.03) {
             if let Some(g) = thread::guess(o.d, true) {
@@ -694,23 +715,20 @@ pub fn planen_liegend(l: &Liegend, tools: &[Tool], settings: &Settings, w: &Wuns
         }
         let k = b.kontur(pts.clone());
         ausschnitte.push(k);
-        let kann: Vec<&(&Tool, f64, bool)> = kand.iter().filter(|k| k.1 <= min + 0.05 * ganz + 0.3).collect();
-        let dm = kann.iter().map(|k| k.0.diameter).fold(0.0, f64::max);
+        let kann: Vec<(u32, f64)> = kand.iter().filter(|k| k.1 <= min + 0.05 * ganz + 0.3).map(|k| (k.0.id, ganz * tiefe / abtrag(k.0))).collect();
+        let per = perimeter(&pts, true);
         // breite Öffnungen nur umfahren (Stege halten das Mittelstück), schmale ganz räumen
-        let umfahren = ri > 2.2 * dm;
+        let rund = umfahren(&kann, tools, ri, per, tiefe);
+        let umfahren = rund.is_some();
+        let kann = rund.unwrap_or(kann);
         let mut o = Operation::new(if umfahren { OpKind::KonturInnen } else { OpKind::Tasche }, 0, vec![k]);
         o.z_top = top;
         o.depth = tiefe;
         o.insel = Some(false);
         o.name = format!("Durchbruch {}", masse(&pts));
-        let per = perimeter(&pts, true);
         if umfahren {
-            o.entry = Entry::Kontur;
-            o.tabs = w.stege;
-            o.tab_count = ((per / 90.0).round() as u32).clamp(2, 12);
-            o.tab_height = o.tab_height.min(l.dicke * 0.4) + w.durch;
+            stege_setzen(&mut o, w, per, l.dicke);
         }
-        let kann = kann.iter().map(|k| (k.0.id, if umfahren { per * (tiefe / k.0.stepdown.max(0.05)).ceil() / k.0.feed.max(1.0) * 60.0 } else { ganz * tiefe / abtrag(k.0) })).collect();
         b.frei.push((f.clone(), ende));
         m.push(Merkmal { op: o, kann, region: (!umfahren).then(|| (f.clone(), f, min)), z_ende: ende });
     }
@@ -767,7 +785,6 @@ pub fn planen_liegend(l: &Liegend, tools: &[Tool], settings: &Settings, w: &Wuns
     // ---- Fasen an Außenkontur, Löchern und Durchbrüchen
     if w.fasen {
         let mut fasen: Vec<(Vec<usize>, f64, f64, bool)> = Vec::new();
-        let kreise: Vec<usize> = m.iter().filter(|m| matches!(m.op.kind, OpKind::Bohren | OpKind::Kreistasche)).flat_map(|m| m.op.contours.iter().copied()).collect();
         for (k, innen) in aussen.iter().map(|k| (*k, false)).chain(ausschnitte.iter().chain(&kreise).map(|k| (*k, true))) {
             if let Some((breite, oben)) = fase_an(&b.contours[k].pts, innen, &h) {
                 match fasen.iter_mut().find(|f| (f.1 - breite).abs() < 0.03 && (f.2 - oben).abs() < 0.01 && f.3 == innen) {
@@ -881,6 +898,23 @@ pub fn planen_liegend(l: &Liegend, tools: &[Tool], settings: &Settings, w: &Wuns
         b.hinweise.push("Von unten ist auch etwas zu fräsen (Taschen, Fasen oder Hinterschnitte an der Rückseite). Das geht nur nach dem Umspannen und ist nicht im Programm.".into());
     }
     Ok(Ergebnis { minuten: zeit / 60.0, werkzeuge: laufweg::tool_changes(&p.ops), contours: p.contours, ops: p.ops, hinweise: b.hinweise })
+}
+
+/// ab diesem Durchmesser ist ein Kreis eine Tasche oder ein Durchbruch und kein Loch mehr
+const GROSSER_KREIS: f64 = 20.0;
+
+/// Durchbruch umfahren statt räumen: Fräser mit Zeit, wenn das bei halber Breite `ri` geht und schneller ist
+fn umfahren(raeumen: &[(u32, f64)], tools: &[Tool], ri: f64, per: f64, tiefe: f64) -> Option<Vec<(u32, f64)>> {
+    let k: Vec<(u32, f64)> = raeumen.iter().filter_map(|k| tools.iter().find(|t| t.id == k.0)).filter(|t| ri > 2.2 * t.diameter).map(|t| (t.id, per * (tiefe / t.stepdown.max(0.05)).ceil() / t.feed.max(1.0) * 60.0)).collect();
+    let min = |v: &[(u32, f64)]| v.iter().map(|k| k.1).fold(f64::INFINITY, f64::min);
+    // die Stege wegzuputzen kostet auch Zeit
+    (min(&k) + 20.0 < min(raeumen)).then_some(k)
+}
+fn stege_setzen(o: &mut Operation, w: &Wunsch, per: f64, dicke: f64) {
+    o.entry = Entry::Kontur;
+    o.tabs = w.stege;
+    o.tab_count = ((per / 90.0).round() as u32).clamp(2, 12);
+    o.tab_height = o.tab_height.min(dicke * 0.4) + w.durch;
 }
 
 /// Reihenfolge mit den wenigsten Werkzeugwechseln. Vorher kommt nur, was wirklich vorher sein muss.

@@ -8,6 +8,9 @@ Der Abschnitt zur aktuellen Version erscheint auf GitHub und in Chiply unter „
 - **Fenster rechts unten:** Höhe mit der Maus verstellbar, mit dem Pfeil einklappbar. Chiply merkt sich die Einstellung.
 - **Teil für Teil fräsen:** Bei mehreren gleichen Teilen wählst du unten neben „Reihenfolge“ oder beim Verteilen auf der Platte, ob jedes Teil fertig gefräst wird, bevor das nächste kommt. Das gilt für Bearbeitungen, die nacheinander mit demselben Werkzeug laufen, zusätzliche Werkzeugwechsel gibt es dadurch nie.
 - **Ausrichten auf der Platte:** Teile, die vorher übereinander lagen, wurden als ein Teil behandelt und blieben übereinander. Behoben. Außerdem werden jetzt alle langen Kanten als Drehlage probiert, und die Teile von links und von unten her gelegt; es gewinnt, was das größere Reststück lässt.
+- **Ausrichten legt dichter:** neue Suche mit deutlich mehr Versuchen in gleicher Zeit. Teile werden auch so gedreht, dass Kante genau an Kante liegt.
+- **Automatik, große Kreise:** Ein Kreis über Ø20 ohne passenden Bohrer wird eine Tasche oder, wenn er durchgeht, ein Durchbruch. Weite Durchbrüche werden nur umfahren und von Haltestegen gehalten.
+- **Automatik, Zapfen in runden Taschen** bleiben stehen. Vorher wurden sie weggefräst.
 
 ## 0.13.0 (26.12.2026)
 

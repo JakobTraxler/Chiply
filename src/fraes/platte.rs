@@ -45,6 +45,8 @@ pub struct Plan {
     pub breite: f64,
     /// der Streifen liegt unten (belegt ist Y) statt links (belegt ist X)
     pub quer: bool,
+    /// Bewertung der groben Stufe in mm (nur zum Vergleich der Richtungen)
+    grob: f64,
 }
 
 /// In welcher Kontur jede liegt. Liegen mehrere Teile übereinander (gerade eingefügte Kopien), steckt ein Loch in mehreren
@@ -193,8 +195,16 @@ struct Form {
     o: P,
     /// Bits je Spalte
     bits: Vec<Vec<u64>>,
+    /// Spalten in der Folge, in der ein Platz am schnellsten ausscheidet: erst weit verteilt, dann dichter
+    folge: Vec<u32>,
     /// daraus besteht die Form: Drehlage, Versatz (bei Paaren zwei Stück)
     stuecke: Vec<(usize, usize, usize)>,
+}
+
+/// 0..n so geordnet, dass schon die ersten Werte über die ganze Breite verteilt sind
+fn verteilt(n: usize) -> Vec<u32> {
+    let bits = usize::BITS - n.next_power_of_two().leading_zeros() - 1;
+    (0..n.next_power_of_two()).map(|k| if bits == 0 { 0 } else { (k as u32).reverse_bits() >> (32 - bits) }).filter(|k| (*k as usize) < n).collect()
 }
 
 /// Zellen, die das Vieleck (samt `d` rundherum) berührt
@@ -294,7 +304,7 @@ fn rastern(loops: &[Vec<P>], d: f64, w: f64, nr: usize, z: f64) -> Form {
             b
         })
         .collect();
-    Form { spalten, hoehe: ny, o, bits, stuecke: vec![(nr, 0, 0)] }
+    Form { folge: verteilt(nx), spalten, hoehe: ny, o, bits, stuecke: vec![(nr, 0, 0)] }
 }
 
 /// Zwei gleiche Teile möglichst eng ineinander: die besten Paare als eigene Formen
@@ -364,7 +374,7 @@ fn paare(formen: &[Form], ende: Instant) -> Vec<Form> {
                     v
                 })
                 .collect();
-            Form { spalten, hoehe: ny, o: P::new(0.0, 0.0), bits: (0..nx).map(|i| f.spalte(i).to_vec()).collect(), stuecke: teile.to_vec() }
+            Form { folge: verteilt(nx), spalten, hoehe: ny, o: P::new(0.0, 0.0), bits: (0..nx).map(|i| f.spalte(i).to_vec()).collect(), stuecke: teile.to_vec() }
         })
         .collect()
 }
@@ -404,16 +414,22 @@ impl Feld {
     }
     /// erste freie Stelle ab Spalte `ab`: kleinstes X, dann kleinstes Y
     fn suche(&self, f: &Form, ab: usize, tmp: &mut [Vec<u64>; 2]) -> Option<(usize, usize)> {
+        self.suche_bis(f, ab, self.nx, false, tmp)
+    }
+    /// wie `suche`, aber nicht weiter rechts als `bis`; `oben` nimmt bei gleichem X das größte Y
+    fn suche_bis(&self, f: &Form, ab: usize, bis: usize, oben: bool, tmp: &mut [Vec<u64>; 2]) -> Option<(usize, usize)> {
         let (fw, fh) = (f.spalten.len(), f.hoehe);
-        if fw > self.nx || fh > self.ny {
+        if fw > self.nx.min(bis) || fh > self.ny {
             return None;
         }
         let w = self.w;
-        for x in ab..=self.nx - fw {
+        for x in ab..=self.nx.min(bis) - fw {
             // gesperrte Y-Lagen: alle, bei denen irgendein Stück auf Belegtes fällt
             tmp[0].fill(0);
             let mut voll = false;
-            for (i, s) in f.spalten.iter().enumerate() {
+            for (nr, &i) in f.folge.iter().enumerate() {
+                let i = i as usize;
+                let s = &f.spalten[i];
                 let c = self.spalte(x + i);
                 if c.iter().all(|v| *v == 0) {
                     continue;
@@ -438,7 +454,7 @@ impl Feld {
                     }
                 }
                 let max = self.ny - fh;
-                if i % 8 == 7 && (0..w).all(|k| tmp[0][k] | !maske(k, max) == u64::MAX) {
+                if (nr < 16 || nr % 8 == 7) && (0..w).all(|k| tmp[0][k] | !maske(k, max) == u64::MAX) {
                     voll = true;
                     break;
                 }
@@ -447,6 +463,14 @@ impl Feld {
                 continue;
             }
             let max = self.ny - fh;
+            if oben {
+                for k in (0..w).rev() {
+                    let v = !tmp[0][k] & maske(k, max);
+                    if v != 0 {
+                        return Some((x, k * 64 + 63 - v.leading_zeros() as usize));
+                    }
+                }
+            }
             for k in 0..w {
                 let v = !tmp[0][k] & maske(k, max);
                 if v != 0 {
@@ -550,31 +574,47 @@ fn legen(leer: &Feld, formen: &[Vec<Form>], winkel: &[Vec<usize>], folge: &[usiz
     }
 }
 
-/// Jedes Teil einmal legen, Reihenfolge und Drehlage fest vorgegeben. Gibt Lagen und Kosten zurück:
-/// zuerst die Breite, bei gleicher Breite zählt, wie weit links die Teile im Mittel liegen (Lücken werden gefüllt).
-fn legen_fest(leer: &Feld, f: &mut Feld, tmp: &mut [Vec<u64>; 2], formen: &[Vec<Form>], gewicht: &[f64], folge: &[(usize, usize)], grenze: f64) -> Option<(Lauf, f64)> {
-    f.b.copy_from_slice(&leer.b);
-    let mut l = Lauf { lagen: Vec::with_capacity(folge.len()), rechts: 0 };
-    let mut mittel = 0.0;
-    for &(t, w) in folge {
-        let form = &formen[t][w];
-        let (x, y) = f.suche(form, 0, tmp)?;
-        f.setzen(form, x, y);
-        l.lagen.push((t, w, x, y));
-        l.rechts = l.rechts.max(x + form.spalten.len());
-        mittel += gewicht[t] * (x as f64 + form.spalten.len() as f64);
-        if l.rechts as f64 > grenze {
-            return None;
-        }
-    }
-    let k = l.rechts as f64 + 0.15 * mittel;
-    Some((l, k))
+/// Rasterweite der ersten Stufe gegenüber der letzten; erlaubte Verschlechterung am Anfang jeder Stufe (Anteil)
+const GROB: f64 = 2.5;
+const WARM: f64 = 0.04;
+const WARM_FEIN: f64 = 0.01;
+
+/// Ein Teil im Ablauf: Teil, Drehlage, am oberen statt am unteren Rand der Lücke
+type Zug = (usize, usize, bool);
+
+/// Was `verbessern` über die Teile wissen muss
+struct Umfeld<'a> {
+    leer: &'a Feld,
+    teile: &'a [Vec<Vec<P>>],
+    formen: &'a [Vec<std::sync::Arc<Form>>],
+    winkel: &'a [Vec<f64>],
+    /// Anteil an der Gesamtfläche
+    gewicht: &'a [f64],
+    /// Richtungen der langen Kanten je Teil in Grad (ungedreht)
+    kanten: &'a [Vec<f64>],
+    dreh: Dreh,
+    /// halber Abstand, Rasterweite
+    halb: f64,
+    z: f64,
 }
 
-/// Anordnung verbessern: Teile tauschen, umreihen, drehen und behalten, was enger wird (anfangs auch leicht Schlechteres)
-fn verbessern(leer: &Feld, formen: &[Vec<Form>], gewicht: &[f64], start: &Lauf, saat: u64, ende: Instant) -> Option<(Lauf, f64)> {
-    let mut f = Feld { nx: leer.nx, ny: leer.ny, w: leer.w, b: leer.b.clone() };
-    let mut tmp = [vec![0u64; f.w], vec![0u64; f.w]];
+/// Ergebnis: Teil, Winkel, Ecke der Form in Rasterzellen, Ursprung der Form
+struct Besser {
+    lagen: Vec<(usize, f64, usize, usize, P)>,
+    /// Reihenfolge, Winkel und Seite, mit denen es weitergehen kann
+    folge: Vec<(usize, f64, bool)>,
+    rechts: usize,
+    kosten: f64,
+}
+
+/// Anordnung verbessern: Teile tauschen, umreihen, drehen und behalten, was enger wird (anfangs auch leicht Schlechteres).
+/// Beim freien Drehen wird ein Teil auch so gedreht, dass eine lange Kante genau an die eines anderen passt.
+fn verbessern(u: &Umfeld, start: &[(usize, f64, bool)], warm: f64, saat: u64, ende: Instant) -> Option<Besser> {
+    let leer = u.leer;
+    let feld = || Feld { nx: leer.nx, ny: leer.ny, w: leer.w, b: leer.b.clone() };
+    let mut formen: Vec<Vec<std::sync::Arc<Form>>> = u.formen.to_vec();
+    let mut winkel: Vec<Vec<f64>> = u.winkel.to_vec();
+    let mut tmp = [vec![0u64; leer.w], vec![0u64; leer.w]];
     let anfang = Instant::now();
     let dauer = ende.saturating_duration_since(anfang).as_secs_f64().max(1e-3);
     let mut z = saat.wrapping_mul(0x9E3779B97F4A7C15) | 1;
@@ -584,59 +624,157 @@ fn verbessern(leer: &Feld, formen: &[Vec<Form>], gewicht: &[f64], start: &Lauf, 
         z ^= z << 17;
         ((z >> 11) % m as u64) as usize
     };
-    let mut folge: Vec<(usize, usize)> = start.lagen.iter().map(|l| (l.0, l.1)).collect();
+    let mut folge: Vec<Zug> = Vec::new();
+    for &(t, w, oben) in start {
+        let nr = winkel[t].iter().position(|x| (x - w).abs() < 1e-9).unwrap_or_else(|| {
+            let nr = winkel[t].len();
+            winkel[t].push(w);
+            formen[t].push(std::sync::Arc::new(rastern(&u.teile[t], u.halb, w, nr, u.z)));
+            nr
+        });
+        folge.push((t, nr, oben));
+    }
     let n = folge.len();
-    let (mut best, mut jetzt) = {
-        let e = legen_fest(leer, &mut f, &mut tmp, formen, gewicht, &folge, f64::INFINITY)?;
-        let k = e.1;
-        (e, k)
-    };
+    // Feld nach jedem Teil: ein neuer Versuch rechnet erst ab der ersten Änderung
+    let mut stand: Vec<Feld> = (0..=n).map(|_| feld()).collect();
+    let mut probe: Vec<Feld> = (0..=n).map(|_| feld()).collect();
+    let mut lagen: Vec<(usize, usize)> = vec![(0, 0); n];
+    let mut plaetze = lagen.clone();
+    let mut werte: Vec<(usize, f64)> = vec![(0, 0.0); n + 1];
+    let mut neue_werte = werte.clone();
+    let mut jetzt = f64::INFINITY;
+    let mut best: Option<Besser> = None;
+    let mut neu = folge.clone();
     loop {
         let t = anfang.elapsed().as_secs_f64() / dauer;
-        if t >= 1.0 {
-            return Some(best);
-        }
-        let mut neu = folge.clone();
-        for _ in 0..1 + (r(4) == 0) as usize {
-            let (i, j) = (r(n), r(n));
-            match r(4) {
-                0 => neu.swap(i, j),
-                1 => {
-                    let x = neu.remove(i);
-                    neu.insert(j, x);
-                }
-                _ => neu[i].1 = r(formen[neu[i].0].len()),
-            }
+        if t >= 1.0 && best.is_some() {
+            return best;
         }
         // erlaubte Verschlechterung nimmt bis null ab
-        let warm = 0.05 * best.1 * (1.0 - t).powi(2);
-        let darf = jetzt + warm * (r(1000) as f64 / 1000.0).powi(2);
-        if let Some((l, k)) = legen_fest(leer, &mut f, &mut tmp, formen, gewicht, &neu, darf) {
-            if k <= darf {
-                folge = neu;
-                jetzt = k;
-                if k < best.1 {
-                    best = (l, k);
+        let darf = match &best {
+            None => f64::INFINITY,
+            Some(b) => jetzt + warm * b.kosten * (1.0 - t).max(0.0).powi(2) * (r(1000) as f64 / 1000.0).powi(2),
+        };
+        let mut ab = 0;
+        if best.is_some() {
+            neu.clone_from(&folge);
+            for _ in 0..1 + (r(4) == 0) as usize {
+                let (i, j) = (r(n), r(n));
+                match r(8) {
+                    0 | 1 => neu.swap(i, j),
+                    2 | 3 => {
+                        let x = neu.remove(i);
+                        neu.insert(j, x);
+                    }
+                    4 => neu[i].2 = !neu[i].2,
+                    5 if u.dreh == Dreh::Frei && i != j && !u.kanten[neu[i].0].is_empty() && !u.kanten[neu[j].0].is_empty() => {
+                        // Kante an Kante mit einem anderen Teil: Richtungen genau entgegengesetzt
+                        let (a, b) = (neu[i].0, neu[j].0);
+                        let (ka, kb) = (u.kanten[a][r(u.kanten[a].len())], u.kanten[b][r(u.kanten[b].len())]);
+                        let w = (kb + winkel[b][neu[j].1] + 180.0 - ka).rem_euclid(360.0);
+                        let da = winkel[a].iter().position(|x| { let d = (x - w).rem_euclid(360.0); d.min(360.0 - d) < 0.05 });
+                        neu[i].1 = match da {
+                            Some(k) => k,
+                            None if winkel[a].len() < 160 => {
+                                let nr = winkel[a].len();
+                                winkel[a].push(w);
+                                formen[a].push(std::sync::Arc::new(rastern(&u.teile[a], u.halb, w, nr, u.z)));
+                                nr
+                            }
+                            None => r(winkel[a].len()),
+                        };
+                    }
+                    _ => neu[i].1 = r(formen[neu[i].0].len()),
                 }
             }
+            match (0..n).find(|&i| neu[i] != folge[i]) {
+                Some(i) => ab = i,
+                None => continue,
+            }
+        }
+        // legen
+        let (mut rechts, mut mittel) = werte[ab];
+        let mut geht = true;
+        for i in ab..n {
+            let (vor, rest) = probe.split_at_mut(i + 1);
+            let ziel = &mut rest[0];
+            ziel.b.copy_from_slice(&if i == ab { &stand[i] } else { &vor[i] }.b);
+            let (t, w, oben) = neu[i];
+            let form = &formen[t][w];
+            let bis = if darf.is_finite() { darf as usize + 1 } else { leer.nx };
+            let Some((x, y)) = ziel.suche_bis(form, 0, bis, oben, &mut tmp) else {
+                geht = false;
+                break;
+            };
+            ziel.setzen(form, x, y);
+            plaetze[i] = (x, y);
+            rechts = rechts.max(x + form.spalten.len());
+            mittel += u.gewicht[t] * (x as f64 + form.spalten.len() as f64);
+            neue_werte[i + 1] = (rechts, mittel);
+            if rechts as f64 + 0.15 * mittel > darf {
+                geht = false;
+                break;
+            }
+        }
+        if !geht {
+            if best.is_none() {
+                return None;
+            }
+            continue;
+        }
+        jetzt = rechts as f64 + 0.15 * mittel;
+        for i in ab..n {
+            std::mem::swap(&mut stand[i + 1], &mut probe[i + 1]);
+            lagen[i] = plaetze[i];
+            werte[i + 1] = neue_werte[i + 1];
+        }
+        folge.clone_from(&neu);
+        if best.as_ref().map_or(true, |b| jetzt < b.kosten - 1e-9) {
+            best = Some(Besser { folge: folge.iter().map(|f| (f.0, winkel[f.0][f.1], f.2)).collect(), lagen: folge.iter().zip(&lagen).map(|(f, l)| (f.0, winkel[f.0][f.1], l.0, l.1, formen[f.0][f.1].o)).collect(), rechts, kosten: jetzt });
         }
     }
 }
 
 /// Von links und von unten her belegen; es gewinnt, was mehr unterbringt bzw. das größere Reststück lässt
 pub fn planen(a: &Auftrag) -> Plan {
+    let feilen = a.teile.len() > 1 && !a.fuellen;
+    // Ausrichten: beide Richtungen grob, die bessere danach fein
+    let zeit = a.zeit * if feilen { if a.rohteil.rund { 0.6 } else { 0.3 } } else { 0.6 };
+    let (mut eins, f1) = planen_x(&Auftrag { zeit, ..a.clone() }, &[]);
+    let fein = |a: &Auftrag, grob: Plan, f: &[Folge], zeit: f64| {
+        if f.is_empty() {
+            return grob;
+        }
+        let neu = planen_x(&Auftrag { zeit, ..a.clone() }, f).0;
+        if (neu.fehlt, neu.breite) <= (grob.fehlt, grob.breite) { neu } else { grob }
+    };
     if a.rohteil.rund {
-        return planen_x(a);
+        return fein(a, eins, &f1, a.zeit * 0.6);
     }
-    let zeit = a.zeit * 0.6;
-    let eins = planen_x(&Auftrag { zeit, ..a.clone() });
     // alles um 90° gedreht rechnen und das Ergebnis zurückdrehen
     let hin = Abb::drehen(90.0, P::new(0.0, 0.0));
     let her = Abb::drehen(-90.0, P::new(0.0, 0.0));
     let dreh = |l: &Vec<P>| l.iter().map(|q| hin.p(*q)).collect::<Vec<P>>();
     let r = &a.rohteil;
     let b = Auftrag { rohteil: Rohteil { c: hin.p(r.c), w: r.h, h: r.w, ..r.clone() }, teile: a.teile.iter().map(|t| t.iter().map(dreh).collect()).collect(), fest: a.fest.iter().map(dreh).collect(), zeit, ..a.clone() };
-    let mut zwei = planen_x(&b);
+    let (mut zwei, f2) = planen_x(&Auftrag { zeit, ..b.clone() }, &[]);
+    if feilen {
+        // geschätztes Reststück nach der groben Stufe
+        let (g1, g2) = (eins.grob * r.h, zwei.grob * r.w);
+        let (x, y) = match (f1.is_empty(), f2.is_empty()) {
+            (false, false) if g1 < g2 * 0.985 => (1.0, 0.0),
+            (false, false) if g2 < g1 * 0.985 => (0.0, 1.0),
+            (false, false) => (0.5, 0.5),
+            (e, z) => (!e as u8 as f64, !z as u8 as f64),
+        };
+        let zeit = a.zeit * 0.6;
+        if x > 0.0 {
+            eins = fein(a, eins, &f1, zeit * x);
+        }
+        if y > 0.0 {
+            zwei = fein(&b, zwei, &f2, zeit * y);
+        }
+    }
     for l in &mut zwei.lagen {
         l.1 = hin.dann(&l.1).dann(&her);
     }
@@ -647,21 +785,12 @@ pub fn planen(a: &Auftrag) -> Plan {
     if besser { zwei } else { eins }
 }
 
-fn planen_x(a: &Auftrag) -> Plan {
-    let bb = a.rohteil.bbox();
-    let (bw, bh) = (bb.max.x - bb.min.x - 2.0 * a.rand, bb.max.y - bb.min.y - 2.0 * a.rand);
+/// Raster des freien Platzes: gesperrt sind bei runden Platten die Ecken und alles, was schon liegt
+fn leeres_feld(a: &Auftrag, min: P, w: f64, h: f64, z: f64) -> Option<Feld> {
     let ab = a.abstand.max(0.0);
-    if bw <= 0.0 || bh <= 0.0 || a.teile.is_empty() {
-        return Plan { fehlt: a.teile.len(), ..Default::default() };
-    }
-    // Teile dürfen mit ihrem halben Abstand über den Rand stehen
-    let (w, h) = (bw + ab, bh + ab);
-    let min = P::new(bb.min.x + a.rand - ab / 2.0, bb.min.y + a.rand - ab / 2.0);
-    let grob = w.max(h) / 1100.0;
-    let z = [0.05, 0.1, 0.2, 0.25, 0.5, 1.0, 2.0, 5.0].into_iter().find(|z| *z >= grob).unwrap_or(grob);
     let (nx, ny) = (((w / z) + 1e-6).floor() as usize, ((h / z) + 1e-6).floor() as usize);
     if nx == 0 || ny == 0 {
-        return Plan { fehlt: a.teile.len(), ..Default::default() };
+        return None;
     }
     let mut leer = Feld { nx, ny, w: ny.div_ceil(64), b: vec![0; nx * ny.div_ceil(64)] };
     if a.rohteil.rund {
@@ -697,6 +826,27 @@ fn planen_x(a: &Auftrag) -> Plan {
             }
         }
     }
+    Some(leer)
+}
+
+/// Reihenfolge der Teile mit Winkel und Seite (siehe `Zug`)
+type Folge = Vec<(usize, f64, bool)>;
+
+/// Von links her belegen. Beim Ausrichten sucht der erste Durchgang (`weiter` leer) auf grobem Raster und liefert die Folgen,
+/// mit denen ein zweiter fein weitermacht.
+fn planen_x(a: &Auftrag, weiter: &[Folge]) -> (Plan, Vec<Folge>) {
+    let bb = a.rohteil.bbox();
+    let (bw, bh) = (bb.max.x - bb.min.x - 2.0 * a.rand, bb.max.y - bb.min.y - 2.0 * a.rand);
+    let ab = a.abstand.max(0.0);
+    if bw <= 0.0 || bh <= 0.0 || a.teile.is_empty() {
+        return (Plan { fehlt: a.teile.len(), ..Default::default() }, Vec::new());
+    }
+    // Teile dürfen mit ihrem halben Abstand über den Rand stehen
+    let (w, h) = (bw + ab, bh + ab);
+    let min = P::new(bb.min.x + a.rand - ab / 2.0, bb.min.y + a.rand - ab / 2.0);
+    let grob = w.max(h) / 1100.0;
+    let z = [0.05, 0.1, 0.2, 0.25, 0.5, 1.0, 2.0, 5.0].into_iter().find(|z| *z >= grob).unwrap_or(grob);
+    let Some(leer) = leeres_feld(a, min, w, h, z) else { return (Plan { fehlt: a.teile.len(), ..Default::default() }, Vec::new()) };
     // Drehlagen: 0/90/180/270 zuerst; frei dazu 15°-Schritte und jede längste Kante waagrecht und senkrecht
     let mut winkel: Vec<Vec<f64>> = Vec::new();
     for t in &a.teile {
@@ -742,7 +892,7 @@ fn planen_x(a: &Auftrag) -> Plan {
     let schluss = Instant::now() + Duration::from_secs_f64(a.zeit.max(0.2));
     // beim Ausrichten geht der größte Teil der Zeit ins Verbessern
     let feilen = n > 1 && !a.fuellen;
-    let ende = if feilen { Instant::now() + Duration::from_secs_f64(a.zeit.max(0.2) * 0.25) } else { schluss };
+    let ende = if feilen && weiter.is_empty() { Instant::now() + Duration::from_secs_f64(a.zeit.max(0.2) * 0.2) } else { schluss };
     let mut np = 0;
     if a.fuellen && a.teile.len() == 1 && a.hoechstens == 0 {
         let p = paare(&formen[0], ende);
@@ -801,7 +951,7 @@ fn planen_x(a: &Auftrag) -> Plan {
         for _ in 0..kerne {
             sc.spawn(|| loop {
                 let k = naechste.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if k > 0 && Instant::now() > ende {
+                if k > 0 && (Instant::now() > ende || !weiter.is_empty()) {
                     break;
                 }
                 let (s, f) = match aufgaben.get(k) {
@@ -836,31 +986,70 @@ fn planen_x(a: &Auftrag) -> Plan {
             best = Some(l);
         }
     }
+    let formen: Vec<Vec<std::sync::Arc<Form>>> = formen.into_iter().map(|v| v.into_iter().map(std::sync::Arc::new).collect()).collect();
+    let fertig = |rechts: usize, lagen: Vec<(usize, f64, usize, usize, P)>| -> Plan {
+        let lagen: Vec<(usize, Abb)> = lagen
+            .into_iter()
+            .map(|(t, w, x, y, o)| {
+                let mut m = Abb::drehen(w, P::new(0.0, 0.0));
+                m.t = P::new(min.x + x as f64 * z - o.x, min.y + y as f64 * z - o.y);
+                (t, m)
+            })
+            .collect();
+        let gesamt = if a.rohteil.rund { std::f64::consts::PI * (a.rohteil.w / 2.0).powi(2) } else { a.rohteil.w * a.rohteil.h };
+        Plan { quer: false, grob: 0.0, nutzung: 100.0 * lagen.iter().map(|l| flaeche[l.0]).sum::<f64>() / gesamt.max(1e-9), fehlt: if a.fuellen { 0 } else { n - lagen.len().min(n) }, breite: (rechts as f64 * z - ab).max(0.0), lagen }
+    };
     if let Some(b) = best.as_ref().filter(|b| feilen && b.lagen.len() == n) {
         let summe: f64 = flaeche.iter().sum::<f64>().max(1e-9);
         let gewicht: Vec<f64> = flaeche.iter().map(|f| f / summe).collect();
-        let neu: Vec<Option<(Lauf, f64)>> = std::thread::scope(|sc| {
-            let h: Vec<_> = (0..kerne).map(|k| sc.spawn({
-                let (leer, formen, gewicht) = (&leer, &formen, &gewicht);
-                move || verbessern(leer, formen, gewicht, b, k as u64 + 1, schluss)
-            })).collect();
-            h.into_iter().map(|h| h.join().ok().flatten()).collect()
-        });
-        if let Some((l, _)) = neu.into_iter().flatten().min_by(|p, q| p.1.total_cmp(&q.1)) {
-            best = Some(l);
+        // lange Kanten, alle Umrisse gegen den Uhrzeigersinn
+        let kanten: Vec<Vec<f64>> = a.teile.iter().map(|t| {
+            let mut k: Vec<P> = t.iter().flat_map(|l| {
+                let s = if area(l) < 0.0 { -1.0 } else { 1.0 };
+                (0..l.len()).map(move |k| l[(k + 1) % l.len()].sub(l[k]).mul(s))
+            }).collect();
+            k.sort_by(|p, q| q.len().total_cmp(&p.len()));
+            let lang = k.first().map_or(0.0, |d| d.len());
+            k.iter().take(10).filter(|d| d.len() > 0.25 * lang).map(|d| d.angle().to_degrees()).collect()
+        }).collect();
+        let u = Umfeld { leer: &leer, teile: &a.teile, formen: &formen, winkel: &winkel, gewicht: &gewicht, kanten: &kanten, dreh: a.dreh, halb: ab / 2.0, z };
+        let formen_o: Vec<Vec<P>> = formen.iter().map(|v| v.iter().map(|f| f.o).collect()).collect();
+        // jeder Strang merkt sich das Feld nach jedem Teil: bei sehr vielen Teilen weniger Stränge, höchstens rund 400 MB
+        let kerne = kerne.min(400_000_000 / (16 * leer.b.len() * (n + 1))).max(1);
+        let start: Folge = b.lagen.iter().map(|l| (l.0, winkel[l.0][l.1], false)).collect();
+        if !weiter.is_empty() {
+            let neu: Vec<Option<Besser>> = std::thread::scope(|sc| {
+                let h: Vec<_> = (0..kerne).map(|k| sc.spawn({
+                    let (u, start) = (&u, &start);
+                    move || verbessern(u, &weiter[k % weiter.len()], WARM_FEIN, k as u64 + 101, schluss).or_else(|| verbessern(u, start, WARM, k as u64 + 1, schluss))
+                })).collect();
+                h.into_iter().map(|h| h.join().ok().flatten()).collect()
+            });
+            if let Some(b) = neu.into_iter().flatten().min_by(|p, q| p.kosten.total_cmp(&q.kosten)) {
+                return (fertig(b.rechts, b.lagen), vec![b.folge]);
+            }
+        } else if let Some(leer) = leeres_feld(a, min, w, h, z * GROB) {
+            let z = z * GROB;
+            let formen: Vec<Vec<_>> = a.teile.iter().zip(&winkel).map(|(t, w)| w.iter().enumerate().map(|(k, w)| std::sync::Arc::new(rastern(t, ab / 2.0, *w, k, z))).collect()).collect();
+            let u = Umfeld { leer: &leer, formen: &formen, z, ..u };
+            let mut neu: Vec<Besser> = std::thread::scope(|sc| {
+                let h: Vec<_> = (0..kerne).map(|k| sc.spawn({
+                    let (u, start) = (&u, &start);
+                    move || verbessern(u, start, WARM, k as u64 + 1, schluss)
+                })).collect();
+                h.into_iter().filter_map(|h| h.join().ok().flatten()).collect()
+            });
+            neu.sort_by(|p, q| p.kosten.total_cmp(&q.kosten));
+            neu.truncate(4);
+            if !neu.is_empty() {
+                let alt = b.lagen.iter().map(|&(t, w, x, y)| (t, winkel[t][w], x, y, formen_o[t][w])).collect();
+                let mut plan = fertig(b.rechts, alt);
+                plan.grob = neu[0].kosten * z;
+                return (plan, neu.into_iter().map(|b| b.folge).collect());
+            }
         }
     }
-    let Some(b) = best else { return Plan { fehlt: n, ..Default::default() } };
-    let lagen: Vec<(usize, Abb)> = b
-        .lagen
-        .iter()
-        .map(|&(t, w, x, y)| {
-            let f = &formen[t][w];
-            let mut m = Abb::drehen(winkel[t][w], P::new(0.0, 0.0));
-            m.t = P::new(min.x + x as f64 * z - f.o.x, min.y + y as f64 * z - f.o.y);
-            (t, m)
-        })
-        .collect();
-    let gesamt = if a.rohteil.rund { std::f64::consts::PI * (a.rohteil.w / 2.0).powi(2) } else { a.rohteil.w * a.rohteil.h };
-    Plan { quer: false, nutzung: 100.0 * lagen.iter().map(|l| flaeche[l.0]).sum::<f64>() / gesamt.max(1e-9), fehlt: if a.fuellen { 0 } else { n - lagen.len().min(n) }, breite: (b.rechts as f64 * z - ab).max(0.0), lagen }
+    let Some(b) = best else { return (Plan { fehlt: n, ..Default::default() }, Vec::new()) };
+    let lagen = b.lagen.iter().map(|&(t, w, x, y)| (t, winkel[t][w], x, y, formen[t][w].o)).collect();
+    (fertig(b.rechts, lagen), Vec::new())
 }

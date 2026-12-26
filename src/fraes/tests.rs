@@ -2413,7 +2413,7 @@ fn auto_teil(name: &str) -> crate::step::koerper::Koerper {
 fn auto_program_matches_the_model() {
     use crate::fraes::auto::*;
     let roh = |w: f64, h: f64, z: f64| Rohteil { rund: false, c: P::new(w / 2.0, h / 2.0), w, h, z };
-    for (datei, r, planen_oben) in [("auto_platte.step", roh(140.0, 100.0, 12.0), true), ("auto_platte.step", roh(120.0, 160.0, 15.0), true), ("auto_platte.step", roh(140.0, 100.0, 20.0), false), ("fraesteil_halterung.step", roh(140.0, 110.0, 0.0), true), ("fraesteil_halterung.stl", roh(140.0, 110.0, 16.0), true), ("auto_stufen.step", roh(100.0, 80.0, 20.0), true)] {
+    for (datei, r, planen_oben) in [("test_auto_lagerplatte.step", roh(200.0, 160.0, 0.0), true), ("auto_platte.step", roh(140.0, 100.0, 12.0), true), ("auto_platte.step", roh(120.0, 160.0, 15.0), true), ("auto_platte.step", roh(140.0, 100.0, 20.0), false), ("fraesteil_halterung.step", roh(140.0, 110.0, 0.0), true), ("fraesteil_halterung.stl", roh(140.0, 110.0, 16.0), true), ("auto_stufen.step", roh(100.0, 80.0, 20.0), true)] {
         let k = auto_teil(datei);
         let i = k.beste_oberseite().unwrap();
         let ab = k.ablage(i, 0).unwrap();
@@ -2660,5 +2660,88 @@ fn overlapping_outlines_are_separate_parts() {
     // das Loch ist bei seinem Teil geblieben
     for i in [0, 2, 4] {
         assert!(point_in_poly(p.contours[i + 1].center(), &p.contours[i].pts));
+    }
+}
+
+/// Große Kreise sind Taschen bzw. Durchbrüche, kleine bleiben Löcher
+#[test]
+fn auto_big_circles_are_pockets() {
+    use crate::fraes::auto::*;
+    let kreis = |x: f64, y: f64, r: f64| Contour { pts: circle_points(P::new(x, y), r, 0.002), closed: true, circle: Some((P::new(x, y), r)), depth: 0, parent: None, from_sketch: false, group: 0 };
+    let platte = Contour { pts: vec![P::new(10.0, 10.0), P::new(210.0, 10.0), P::new(210.0, 130.0), P::new(10.0, 130.0)], closed: true, circle: None, depth: 0, parent: None, from_sketch: false, group: 0 };
+    let r = Rohteil { rund: false, c: P::new(110.0, 70.0), w: 220.0, h: 140.0, z: 12.0 };
+    let w = Wunsch { rohteil: r, durch: 0.3, planen: false, stege: true, fasen: false, gewinde: vec![], lage_fest: true, ohne_aussen: false };
+    // Kreise: Mitte, Radius, Boden → erwartete Bearbeitungen
+    let faelle: Vec<(&str, Vec<(f64, f64, f64, Boden)>, Vec<(OpKind, &str)>)> = vec![
+        ("Tasche", vec![(60.0, 70.0, 30.0, Boden::Tief(5.0))], vec![(OpKind::Tasche, "Tasche Ø60 · 5 tief")]),
+        ("drei gleiche", vec![(40.0, 70.0, 15.0, Boden::Tief(5.0)), (100.0, 70.0, 15.0, Boden::Tief(5.0)), (160.0, 70.0, 15.0, Boden::Tief(5.0))], vec![(OpKind::Tasche, "3 × Tasche Ø30 · 5 tief")]),
+        ("Lagersitz", vec![(110.0, 70.0, 26.0, Boden::Tief(7.0)), (110.0, 70.0, 20.0, Boden::Durch)], vec![(OpKind::Tasche, "Tasche Ø52 · 7 tief"), (OpKind::KonturInnen, "Durchbruch Ø40")]),
+        ("Durchbruch weit", vec![(110.0, 70.0, 45.0, Boden::Durch)], vec![(OpKind::KonturInnen, "Durchbruch Ø90")]),
+        ("Senkung klein", vec![(110.0, 70.0, 7.0, Boden::Tief(4.0)), (110.0, 70.0, 4.0, Boden::Durch)], vec![(OpKind::Kreistasche, "Loch Ø14"), (OpKind::Kreistasche, "Loch durch Ø8")]),
+        ("Zapfen in der Mitte", vec![(110.0, 70.0, 30.0, Boden::Tief(6.0)), (110.0, 70.0, 10.0, Boden::Steht)], vec![(OpKind::Tasche, "Tasche 6 tief")]),
+        ("außer der Mitte", vec![(110.0, 70.0, 30.0, Boden::Tief(6.0)), (120.0, 75.0, 3.0, Boden::Durch), (95.0, 70.0, 11.0, Boden::Tief(9.0))], vec![(OpKind::Tasche, "Tasche Ø60 · 6 tief"), (OpKind::Tasche, "Tasche Ø22 · 3 tief")]),
+    ];
+    for (n, ks, soll) in faelle {
+        let mut cs = vec![platte.clone()];
+        let mut art = vec![Boden::Steht];
+        for (x, y, r, b) in ks {
+            cs.push(kreis(x, y, r));
+            art.push(b);
+        }
+        let (l, _) = aus_zeichnung(&cs, &art, 12.0, None);
+        let e = planen_liegend(&l, &default_tools(), &Settings::default(), &w).unwrap();
+        println!("== {n} {:.1} min", e.minuten);
+        for o in &e.ops {
+            println!("   T{:<2} {:<28} {:?} Z {:.2} tief {:.2} Stege {}", o.tool_id, o.name, o.kind, o.z_top, o.depth, o.tabs);
+        }
+        println!("   {:?}", e.hinweise);
+        for (k, name) in soll {
+            assert!(e.ops.iter().any(|o| o.kind == k && o.name == name), "{n}: {name} fehlt");
+        }
+        assert!(!e.hinweise.iter().any(|h| h.starts_with("Achtung") || h.starts_with("Fehler") || h.starts_with("Nicht fertig") || h.contains("ausgelassen")), "{n}: {:?}", e.hinweise);
+        assert!(e.ops.iter().filter(|o| o.kind == OpKind::KonturInnen).all(|o| o.tabs));
+    }
+}
+
+/// Ausrichten: Abstand überall eingehalten (auch bei schrägen Lagen), dicht genug, viele Teile bleiben in der Zeit
+#[test]
+fn aligning_is_tight_and_keeps_the_gap() {
+    use crate::fraes::platte::{self, Auftrag, Dreh};
+    let t = std::fs::read_to_string("Testdateien/test_ausrichten_10_teile.dxf").unwrap();
+    let p = Project { contours: build_contours(crate::fraes::dxf::parse_dxf(&t, 0.002).unwrap(), 0.05), ..Default::default() };
+    let zehn: Vec<Vec<Vec<P>>> = platte::teile(&p, &(0..p.contours.len()).collect()).iter().map(|t| platte::umriss(&p, t)).collect();
+    assert_eq!(zehn.len(), 10);
+    let viele: Vec<Vec<Vec<P>>> = (0..150).map(|k| zehn[k % 10].clone()).collect();
+    for (teile, b, h, dicht) in [(zehn.clone(), 300.0, 200.0, 0.62), (viele, 1200.0, 600.0, 0.55)] {
+        let r = Rohteil { rund: false, c: P::new(b / 2.0, h / 2.0), w: b, h, z: 5.0 };
+        let t0 = std::time::Instant::now();
+        let pl = platte::planen(&Auftrag { rohteil: r, teile: teile.clone(), fest: vec![], abstand: 4.0, rand: 0.0, dreh: Dreh::Frei, fuellen: false, hoechstens: 0, zeit: 4.0 });
+        let fl: f64 = teile.iter().map(|t| area(&t[0]).abs()).sum();
+        let d = fl / (pl.breite * if pl.quer { b } else { h });
+        println!("{} Teile: {:.1} mm, Dichte {:.3}, {:?}", teile.len(), pl.breite, d, t0.elapsed());
+        assert!(pl.fehlt == 0 && pl.lagen.len() == teile.len() && d > dicht, "Dichte {d}");
+        assert!(t0.elapsed().as_secs_f64() < 25.0);
+        let mut da: Vec<usize> = pl.lagen.iter().map(|l| l.0).collect();
+        da.sort_unstable();
+        da.dedup();
+        assert_eq!(da.len(), teile.len(), "jedes Teil genau einmal");
+        let l: Vec<Vec<P>> = pl.lagen.iter().map(|(t, m)| teile[*t][0].iter().map(|q| m.p(*q)).collect()).collect();
+        let bb: Vec<BBox> = l.iter().map(|l| BBox::of(l)).collect();
+        for (i, a) in l.iter().enumerate() {
+            assert!(bb[i].min.x > -0.01 && bb[i].min.y > -0.01 && bb[i].max.x < b + 0.01 && bb[i].max.y < h + 0.01, "ragt hinaus");
+            for (j, c) in l.iter().enumerate() {
+                if i == j || bb[i].min.x > bb[j].max.x + 4.0 || bb[j].min.x > bb[i].max.x + 4.0 || bb[i].min.y > bb[j].max.y + 4.0 || bb[j].min.y > bb[i].max.y + 4.0 {
+                    continue;
+                }
+                assert!(!point_in_poly(a[0], c), "ineinander");
+                let min = a.iter().map(|q| (0..c.len()).map(|k| {
+                    let (s, e) = (c[k], c[(k + 1) % c.len()]);
+                    let d = e.sub(s);
+                    let t = if d.dot(d) > 0.0 { (q.sub(s).dot(d) / d.dot(d)).clamp(0.0, 1.0) } else { 0.0 };
+                    q.dist(s.lerp(e, t))
+                }).fold(f64::INFINITY, f64::min)).fold(f64::INFINITY, f64::min);
+                assert!(min > 3.97, "Abstand nur {min}");
+            }
+        }
     }
 }
