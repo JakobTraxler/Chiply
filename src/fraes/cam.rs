@@ -1579,16 +1579,15 @@ pub(super) fn op_pocket(em: &mut Em, p: &Project, op: &Operation, tool: &Tool, w
                 if !extra.is_empty() {
                     levels.push(extra);
                 }
-                for lev in levels.into_iter().rev() {
-                    let lev: Vec<Vec<P>> = lev.into_iter().map(dir).collect();
-                    for l in order_nearest(lev, cur, |l| l[0]) {
-                        let l = rotate_to_nearest(&l, cur);
-                        let pts = troch_points(&l, true, rho, step_t, op.climb);
-                        if let Some(last) = pts.last() {
-                            cur = *last;
-                        }
-                        seq.push(Cut::Troch(pts, l[0]));
+                // von innen nach außen, Arm für Arm: ein Bereich wird fertig, bevor es zum nächsten geht
+                let levels: Vec<Vec<Vec<P>>> = levels.into_iter().map(|lev| lev.into_iter().map(dir).collect()).collect();
+                for (l, _) in nest_order(levels, cur) {
+                    let l = rotate_to_nearest(&l, cur);
+                    let pts = troch_points(&l, true, rho, step_t, op.climb);
+                    if let Some(last) = pts.last() {
+                        cur = *last;
                     }
+                    seq.push(Cut::Troch(pts, l[0]));
                 }
                 // Wand am Ende jeder Ebene glatt nachfahren
                 let bnd: Vec<Vec<P>> = offset_region(&region, d0, tol).into_iter().map(dir).map(|l| if op.corners { dogbone(&l, &region, d0, op.corner_style) } else { l }).collect();

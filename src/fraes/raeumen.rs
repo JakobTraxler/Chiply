@@ -1005,6 +1005,7 @@ pub fn nachraeumen(seq: &mut Vec<Cut>, bb: BBox, r: f64, sp: f64, loops: &dyn Fn
     for c in seq.iter() {
         frei.stamp_path(&c.closed_pts());
     }
+    let anfang = seq.len();
     let eps = ((0.01 * r * r / (frei.h * frei.h)) as usize).max(4);
     // letzter Durchgang nimmt auch einzelne stehen gebliebene Spitzen mit
     for (part, eps) in [(2.0, eps), (4.0, 0)] {
@@ -1042,5 +1043,18 @@ pub fn nachraeumen(seq: &mut Vec<Cut>, bb: BBox, r: f64, sp: f64, loops: &dyn Fn
                 }
             }
         }
+    }
+    // die Reste auf kurzem Weg abfahren statt Ring für Ring quer über die Tasche
+    let mut rest: Vec<Vec<P>> = seq.drain(anfang..).filter_map(|c| if let Cut::Row(l) = c { Some(l) } else { None }).collect();
+    let mut cur = seq.last().and_then(|c| c.closed_pts().last().copied()).or(rest.first().map(|l| l[0])).unwrap_or(P::new(0.0, 0.0));
+    while !rest.is_empty() {
+        let weg = |l: &Vec<P>| l[0].dist(cur).min(l[l.len() - 1].dist(cur));
+        let i = (0..rest.len()).min_by(|&a, &b| weg(&rest[a]).total_cmp(&weg(&rest[b]))).unwrap();
+        let mut l = rest.swap_remove(i);
+        if l[l.len() - 1].dist(cur) + 1e-6 < l[0].dist(cur) {
+            l.reverse();
+        }
+        cur = l[l.len() - 1];
+        seq.push(Cut::Row(l));
     }
 }

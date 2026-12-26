@@ -2,6 +2,10 @@
 
 Der Abschnitt zur aktuellen Version erscheint auf GitHub und in Chiply unter „Was ist neu?“.
 
+## 0.16.1 (27.12.2026)
+
+- **Wirbelfräsen in Taschen:** Ein Bereich wird fertig geräumt, bevor es zum nächsten geht, und die Reste werden auf kurzem Weg abgefahren. An einer Tasche mit 63 Inseln sind die Leerwege von 16,2 auf 3,5 m gesunken.
+
 ## 0.16.0 (27.12.2026)
 
 - **Wichtig, behoben: zu tiefe Zustellung.** Bei großen Taschen mit zackigem Umriss und beim 3D-Schruppen konnte auf einer Ebene ein ganzes Stück fehlen. Die nächste Ebene ging dort zwei- bis dreimal so tief ins Volle. Programme aus älteren Versionen mit 3D-Schruppen bitte neu erzeugen.
