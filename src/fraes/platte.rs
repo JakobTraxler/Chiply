@@ -576,7 +576,7 @@ fn legen(leer: &Feld, formen: &[Vec<Form>], winkel: &[Vec<usize>], folge: &[usiz
 
 /// Rasterweite der ersten Stufe gegenüber der letzten; erlaubte Verschlechterung am Anfang jeder Stufe (Anteil)
 const GROB: f64 = 2.5;
-const WARM: f64 = 0.04;
+const WARM: f64 = 0.06;
 const WARM_FEIN: f64 = 0.01;
 
 /// Ein Teil im Ablauf: Teil, Drehlage, am oberen statt am unteren Rand der Lücke
@@ -642,19 +642,26 @@ fn verbessern(u: &Umfeld, start: &[(usize, f64, bool)], warm: f64, saat: u64, en
     let mut plaetze = lagen.clone();
     let mut werte: Vec<(usize, f64)> = vec![(0, 0.0); n + 1];
     let mut neue_werte = werte.clone();
+    let runden = if n <= 8 { 4.0 } else { 1.0 };
+    let mindestens = (60000.0 / n as f64).max(1.0);
+    let mut versuche = 0usize;
     let mut jetzt = f64::INFINITY;
     let mut best: Option<Besser> = None;
     let mut neu = folge.clone();
     loop {
-        let t = anfang.elapsed().as_secs_f64() / dauer;
+        // auf langsamen oder ausgelasteten Rechnern wenigstens so viele Versuche, dafür bis zur vierfachen Zeit
+        let zeit = anfang.elapsed().as_secs_f64() / dauer;
+        let t = zeit.min(versuche as f64 / mindestens).max(zeit / 4.0);
         if t >= 1.0 && best.is_some() {
             return best;
         }
         // erlaubte Verschlechterung nimmt bis null ab
         let darf = match &best {
             None => f64::INFINITY,
-            Some(b) => jetzt + warm * b.kosten * (1.0 - t).max(0.0).powi(2) * (r(1000) as f64 / 1000.0).powi(2),
+            // bei wenigen Teilen mehrmals aufwärmen, das führt aus Sackgassen heraus
+            Some(b) => jetzt + warm * b.kosten * (1.0 - (t * runden).fract()).powi(2) * (r(1000) as f64 / 1000.0).powi(2),
         };
+        versuche += 1;
         let mut ab = 0;
         if best.is_some() {
             neu.clone_from(&folge);
