@@ -2,6 +2,16 @@
 
 Der Abschnitt zur aktuellen Version erscheint auf GitHub und in Chiply unter „Was ist neu?“.
 
+## 0.12.0 (26.12.2026)
+
+- **G-Code automatisch (Fräsen und Drehen):** neuer Knopf oben in beiden Bereichen. STEP laden (beim Fräsen auch STL), Rohteil angeben, fertig: Chiply legt alle Schritte selbst an, nimmt die Tiefen aus dem 3D-Teil und die Werkzeuge aus deiner Liste. Beim Fräsen wird das Teil mit möglichst wenig Verschnitt ins Rohteil gelegt, beim Drehen werden Aufspannungen und Trennlinie gesucht. Danach wird das Programm simuliert und mit dem Teil verglichen, ein Bericht sagt, was nicht geht. Alle Schritte sind normal änderbar. Ein schon eingezeichnetes Rohteil ist vorausgefüllt.
+- **Rechtsklick-Menü in der Zeichnung:** ausschneiden, kopieren, einfügen, drehen, spiegeln, skalieren, gruppieren, als DXF speichern, auf dem Rohteil ausrichten, Rohteil auffüllen. Strg+C, Strg+X und Strg+V gehen auch mit Konturen samt Bearbeitung.
+- **Gruppen:** mehrere Konturen zusammenfassen, gemeinsam verschieben, drehen und skalieren, wieder auflösen.
+- **Rohteil auffüllen und ausrichten:** so viele Teile wie möglich auf der Platte, auf Wunsch gedreht, mit einstellbarem Abstand.
+- **Rohteil in eigener Farbe** mit Schraffur, damit man es nicht mit einer Kontur verwechselt.
+- **Einstellungen › Bedienung:** Welche Maustaste in 3D dreht und verschiebt, Richtungen, Tempo und Zoom zur Maus, mit Vorlagen (Onshape, Fusion 360, SolidWorks) und Würfel zum Ausprobieren. Das Verschieben in 3D folgt jetzt genau der Maus.
+- **Eintauchen „mit der Kontur“:** Der Fräser senkt sich beim Umfahren laufend ab und bleibt zwischen den Tiefen nicht mehr stehen.
+
 ## 0.11.0 (26.12.2026)
 
 - **Neue Taschen-Strategie „Adaptiv Speed“:** wie Adaptiv, aber ohne Rückweg. Am Ende jedes Bogens fährt der Fräser direkt seitlich ins Material und fräst in Gegenrichtung weiter, also abwechselnd im Gleichlauf und Gegenlauf. In eckigen Taschen bleiben fast nur noch die Wege von Ecke zu Ecke übrig. Das kurze Stück ins Material fährt er mit halbem Vorschub.

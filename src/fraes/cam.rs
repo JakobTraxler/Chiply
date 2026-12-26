@@ -314,7 +314,7 @@ fn walk_r(em: &mut Em, w: &LoopWalker, s0: f64, len: f64, z0: f64, z1: f64, tabs
 
 /// Geschlossene Schleife auf allen Tiefen fräsen (mit Rampe), Start bei loop[0]
 #[allow(clippy::too_many_arguments)]
-fn cut_loop_layers(em: &mut Em, lp: &[P], zs: &[f64], z_start: f64, tool: &Tool, ramp_deg: f64, tabs: &Tabs) {
+fn cut_loop_layers(em: &mut Em, lp: &[P], zs: &[f64], z_start: f64, tool: &Tool, ramp_deg: f64, durch: bool, tabs: &Tabs) {
     let w = LoopWalker::new(lp);
     if w.per < 1e-6 {
         return;
@@ -323,6 +323,13 @@ fn cut_loop_layers(em: &mut Em, lp: &[P], zs: &[f64], z_start: f64, tool: &Tool,
     em.feed(P3::new(lp[0].x, lp[0].y, z_start), tool.plunge);
     let mut s = 0.0;
     let mut zp = z_start;
+    if let (true, Some(&grund)) = (durch && ramp_deg > 0.1, zs.last()) {
+        // eine Schräge bis zum Grund: je Runde höchstens die Zustellung und nie steiler als eingestellt
+        let runden = (zs.len() as f64).max((z_start - grund) / (w.per * ramp_deg.min(45.0).to_radians().tan()));
+        walk_r(em, &w, 0.0, runden * w.per, z_start, grund, tabs, tool, ramp_deg);
+        walk_r(em, &w, runden * w.per, w.per, grund, grund, tabs, tool, ramp_deg);
+        return;
+    }
     for &z in zs {
         if ramp_deg > 0.1 && ramp_deg < 89.0 {
             let len = (zp - z) / ramp_deg.to_radians().tan();
@@ -362,7 +369,7 @@ fn fin_speed(em: &mut Em, t: &Tool, on: bool) {
 fn finish_loop(em: &mut Em, lp: &[P], zs: &[f64], z_start: f64, tool: &Tool, tabs: &Tabs, lead: f64, gap: f64, free: f64) {
     let w = LoopWalker::new(lp);
     if lead <= 0.05 || gap <= 0.005 || w.per < 4.0 * lead {
-        cut_loop_layers(em, lp, zs, z_start, tool, 0.0, tabs);
+        cut_loop_layers(em, lp, zs, z_start, tool, 0.0, false, tabs);
         return;
     }
     let n = ((lead / 0.5).ceil() as usize).max(6);
@@ -1164,7 +1171,7 @@ fn op_contour(em: &mut Em, p: &Project, op: &Operation, tool: &Tool, warn: &mut 
             } else {
                 let w = LoopWalker::new(l);
                 let tabs = make_tabs(op, tool, &w, z_bottom, &tab_pts, maxd);
-                cut_loop_layers(em, l, &zs, op.z_top, tool, ramp, &tabs);
+                cut_loop_layers(em, l, &zs, op.z_top, tool, ramp, op.entry == Entry::Kontur, &tabs);
             }
             em.retract_safe();
         }
@@ -1211,7 +1218,7 @@ fn op_on_line(em: &mut Em, p: &Project, op: &Operation, tool: &Tool, warn: &mut 
             if troch {
                 troch_path(em, &l, true, &troch_zs, op, tool, (tw - tool.diameter) / 2.0, op.troch_step.clamp(1.0, 100.0) / 100.0 * tool.diameter, p.settings.rapid_feed);
             } else {
-                cut_loop_layers(em, &l, &zs, op.z_top, tool, 0.0, &Tabs::none());
+                cut_loop_layers(em, &l, &zs, op.z_top, tool, 0.0, false, &Tabs::none());
             }
         } else {
             let mut path = c.pts.clone();
@@ -1604,7 +1611,7 @@ fn op_chamfer(em: &mut Em, p: &Project, op: &Operation, tool: &Tool, warn: &mut 
             continue;
         }
         // Außenkonturen außen, Löcher/Taschen (ungerade Verschachtelung) innen anfasen
-        let inside = c.depth % 2 == 1;
+        let inside = op.fase_innen.unwrap_or(c.depth % 2 == 1);
         let d = if inside { o } else { -o };
         let loops = if o < 1e-6 {
             let mut l = c.pts.clone();
@@ -1623,7 +1630,7 @@ fn op_chamfer(em: &mut Em, p: &Project, op: &Operation, tool: &Tool, warn: &mut 
         for l in loops {
             let l = if (sgn > 0.0) == op.climb { l } else { reversed(&l) };
             let l = rotate_to_point(&l, op.start_pt.unwrap_or(em.pos.xy()));
-            cut_loop_layers(em, &l, &zs, op.z_top, tool, 0.0, &Tabs::none());
+            cut_loop_layers(em, &l, &zs, op.z_top, tool, 0.0, false, &Tabs::none());
             em.retract_safe();
         }
     }

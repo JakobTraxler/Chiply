@@ -156,7 +156,12 @@ enum SkPopup {
     Bogen { edge: usize, value: f64, at: Pos2 },
 }
 
+#[path = "drehauto_ui.rs"]
+mod autoui;
+
 pub struct App {
+    auto: Option<autoui::AutoDreh>,
+    auto_bericht: Option<(String, Vec<String>)>,
     p: LProject,
     setup: u8,
     mode: Mode,
@@ -408,6 +413,8 @@ impl App {
             drag_split: false,
             zero_open: false,
             sim: None,
+            auto: None,
+            auto_bericht: None,
             undo: Vec::new(),
             redo: Vec::new(),
             committed: String::new(),
@@ -507,6 +514,8 @@ impl App {
                             s.t = s.prog.total * f;
                         }
                     }
+                    "auto" => app.auto_oeffnen(),
+                    "autog" => app.auto_demo(&cc.egui_ctx, true),
                     "machine" => app.mode = Mode::Maschine,
                     "s2" => app.setup = 2,
                     "lib" => app.lib_open = true,
@@ -2137,7 +2146,7 @@ impl App {
         if !self.cam3.fitted {
             self.fit_cam3(rect, self.setup);
         }
-        self.cam3.input(ui, resp, true);
+        self.cam3.input(ui, resp);
         let (a0, a1) = self.rev_range();
         // Fertigteil (zwischengespeichert)
         let key = format!("{}|{}|{}|{:?}|{:?}", self.setup, self.half3, self.seg3, self.thread_zones(self.setup).iter().map(|z| (z.0, z.1, z.2)).collect::<Vec<_>>(), prof.loops.iter().map(|l| (l.len(), l.iter().map(|q| q.x * 1.37 + q.y).sum::<f64>())).collect::<Vec<_>>());
@@ -2184,7 +2193,7 @@ impl App {
         if self.p.base.loops.is_empty() {
             painter.text(rect.center(), egui::Align2::CENTER_CENTER, "Kein Teil – STEP öffnen oder „Neue Skizze“", egui::FontId::proportional(18.0), Color32::from_gray(130));
         }
-        painter.text(rect.left_top() + Vec2::new(8.0, 6.0), egui::Align2::LEFT_TOP, format!("3D · Aufspannung {} · links ziehen = drehen · rechts/Mitte = verschieben · Rad = zoomen · Gewinde türkis", self.setup), egui::FontId::proportional(11.5), Color32::from_gray(140));
+        painter.text(rect.left_top() + Vec2::new(8.0, 6.0), egui::Align2::LEFT_TOP, format!("3D · Aufspannung {} · {} · Gewinde türkis", self.setup, crate::bedienung::hilfe()), egui::FontId::proportional(11.5), Color32::from_gray(140));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2195,7 +2204,7 @@ impl App {
         if !self.cam3.fitted {
             self.fit_cam3(rect, setup);
         }
-        self.cam3.input(ui, resp, true);
+        self.cam3.input(ui, resp);
         let (a0, a1) = self.rev_range();
         let s = self.sim.as_ref().unwrap();
         let key = (s.t.to_bits(), setup, self.seg3, self.half3);
@@ -6914,7 +6923,7 @@ impl eframe::App for App {
                     if ui.selectable_label(!self.d3, RichText::new("2D").strong()).on_hover_text("Ansicht als Zeichnung (Schnitt)").clicked() {
                         self.d3 = false;
                     }
-                    if ui.selectable_label(self.d3, RichText::new("3D").strong()).on_hover_text("Drehteil räumlich: links ziehen = drehen, rechts/Mitte = verschieben, Rad = zoomen").clicked() && !self.d3 {
+                    if ui.selectable_label(self.d3, RichText::new("3D").strong()).on_hover_text(format!("Drehteil räumlich: {} (änderbar in Einstellungen › Bedienung)", crate::bedienung::hilfe())).clicked() && !self.d3 {
                         self.d3 = true;
                         self.cam3.fitted = false;
                     }
@@ -6940,6 +6949,9 @@ impl eframe::App for App {
                         let b = egui::Button::new(RichText::new("CNC-Programm speichern").strong().color(crate::theme::ON_ACCENT)).fill(crate::theme::accent());
                         if ui.add(b).on_hover_text("G-Code der gewählten Aufspannung speichern").clicked() {
                             self.export_gcode(self.setup);
+                        }
+                        if ui.button("G-Code automatisch").on_hover_text("Aus dem Drehteil (STEP) und den Maßen des Rohteils alle Schritte selbst anlegen: Aufspannungen, Reihenfolge und Werkzeuge aus der Liste. Danach ist alles normal änderbar.").clicked() {
+                            self.auto_start();
                         }
                         ui.add_space(6.0);
                         for su in [2u8, 1] {
@@ -7021,6 +7033,7 @@ impl eframe::App for App {
         }
         self.machine_window(ctx);
         self.zero_window(ctx);
+        self.auto_fenster(ctx);
         self.material_window(ctx);
         if let Some((title, msg)) = self.error.clone() {
             let mut close = false;

@@ -4,6 +4,9 @@
 #[cfg(not(test))]
 mod app;
 mod backup;
+#[cfg(not(test))]
+mod bedienung;
+mod drehauto;
 mod dxf;
 mod fraes;
 mod geom;

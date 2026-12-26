@@ -42,6 +42,14 @@ pub(super) struct MillUi {
     fly: Option<Fly>,
     pub pick: Option<Pick>,
     clip: Option<Operation>,
+    /// kopierte Konturen
+    pub kclip: anordnen::Zwischenablage,
+    /// Strg+C und Strg+V meinen die Zeichnung (zuletzt dort geklickt), sonst die Bearbeitung
+    pub ziel_kontur: bool,
+    /// Stelle des Rechtsklicks
+    pub menu_pos: Option<P>,
+    pub menu_wert: [f64; 2],
+    pub platte: menue::PlattenFenster,
     /// Rohteil einzeichnen
     pub roh: bool,
     pub roh_rund: bool,
@@ -95,6 +103,10 @@ impl Default for Arr {
 }
 
 impl MillUi {
+    /// Einfügen meint die kopierten Konturen
+    fn kpaste(&self) -> bool {
+        !self.kclip.leer() && (self.ziel_kontur || self.clip.is_none())
+    }
     pub fn can_drag(&self) -> bool {
         self.pick.is_none() && (self.arrange || self.text.is_some())
     }
@@ -106,7 +118,7 @@ fn vorlagen_file() -> Option<PathBuf> {
 
 impl Default for MillUi {
     fn default() -> Self {
-        MillUi { fly: None, pick: None, clip: None, roh: false, roh_rund: false, griff: None, griff_alt: None, neu: None, neu_thr: None, last: Vec::new(), act_tool: None, table_open: true, tool_win: false, adv: false, msg_open: false, tools_dirty: false, cursor: None, way: None, text: None, font_find: String::new(), arrange: false, grab: None, arr: Arr::default(), vorl: None }
+        MillUi { fly: None, pick: None, clip: None, kclip: Default::default(), ziel_kontur: false, menu_pos: None, menu_wert: [45.0, 200.0], platte: Default::default(), roh: false, roh_rund: false, griff: None, griff_alt: None, neu: None, neu_thr: None, last: Vec::new(), act_tool: None, table_open: true, tool_win: false, adv: false, msg_open: false, tools_dirty: false, cursor: None, way: None, text: None, font_find: String::new(), arrange: false, grab: None, arr: Arr::default(), vorl: None }
     }
 }
 
@@ -822,7 +834,7 @@ impl App {
                     if op.name == old.label() {
                         op.name = op.kind.label().into();
                     }
-                    if op.kind == OpKind::KonturInnen && !matches!(op.entry, Entry::Senkrecht) {
+                    if op.kind == OpKind::KonturInnen && !matches!(op.entry, Entry::Senkrecht | Entry::Kontur) {
                         op.entry = Entry::Rampe;
                     }
                     if let Some(p) = self.mu.pick.as_mut().filter(|p| p.op == idx) {
@@ -974,7 +986,7 @@ impl App {
                     step(ui, &mut op, auto, step_tip);
                     surf(ui, &mut op);
                     ui.end_row();
-                    entry(ui, &mut op, &[Entry::Rampe, Entry::Senkrecht]);
+                    entry(ui, &mut op, &[Entry::Rampe, Entry::Kontur, Entry::Senkrecht]);
                     allow(ui, &mut op);
                     if op.tabs {
                         lab(ui, "Haltestege", "Anzahl");
@@ -1205,15 +1217,23 @@ impl App {
             ctx.input(|i| {
                 for e in &i.events {
                     match e {
+                        egui::Event::Copy if self.mu.ziel_kontur && !self.sel.is_empty() => act = "kcopy",
+                        egui::Event::Cut if self.mu.ziel_kontur && !self.sel.is_empty() => act = "kcut",
                         egui::Event::Copy if has => act = "copy",
-                        egui::Event::Paste(_) => act = "paste",
-                        egui::Event::Key { key: egui::Key::V, pressed: true, modifiers, .. } if modifiers.command => act = "paste",
+                        egui::Event::Paste(_) => act = if self.mu.kpaste() { "kpaste" } else { "paste" },
+                        egui::Event::Key { key: egui::Key::V, pressed: true, modifiers, .. } if modifiers.command => act = if self.mu.kpaste() { "kpaste" } else { "paste" },
                         _ => {}
                     }
                 }
             });
         }
         match act {
+            "kcopy" => self.kontext_aktion(menue::Akt::Kopieren),
+            "kcut" => self.kontext_aktion(menue::Akt::Ausschneiden),
+            "kpaste" => {
+                self.mu.menu_pos = self.mu.cursor;
+                self.kontext_aktion(menue::Akt::Einfuegen);
+            }
             "dxf" => self.open_dxf_dialog(),
             "text" => self.new_text(),
             "arrange" => self.mu.arrange = !self.mu.arrange,
@@ -1224,6 +1244,7 @@ impl App {
                 if let Some(o) = self.sel_op.and_then(|i| self.project.ops.get(i)) {
                     self.status = format!("„{}“ kopiert – Konturen wählen und einfügen, dann gelten dieselben Einstellungen", o.name);
                     self.mu.clip = Some(o.clone());
+                    self.mu.ziel_kontur = false;
                 }
             }
             "paste" => {
@@ -1392,6 +1413,7 @@ impl App {
             self.move_op(s, d.min(self.project.ops.len().saturating_sub(1)));
         }
         if let Some((i, a)) = act {
+            self.mu.ziel_kontur = false;
             self.mu.pick = None;
             self.mu.fly = None;
             match a {
@@ -1613,6 +1635,7 @@ impl App {
     }
 
     fn arrange_window(&mut self, ctx: &egui::Context, rect: Rect) {
+        self.platten_fenster(ctx, rect);
         if !self.mu.arrange {
             return;
         }

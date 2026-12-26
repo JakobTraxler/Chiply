@@ -1,6 +1,6 @@
 [package]
 name = "drehcam"
-version = "0.11.0"
+version = "0.12.0"
 edition = "2021"
 description = "Chiply - CAM fuer CNC-Drehmaschinen (grblHAL) und CNC-Fraesen"
 
@@ -17,6 +17,7 @@ sha2 = "0.10"
 ttf-parser = "0.25"
 # ebene Flächen von 3D-Teilen in Dreiecke zerlegen
 lyon_tessellation = "1.0"
+i_overlay = "9.5.0"
 
 # Zeichenweg DirectX 12 / Vulkan (wgpu) unter Windows – die Backends müssen ausdrücklich an sein
 [target.'cfg(windows)'.dependencies]

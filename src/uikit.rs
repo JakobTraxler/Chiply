@@ -129,3 +129,34 @@ pub fn tbtn(ui: &mut Ui, icon: Icon, label: &str, sel: bool, enabled: bool) -> e
     }
     resp
 }
+
+/// Bericht nach „G-Code automatisch“: Ergebnis, Hinweise, weiter zur Simulation. Gibt (Simulation, schließen) zurück
+pub fn auto_bericht(ctx: &egui::Context, id: &str, kopf: &str, zeile: &str, hin: &[String], fuss: &str) -> (bool, bool) {
+    let (mut offen, mut sim, mut zu) = (true, false, false);
+    egui::Window::new("G-Code automatisch").id(egui::Id::new(id)).open(&mut offen).collapsible(false).resizable(false).default_width(460.0).anchor(egui::Align2::CENTER_CENTER, [0.0, -40.0]).show(ctx, |ui| {
+        ui.label(egui::RichText::new(kopf).strong().size(15.0).color(crate::theme::accent()));
+        ui.label(zeile);
+        ui.add_space(6.0);
+        egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+            if hin.is_empty() {
+                ui.label("Keine Auffälligkeiten.");
+            }
+            for h in hin {
+                let schlimm = h.starts_with("Achtung") || h.starts_with("Fehler") || h.starts_with("Nicht fertig") || h.starts_with("Abstechen") || h.contains("ausgelassen") || h.contains("fehlt");
+                ui.horizontal_top(|ui| {
+                    ui.label(egui::RichText::new(if schlimm { "⚠" } else { "•" }).color(if schlimm { egui::Color32::from_rgb(240, 200, 80) } else { egui::Color32::GRAY }));
+                    ui.label(h);
+                });
+                ui.add_space(3.0);
+            }
+        });
+        ui.add_space(6.0);
+        ui.label(egui::RichText::new(fuss).size(12.0).color(egui::Color32::GRAY));
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            sim = ui.add(egui::Button::new(egui::RichText::new("Simulation ansehen").color(crate::theme::ON_ACCENT)).fill(crate::theme::accent())).clicked();
+            zu = ui.button("Schließen").clicked();
+        });
+    });
+    (sim, sim || zu || !offen)
+}

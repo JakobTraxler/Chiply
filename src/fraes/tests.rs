@@ -2322,3 +2322,118 @@ fn adaptive_speed_has_hardly_any_idle_travel() {
     assert!(werte[1].1 < 0.4 * werte[0].1, "zu viele Leerwege: {:?}", werte);
     assert!(werte[1].3 < 0.08 * werte[1].2, "zu viel Eingriff: {:?}", werte);
 }
+
+/// „Mit der Kontur“: eine durchgehende Schräge ohne Halt, kein Haltesteg zerstört, Grund überall erreicht
+#[test]
+fn contour_ramp_runs_without_stopping() {
+    let zeit = |entry: Entry, tabs: bool| {
+        let mut o = Operation::new(OpKind::KonturAussen, 2, vec![0]);
+        o.depth = 12.0;
+        o.stepdown = 2.0;
+        o.entry = entry;
+        o.tabs = tabs;
+        let p = Project { contours: vec![rect(0.0, 0.0, 60.0, 40.0)], ops: vec![o], ..project() };
+        let prog = generate(&p);
+        assert!(prog.errors.is_empty());
+        let (segs, tot) = timed(&prog.moves, P3::new(0.0, 0.0, p.settings.safe_z), p.settings.rapid_feed);
+        (segs, tot)
+    };
+    let (s, t) = zeit(Entry::Kontur, false);
+    let (_, t0) = zeit(Entry::Rampe, false);
+    println!("mit der Kontur {:.0} s, Rampe je Ebene {:.0} s", t, t0);
+    assert!(t < t0, "{} {}", t, t0);
+    // Schräge fällt gleichmäßig, je Runde (212 mm Bahn) höchstens 2 mm; zum Schluss eine ganze ebene Runde
+    let feed: Vec<_> = s.iter().filter(|s| !s.rapid && s.a.xy().dist(s.b.xy()) > 1e-6).collect();
+    assert!(feed.iter().all(|s| s.b.z <= s.a.z + 1e-9));
+    assert!(feed.iter().all(|s| (s.a.z - s.b.z) / s.a.xy().dist(s.b.xy()) < 2.0 / 200.0 + 1e-3));
+    let eben: f64 = feed.iter().filter(|s| s.a.z < -12.0 + 1e-6).map(|s| s.a.dist(s.b)).sum();
+    assert!(eben > 215.0, "{}", eben);
+    // mit Stegen bleibt an vier Stellen Material stehen
+    let (s, _) = zeit(Entry::Kontur, true);
+    let tief: f64 = s.iter().filter(|s| !s.rapid && s.a.z < -12.0 + 1e-6 && s.b.z < -12.0 + 1e-6).map(|s| s.a.dist(s.b)).sum();
+    assert!(tief < 215.0, "{}", tief);
+}
+
+/// Rohteil auffüllen und ausrichten: nichts überlappt, Abstand und Rand stimmen, gute Ausbeute
+#[test]
+fn plate_filling_respects_gaps() {
+    use crate::fraes::platte::*;
+    let stern: Vec<P> = (0..10).map(|k| P::polar(P::new(0.0, 0.0), if k % 2 == 0 { 20.0 } else { 9.0 }, k as f64 * std::f64::consts::PI / 5.0)).collect();
+    let ell = vec![P::new(0.0, 0.0), P::new(50.0, 0.0), P::new(50.0, 15.0), P::new(15.0, 15.0), P::new(15.0, 50.0), P::new(0.0, 50.0)];
+    let recht = vec![P::new(0.0, 0.0), P::new(47.0, 0.0), P::new(47.0, 22.0), P::new(0.0, 22.0)];
+    let platte = |rund: bool, w: f64, h: f64| Rohteil { rund, c: P::new(100.0, 50.0), w, h, z: 5.0 };
+    let pruef = |a: &Auftrag, plan: &Plan| {
+        let lage: Vec<Vec<P>> = plan.lagen.iter().map(|(t, m)| a.teile[*t][0].iter().map(|q| m.p(*q)).collect()).collect();
+        for (i, l) in lage.iter().enumerate() {
+            for q in l {
+                assert!(a.rohteil.margin(*q) >= a.rand - 1e-6, "Rand: {}", a.rohteil.margin(*q));
+            }
+            for k in lage.iter().skip(i + 1).chain(&a.fest) {
+                let d = (0..l.len()).flat_map(|x| (0..k.len()).map(move |y| (x, y))).map(|(x, y)| {
+                    let (p, q, r, s) = (l[x], l[(x + 1) % l.len()], k[y], k[(y + 1) % k.len()]);
+                    dist_point_seg(p, r, s).min(dist_point_seg(q, r, s)).min(dist_point_seg(r, p, q)).min(dist_point_seg(s, p, q))
+                }).fold(f64::INFINITY, f64::min);
+                assert!(d >= a.abstand - 1e-6, "Abstand {}", d);
+                assert!(!point_in_poly(l[0], k) && !point_in_poly(k[0], l));
+            }
+        }
+    };
+    let a = Auftrag { rohteil: platte(false, 300.0, 200.0), teile: vec![vec![recht.clone()]], fest: vec![], abstand: 3.0, rand: 0.0, dreh: Dreh::Viertel, fuellen: true, hoechstens: 0, zeit: 3.0 };
+    let t0 = std::time::Instant::now();
+    let p = planen(&a);
+    println!("Rechtecke: {} Stück, {:.0} %, {:?}", p.lagen.len(), p.nutzung, t0.elapsed());
+    pruef(&a, &p);
+    assert!(p.lagen.len() >= 48, "{}", p.lagen.len());
+    for (n, t, min) in [("Stern", stern.clone(), 34), ("L", ell.clone(), 26)] {
+        for rund in [false, true] {
+            let a = Auftrag { rohteil: platte(rund, 300.0, if rund { 300.0 } else { 200.0 }), teile: vec![vec![t.clone()]], fest: vec![], abstand: 4.0, rand: 5.0, dreh: Dreh::Frei, fuellen: true, hoechstens: 0, zeit: 3.0 };
+            let t0 = std::time::Instant::now();
+            let p = planen(&a);
+            println!("{} {}: {} Stück, {:.0} %, {:?}", n, if rund { "rund" } else { "eckig" }, p.lagen.len(), p.nutzung, t0.elapsed());
+            pruef(&a, &p);
+            assert!(rund || p.lagen.len() >= min, "{}", p.lagen.len());
+        }
+    }
+    // verschiedene Teile ausrichten, eines liegt fest
+    let fest: Vec<P> = recht.iter().map(|q| P::new(q.x + 100.0, q.y + 20.0)).collect();
+    let teile: Vec<Vec<Vec<P>>> = [&stern, &ell, &recht, &ell, &stern, &recht, &recht].iter().map(|t| vec![(*t).clone()]).collect();
+    let a = Auftrag { rohteil: platte(false, 300.0, 200.0), teile, fest: vec![fest], abstand: 6.0, rand: 3.0, dreh: Dreh::Frei, fuellen: false, hoechstens: 0, zeit: 2.0 };
+    let p = planen(&a);
+    println!("Ausrichten: {} Teile auf {:.0} mm Breite", p.lagen.len(), p.breite);
+    pruef(&a, &p);
+    assert_eq!((p.fehlt, p.lagen.len()), (0, 7));
+}
+
+fn auto_teil(name: &str) -> crate::step::koerper::Koerper {
+    crate::step::koerper::Koerper::aus_datei(std::path::Path::new(&format!("{}/Testdateien/{name}", env!("CARGO_MANIFEST_DIR")))).unwrap()
+}
+
+/// G-Code automatisch: Teil und Rohteil rein, fertige Bearbeitungen raus – nichts zu tief, nichts vergessen, keine Eilgänge im Material
+#[test]
+fn auto_program_matches_the_model() {
+    use crate::fraes::auto::*;
+    let roh = |w: f64, h: f64, z: f64| Rohteil { rund: false, c: P::new(w / 2.0, h / 2.0), w, h, z };
+    for (datei, r, planen_oben) in [("auto_platte.step", roh(140.0, 100.0, 12.0), true), ("auto_platte.step", roh(120.0, 160.0, 15.0), true), ("auto_platte.step", roh(140.0, 100.0, 20.0), false), ("fraesteil_halterung.step", roh(140.0, 110.0, 0.0), true), ("fraesteil_halterung.stl", roh(140.0, 110.0, 16.0), true), ("auto_stufen.step", roh(100.0, 80.0, 20.0), true)] {
+        let k = auto_teil(datei);
+        let i = k.beste_oberseite().unwrap();
+        let ab = k.ablage(i, 0).unwrap();
+        let w = Wunsch { rohteil: r, durch: 0.3, planen: planen_oben, stege: true, fasen: true, gewinde: vec![6.8] };
+        let mut tools = default_tools();
+        tools.push(Tool { id: 11, name: "Fräser 12".into(), kind: ToolKind::Schaftfraeser, diameter: 12.0, feed: 1500.0, plunge: 300.0, stepdown: 3.0, flute_len: 26.0, ..Tool::default() });
+        let t0 = std::time::Instant::now();
+        let e = planen(&k, &ab, &tools, &Settings::default(), &w).unwrap();
+        println!("== {datei} {:.1} min, {} Wechsel, gerechnet in {:?}", e.minuten, e.werkzeuge, t0.elapsed());
+        for o in &e.ops {
+            println!("   T{:<2} {:<28} {:?} Z {:.2} tief {:.2} Konturen {} Inseln {}", o.tool_id, o.name, o.kind, o.z_top, o.depth, o.contours.len(), o.islands.len());
+        }
+        for h in &e.hinweise {
+            println!("   ! {h}");
+        }
+        if std::env::var_os("AUTO_AUS").is_some() {
+            let p = Project { contours: e.contours.clone(), ops: e.ops.clone(), tools, stock: Some(w.rohteil.clone()), ..Default::default() };
+            std::fs::write(format!("/tmp/{}_{}.fcam", datei, w.rohteil.z), serde_json::to_string(&p).unwrap()).unwrap();
+        }
+        assert!(!e.ops.is_empty());
+        assert!(!e.hinweise.iter().any(|h| h.starts_with("Achtung") || h.starts_with("Fehler") || h.starts_with("Nicht fertig") || h.contains("ausgelassen")), "{datei}: {:?}", e.hinweise);
+    }
+}

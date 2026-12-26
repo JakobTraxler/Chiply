@@ -4,6 +4,7 @@ pub mod app;
 #[cfg(not(test))]
 pub mod teil3d;
 pub mod anordnen;
+pub mod auto;
 pub mod cam;
 pub mod dxf;
 pub mod estlcam;
@@ -12,6 +13,7 @@ pub mod gcode;
 pub mod geom;
 pub mod laufweg;
 pub mod model;
+pub mod platte;
 #[cfg(not(test))]
 pub mod netz;
 pub mod raeumen;

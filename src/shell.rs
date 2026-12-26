@@ -33,6 +33,7 @@ enum ToolTab {
 #[derive(PartialEq, Clone, Copy)]
 enum SetTab {
     Aussehen,
+    Bedienung,
     Updates,
     Drehmaschine,
     Fraese,
@@ -70,6 +71,7 @@ impl Shell {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         // Fräsen zuerst anlegen, damit die Darstellungs-Einstellungen vom Drehen gelten
         theme::load();
+        crate::bedienung::load();
         // immer der dunkle egui-Grundstil (der helle Modus wird von theme.rs umgerechnet);
         // sonst nimmt egui bei hellem Windows seinen eigenen weißen Stil
         cc.egui_ctx.set_theme(egui::ThemePreference::Dark);
@@ -103,6 +105,7 @@ impl Shell {
             _ => ToolTab::Drehen,
         };
         let set_tab = match sel.as_str() {
+            "einstellungen-bedienung" => SetTab::Bedienung,
             "einstellungen-dreh" => SetTab::Drehmaschine,
             "einstellungen-fraese" => SetTab::Fraese,
             "einstellungen-sicherung" => SetTab::Sicherung,
@@ -302,7 +305,7 @@ impl Shell {
             page_head(ui, "Einstellungen", "Gilt für alle Projekte und wird sofort gespeichert.");
             let acc = theme::accent();
             ui.horizontal(|ui| {
-                for (t, lbl) in [(SetTab::Aussehen, "Aussehen"), (SetTab::Drehmaschine, "Drehmaschine"), (SetTab::Fraese, "Fräse"), (SetTab::Sicherung, "Sicherung"), (SetTab::Updates, "Updates")] {
+                for (t, lbl) in [(SetTab::Aussehen, "Aussehen"), (SetTab::Bedienung, "Bedienung"), (SetTab::Drehmaschine, "Drehmaschine"), (SetTab::Fraese, "Fräse"), (SetTab::Sicherung, "Sicherung"), (SetTab::Updates, "Updates")] {
                     if pill_button(ui, lbl, self.set_tab == t, acc).clicked() {
                         self.set_tab = t;
                     }
@@ -311,6 +314,12 @@ impl Shell {
             ui.add_space(10.0);
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match self.set_tab {
                 SetTab::Aussehen => self.appearance(ui),
+                SetTab::Bedienung => {
+                    card(ui, |ui| {
+                        section(ui, "Maus in der 3D-Ansicht", "Gilt überall, wo ein Teil räumlich gezeigt wird: Drehen, Fräsen, Simulation und 3D-Teile. In der 2D-Zeichnung wählt links aus, rechts und das gedrückte Mausrad verschieben.");
+                        crate::bedienung::ui(ui);
+                    });
+                }
                 SetTab::Updates => {
                     card(ui, |ui| {
                         section(ui, "Updates", "Neue Versionen kommen von GitHub. Installiert wird erst, wenn du zustimmst. Übertragen wird nichts über dich oder deine Projekte.");

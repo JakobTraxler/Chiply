@@ -246,3 +246,78 @@ pub fn verbinden(p: &mut Project, ids: &BTreeSet<usize>, schliessen: bool) -> Re
     analyze_nesting(&mut p.contours);
     Ok(n)
 }
+
+/// Kopierte Konturen mit den Bearbeitungen, zu denen sie gehören
+#[derive(Clone, Debug, Default)]
+pub struct Zwischenablage {
+    stuecke: Vec<(Contour, Vec<(String, bool)>)>,
+}
+
+impl Zwischenablage {
+    pub fn aus(p: &Project, ids: &BTreeSet<usize>) -> Self {
+        let stuecke = ids
+            .iter()
+            .filter_map(|&i| {
+                let c = p.contours.get(i)?.clone();
+                let mut o: Vec<(String, bool)> = p.ops.iter().filter(|o| o.contours.contains(&i)).map(|o| (o.name.clone(), false)).collect();
+                o.extend(p.ops.iter().filter(|o| o.islands.contains(&i)).map(|o| (o.name.clone(), true)));
+                Some((c, o))
+            })
+            .collect();
+        Zwischenablage { stuecke }
+    }
+    pub fn leer(&self) -> bool {
+        self.stuecke.is_empty()
+    }
+    pub fn mitte(&self) -> P {
+        let mut b = BBox::empty();
+        for q in self.stuecke.iter().flat_map(|s| s.0.pts.iter()) {
+            b.add(*q);
+        }
+        b.center()
+    }
+    /// einfügen, Mitte bei `m`; gleichnamige Bearbeitungen gelten auch für die Kopien
+    pub fn einfuegen(&self, p: &mut Project, m: P) -> BTreeSet<usize> {
+        let a = Abb::schieben(m.sub(self.mitte()));
+        let basis = next_group(p);
+        let mut gruppen: Vec<u32> = Vec::new();
+        let mut neu = BTreeSet::new();
+        for (c, ops) in &self.stuecke {
+            let mut c = a.contour(c);
+            if c.group != 0 {
+                let k = gruppen.iter().position(|g| *g == c.group).unwrap_or_else(|| {
+                    gruppen.push(c.group);
+                    gruppen.len() - 1
+                });
+                c.group = basis + k as u32;
+            }
+            let n = p.contours.len();
+            p.contours.push(c);
+            neu.insert(n);
+            for (name, insel) in ops {
+                if let Some(o) = p.ops.iter_mut().find(|o| &o.name == name) {
+                    if *insel { &mut o.islands } else { &mut o.contours }.push(n);
+                }
+            }
+        }
+        analyze_nesting(&mut p.contours);
+        neu
+    }
+}
+
+/// Auswahl als DXF (mm), Kreise bleiben Kreise. X0 Y0 liegt an der linken unteren Ecke der Auswahl.
+pub fn als_dxf(p: &Project, ids: &BTreeSet<usize>) -> String {
+    let o = bbox_of(p, ids).min;
+    let mut s = String::from("0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1015\n9\n$INSUNITS\n70\n4\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n");
+    for c in ids.iter().filter_map(|&i| p.contours.get(i)) {
+        if let Some((m, r)) = c.circle {
+            s += &format!("0\nCIRCLE\n8\n0\n10\n{:.6}\n20\n{:.6}\n40\n{:.6}\n", m.x - o.x, m.y - o.y, r);
+        } else {
+            s += &format!("0\nLWPOLYLINE\n8\n0\n90\n{}\n70\n{}\n", c.pts.len(), c.closed as i32);
+            for q in &c.pts {
+                s += &format!("10\n{:.6}\n20\n{:.6}\n", q.x - o.x, q.y - o.y);
+            }
+        }
+    }
+    s + "0\nENDSEC\n0\nEOF\n"
+}

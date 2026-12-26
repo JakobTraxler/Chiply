@@ -865,6 +865,85 @@ impl Ablage {
     }
 }
 
+/// Waagrechte Fläche des liegenden Teils
+pub struct EbeneFlaeche {
+    pub z: f64,
+    /// schaut nach oben
+    pub oben: bool,
+    pub loops: Vec<Vec<crate::fraes::geom::P>>,
+    pub innen: crate::fraes::geom::P,
+}
+
+/// Teil in Maschinenlage: Oberkante bei Z 0, Unterkante bei −dicke
+#[derive(Default)]
+pub struct Liegend {
+    pub tris: Vec<[A3; 3]>,
+    pub eben: Vec<EbeneFlaeche>,
+    pub dicke: f64,
+}
+
+/// Höhe des Teils von oben gesehen, an beliebigen Stellen (Dreiecke in einem Raster)
+pub struct Hoehen<'a> {
+    l: &'a Liegend,
+    o: [f64; 2],
+    z: f64,
+    n: [usize; 2],
+    zellen: Vec<Vec<u32>>,
+}
+
+impl<'a> Hoehen<'a> {
+    pub fn neu(l: &'a Liegend) -> Self {
+        let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+        for p in l.tris.iter().flatten() {
+            for k in 0..2 {
+                lo[k] = lo[k].min(p[k]);
+                hi[k] = hi[k].max(p[k]);
+            }
+        }
+        if l.tris.is_empty() {
+            (lo, hi) = ([0.0; 2], [1.0; 2]);
+        }
+        let z = ((hi[0] - lo[0]).max(hi[1] - lo[1]) / 128.0).max(1e-3);
+        let n = [0, 1].map(|k| ((hi[k] - lo[k]) / z) as usize + 1);
+        let mut zellen = vec![Vec::new(); n[0] * n[1]];
+        for (i, t) in l.tris.iter().enumerate() {
+            let r = |k: usize| {
+                let (a, b) = (t.iter().map(|p| p[k]).fold(f64::INFINITY, f64::min), t.iter().map(|p| p[k]).fold(f64::NEG_INFINITY, f64::max));
+                (((a - lo[k]) / z - 1e-6).max(0.0) as usize, (((b - lo[k]) / z + 1e-6) as usize).min(n[k] - 1))
+            };
+            let ((x0, x1), (y0, y1)) = (r(0), r(1));
+            for y in y0..=y1 {
+                for x in x0..=x1 {
+                    zellen[y * n[0] + x].push(i as u32);
+                }
+            }
+        }
+        Hoehen { l, o: lo, z, n, zellen }
+    }
+    /// None = dort ist kein Material
+    pub fn bei(&self, x: f64, y: f64) -> Option<f64> {
+        let (i, j) = ((x - self.o[0]) / self.z, (y - self.o[1]) / self.z);
+        if i < 0.0 || j < 0.0 || i as usize >= self.n[0] || j as usize >= self.n[1] {
+            return None;
+        }
+        let mut best: Option<f64> = None;
+        for &t in &self.zellen[j as usize * self.n[0] + i as usize] {
+            let [a, b, c] = self.l.tris[t as usize];
+            let kr = |p: A3, r: A3| (r[0] - p[0]) * (y - p[1]) - (r[1] - p[1]) * (x - p[0]);
+            let (u, v, w) = (kr(b, c), kr(c, a), kr(a, b));
+            let s = u + v + w;
+            if s.abs() < 1e-10 || !((u >= -1e-12 && v >= -1e-12 && w >= -1e-12) || (u <= 1e-12 && v <= 1e-12 && w <= 1e-12)) {
+                continue;
+            }
+            let h = (u * a[2] + v * b[2] + w * c[2]) / s;
+            if best.map_or(true, |b| h > b) {
+                best = Some(h);
+            }
+        }
+        best
+    }
+}
+
 impl Koerper {
     pub fn aus_datei(p: &std::path::Path) -> Result<Koerper, String> {
         let b = std::fs::read(p).map_err(|e| format!("Datei nicht lesbar: {}", e))?;
@@ -920,6 +999,107 @@ impl Koerper {
             g.o = g.raus(V3 { x: mx, y: my, z: 0.0 });
         }
         Some(Ablage(g))
+    }
+
+    /// Der Körper, wie er auf der Maschine liegt (Oberkante bei Z 0): Dreiecke und waagrechte Flächen mit feinen Rändern
+    pub fn liegend(&self, ab: &Ablage) -> Liegend {
+        let g = ab.0;
+        let mut l = Liegend::default();
+        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        for f in &self.flaechen {
+            for (p, _) in &f.tris {
+                let q = p.map(|p| a(g.rein(v(p))));
+                q.iter().for_each(|q| {
+                    lo = lo.min(q[2]);
+                    hi = hi.max(q[2]);
+                });
+                l.tris.push(q);
+            }
+        }
+        for t in &mut l.tris {
+            t.iter_mut().for_each(|q| q[2] -= hi);
+        }
+        l.dicke = hi - lo;
+        for f in &self.flaechen {
+            let Some(e) = f.eben.filter(|e| e.z.dot(g.z).abs() > 0.99999) else { continue };
+            let mut loops = Vec::new();
+            for r in &f.loops {
+                let mut ring: Vec<P> = Vec::new();
+                for k in r {
+                    let p: Vec<P> = k.pts.iter().map(|p| g.rein(*p)).map(|q| P::new(q.x, q.y)).collect();
+                    let n = p.len();
+                    match k.art {
+                        Art::Kreis(c, _, r) if n > 2 => {
+                            // fein genug zum Fräsen (0,002 mm)
+                            let c = g.rein(c);
+                            let c = P::new(c.x, c.y);
+                            let w = |p: P| (p.y - c.y).atan2(p.x - c.x);
+                            let da = |x: f64| x - (x / TAU).round() * TAU;
+                            // Drehsinn und Winkel aus den vorhandenen Punkten
+                            let sweep: f64 = p.windows(2).map(|q| da(w(q[1]) - w(q[0]))).sum();
+                            let m = ((sweep.abs() / (2.0 * (1.0 - 0.002 / r.max(0.01)).acos()).clamp(0.005, 0.2)).ceil() as usize).max(2);
+                            let w0 = w(p[0]);
+                            ring.push(p[0]);
+                            ring.extend((1..m).map(|i| w0 + sweep * i as f64 / m as f64).map(|t| P::new(c.x + r * t.cos(), c.y + r * t.sin())));
+                        }
+                        _ => ring.extend(&p[..n - 1]),
+                    }
+                }
+                if ring.len() > 2 {
+                    loops.push(ring.iter().map(|q| crate::fraes::geom::P::new(q.x, q.y)).collect::<Vec<_>>());
+                }
+            }
+            // ein Punkt sicher in der Fläche: Mitte des größten Dreiecks
+            let gross = f.tris.iter().map(|t| t.0.map(|p| a(g.rein(v(p))))).max_by(|p, q| {
+                let fl = |t: &[A3; 3]| ((t[1][0] - t[0][0]) * (t[2][1] - t[0][1]) - (t[2][0] - t[0][0]) * (t[1][1] - t[0][1])).abs();
+                fl(p).total_cmp(&fl(q))
+            });
+            if let (Some(t), false) = (gross, loops.is_empty()) {
+                l.eben.push(EbeneFlaeche { z: t[0][2] - hi, oben: e.z.dot(g.z) > 0.0, loops, innen: crate::fraes::geom::P::new((t[0][0] + t[1][0] + t[2][0]) / 3.0, (t[0][1] + t[1][1] + t[2][1]) / 3.0) });
+            }
+        }
+        l
+    }
+
+    /// Fläche, die am besten oben liegt: möglichst alles ist von oben erreichbar
+    pub fn beste_oberseite(&self) -> Option<usize> {
+        let mut best: Option<((i64, i64), usize)> = None;
+        let mut da: Vec<V3> = Vec::new();
+        let mut ord: Vec<usize> = (0..self.flaechen.len()).filter(|&i| self.flaechen[i].eben.is_some()).collect();
+        let fl = |f: &Flaeche| -> f64 { f.tris.iter().map(|t| v(t.0[1]).sub(v(t.0[0])).cross(v(t.0[2]).sub(v(t.0[0]))).len() / 2.0).sum() };
+        ord.sort_by(|p, q| fl(&self.flaechen[*q]).total_cmp(&fl(&self.flaechen[*p])));
+        for i in ord {
+            let z = self.flaechen[i].eben.unwrap().z;
+            if da.len() >= 14 || da.iter().any(|d| d.dot(z) > 0.9999) {
+                continue;
+            }
+            da.push(z);
+            let Some(ab) = self.ablage(i, 0) else { continue };
+            let l = self.liegend(&ab);
+            let h = Hoehen::neu(&l);
+            // nicht erreichbar: Flächen, die nach unten schauen (außer der Auflage) oder verdeckt sind
+            let mut schlecht = 0.0;
+            for t in &l.tris {
+                let n = [(t[1][1] - t[0][1]) * (t[2][2] - t[0][2]) - (t[1][2] - t[0][2]) * (t[2][1] - t[0][1]), (t[1][2] - t[0][2]) * (t[2][0] - t[0][0]) - (t[1][0] - t[0][0]) * (t[2][2] - t[0][2]), (t[1][0] - t[0][0]) * (t[2][1] - t[0][1]) - (t[1][1] - t[0][1]) * (t[2][0] - t[0][0])];
+                let s = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+                let m = [0, 1, 2].map(|k| (t[0][k] + t[1][k] + t[2][k]) / 3.0);
+                if s < 1e-12 {
+                    continue;
+                }
+                let nz = n[2] / s;
+                if nz < -0.02 && m[2] > -l.dicke + 0.01 || nz > 0.02 && h.bei(m[0], m[1]).map_or(false, |z| z > m[2] + 0.05) {
+                    schlecht += s / 2.0;
+                }
+            }
+            let k = ((schlecht * 10.0).round() as i64, (l.dicke * 100.0).round() as i64);
+            if best.map_or(true, |b| k < b.0) {
+                best = Some((k, i));
+            }
+        }
+        // die am weitesten oben liegende Fläche dieser Lage nehmen
+        let i = best?.1;
+        let z = self.flaechen[i].eben?.z;
+        (0..self.flaechen.len()).filter(|&j| self.flaechen[j].eben.map_or(false, |l| l.z.dot(z) > 0.9999)).max_by(|&p, &q| self.flaechen[p].eben.unwrap().o.dot(z).total_cmp(&self.flaechen[q].eben.unwrap().o.dot(z)))
     }
 
     /// Umriss der Fläche als flache Zeichnung. Mit `tiefer` dazu die parallelen Flächen darunter (Taschenböden, Absätze),

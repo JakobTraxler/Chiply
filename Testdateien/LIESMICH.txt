@@ -90,3 +90,10 @@ Zum Ausprobieren der neuen Oberfläche:
   * Werkzeugliste → Drehwerkzeuge → „📦 ISO-Katalog“ → z. B. „DCMT 11T304“ anklicken
   * Skizze → „Neue Drehteil-Skizze“ → zeichnen → „In CAM übernehmen“
   * Einstellungen → Sicherung → „Sicherung erstellen…“
+
+Neu (26.12.2026) – G-Code automatisch
+-------------------------------------
+auto_platte.step / auto_stufen.step
+    3D-Teile für den Fräsbereich → „G-Code automatisch“.
+welle.step / buchse.stp
+    im Drehbereich laden → „G-Code automatisch“.

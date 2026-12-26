@@ -14,6 +14,7 @@ Teil laden, Bearbeitungen anklicken, Programm speichern. Chiply erzeugt aus STEP
 - **Schruppen** längs, plan oder konturparallel. Wo schon frei ist, wird nicht noch einmal gefahren.
 - **Schruppen mit dem Stechmeißel:** überlappend, mit Stegen oder als Stechdrehen, danach werden die Stufen abgefahren.
 - **Zustellung und Durchgänge** rechnen sich gegenseitig um.
+- **G-Code automatisch:** aus STEP und Rohteil entstehen alle Schritte für eine oder zwei Aufspannungen, danach normal änderbar.
 - **Zwei Aufspannungen**, Dreibackenfutter in der Zeichnung, Ausspannung per Ziehen.
 - **Werkzeuge maßstäblich** nach ISO-Bezeichnung (z. B. CNMG 120408) mit Schnittwerten je Werkstoff.
 - Was ein Meißel nicht erreicht, wird rot markiert.
@@ -35,7 +36,9 @@ Teil laden, Bearbeitungen anklicken, Programm speichern. Chiply erzeugt aus STEP
 - **Taschen** konturparallel, als Spirale, adaptiv (Schälen, gleichbleibender Eingriff), als „Adaptiv Speed“ hin und her fast ohne Leerwege, im Zickzack, einseitig oder mit Wirbelfräsen. Inseln bleiben stehen, wenn man sie auswählt, Restecken räumt ein kleinerer Fräser.
 - **Volle Fräserbreite in der Zeichnung:** Man sieht sofort, was in den Ecken stehen bleibt.
 - **Rohteil einzeichnen** (Rechteck oder Kreis), verschieben und den Nullpunkt darauf setzen.
-- **Eintauchen** mit Helix, Rampe, senkrecht oder in ein vorgebohrtes Loch.
+- **G-Code automatisch:** 3D-Teil laden, Plattenmaße angeben, Bearbeitungen und Tiefen kommen aus dem Modell.
+- **Rechtsklick-Menü, Gruppen, Rohteil auffüllen:** kopieren, drehen, spiegeln, als DXF speichern, viele Teile mit wenig Verschnitt auf eine Platte legen.
+- **Eintauchen** mit Helix, Rampe, laufend mit der Kontur, senkrecht oder in ein vorgebohrtes Loch.
 - **Laufweg optimieren:** wenig Werkzeugwechsel, kurze Wege.
 - **Text** mit jeder Schrift des Rechners oder einer einlinigen Gravurschrift, **V-Carving** für Schriften und Verzierungen.
 - **Anordnen:** verschieben (auch mit der Maus), drehen, spiegeln, skalieren, vervielfältigen im Raster oder im Kreis.

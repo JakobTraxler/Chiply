@@ -18,6 +18,8 @@ use std::time::{Duration, Instant};
 
 #[path = "ui.rs"]
 mod ui;
+#[path = "menue.rs"]
+mod menue;
 
 #[derive(PartialEq, Clone, Copy)]
 enum Mode {
@@ -86,12 +88,18 @@ impl View {
         let w = (bb.max.x - bb.min.x).max(1.0);
         let h = (bb.max.y - bb.min.y).max(1.0);
         self.c = bb.center();
+        self.zc = 0.0;
         self.s = ((rect.width() as f64 / w).min(rect.height() as f64 / h) * 0.85).clamp(0.01, 2000.0);
         self.fitted = true;
     }
     fn zoom_at(&mut self, rect: Rect, pos: Pos2, factor: f64) {
         if self.d3 {
+            // Punkt unter der Maus bleibt stehen
+            let alt = self.s;
             self.s = (self.s * factor).clamp(0.01, 5000.0);
+            if crate::bedienung::maus().zur_maus {
+                self.pan((pos - rect.center()) * (1.0 - self.s / alt) as f32);
+            }
             return;
         }
         let w = self.to_world(rect, pos);
@@ -99,10 +107,24 @@ impl View {
         let cen = rect.center();
         self.c = P::new(w.x - (pos.x - cen.x) as f64 / self.s, w.y + (pos.y - cen.y) as f64 / self.s);
     }
+    /// Maus in der 3D-Ansicht: Tasten und Richtungen aus den Einstellungen
+    fn maus3(&mut self, ui: &egui::Ui, resp: &egui::Response) {
+        let (dreh, schieb) = crate::bedienung::bewegung(ui, resp);
+        if let Some(d) = dreh {
+            self.yaw += d[0];
+            self.tilt = (self.tilt + d[1]).clamp(0.0, std::f64::consts::FRAC_PI_2);
+        }
+        if let Some(d) = schieb {
+            self.pan(d);
+        }
+    }
     fn pan(&mut self, d: Vec2) {
-        let (yaw, _) = self.angles();
+        let (yaw, tilt) = self.angles();
         let dxr = d.x as f64 / self.s;
-        let dyr = -d.y as f64 / self.s;
+        // in der Bildebene: genau so weit wie die Maus, egal wie flach man schaut
+        let up = -d.y as f64 / self.s;
+        let dyr = up * tilt.cos();
+        self.zc -= up * tilt.sin();
         self.c.x -= dxr * yaw.cos() + dyr * yaw.sin();
         self.c.y -= -dxr * yaw.sin() + dyr * yaw.cos();
     }
@@ -179,6 +201,11 @@ pub struct App {
     sim: Option<MSim>,
     /// Fenster „3D-Teil“ (STEP/STL → Zeichnung)
     teil3d: Option<Box<super::teil3d::Teil3d>>,
+    /// 3D-Teil, aus dem die jetzige Zeichnung stammt (für „G-Code automatisch“)
+    modell: Option<Box<super::teil3d::Teil3d>>,
+    /// Bericht nach „G-Code automatisch“
+    auto_bericht: Option<(String, Vec<String>)>,
+    auto_req: bool,
     /// 3D-Vorschau: Werkstück nach dem ganzen Programm (Schlüssel = Programm)
     preview_hm: Option<(String, cam::HeightMap)>,
     /// Bahnen für 3D, zusammengefasst (Schlüssel = Programm)
@@ -318,6 +345,9 @@ impl App {
         let mut app = App {
             sim: None,
             teil3d: None,
+            modell: None,
+            auto_bericht: None,
+            auto_req: false,
             preview_hm: None,
             bahn3: None,
             path_mesh: None,
@@ -381,6 +411,7 @@ impl App {
             for part in v.split(',') {
                 match part {
                     "3d" => app.view.d3 = true,
+                    x if x.starts_with("auto=") => app.auto_oeffnen(PathBuf::from(&x[5..])),
                     x if x.starts_with("teil=") => app.open_3d(PathBuf::from(&x[5..])),
                     x if x.starts_with("zoom=") => {
                         let v: Vec<f64> = x[5..].split(':').filter_map(|q| q.parse().ok()).collect();
@@ -403,6 +434,15 @@ impl App {
                     "zero" => app.zero_open = true,
                     "adv" => app.mu.adv = true,
                     "text" => app.new_text(),
+                    "menue" => {
+                        app.sel = (0..app.project.contours.len()).collect();
+                        app.mu.platte.offen = true;
+                    }
+                    "fuellen" => {
+                        app.sel = (0..app.project.contours.len()).collect();
+                        app.mu.platte.offen = true;
+                        app.platte_start(true);
+                    }
                     "anordnen" => {
                         app.sel = (0..app.project.contours.len()).collect();
                         app.mu.arrange = true;
@@ -496,6 +536,8 @@ impl App {
         self.project.stock = None;
         self.project.zero.rohteil = false;
         self.project.source_name = path.file_stem().unwrap_or_default().to_string_lossy().to_string();
+        self.modell = None;
+        self.auto_bericht = None;
         self.sel.clear();
         self.sel_op = None;
         self.view.fitted = false;
@@ -513,12 +555,50 @@ impl App {
         match t.zeigen(ctx) {
             Ergebnis::Offen => {}
             Ergebnis::Zu => self.teil3d = None,
+            Ergebnis::Anderes => {
+                if let Some(p) = self.teil_waehlen() {
+                    self.modell = None;
+                    self.auto_oeffnen(p);
+                }
+            }
+            Ergebnis::Fertig(e, roh) => {
+                let mut t = self.teil3d.take().unwrap();
+                t.auto_aus();
+                let name = t.pfad.file_stem().unwrap_or_default().to_string_lossy().to_string();
+                let gezeichnet = self.project.stock.is_some();
+                let pr = &mut self.project;
+                pr.contours = e.contours;
+                pr.ops = e.ops;
+                pr.texts.clear();
+                pr.sketch = None;
+                pr.source_name = name;
+                pr.stock = Some(roh);
+                if !gezeichnet {
+                    // X0 Y0 an der vorderen linken Ecke des Rohteils
+                    pr.zero.rohteil = true;
+                    pr.zero.pos = ZeroPos::LinksVorne;
+                }
+                self.modell = Some(t);
+                self.sel.clear();
+                self.sel_op = None;
+                self.mode = Mode::Cam;
+                self.sim_on = false;
+                self.sim = None;
+                self.view.d3 = false;
+                self.view.fitted = false;
+                self.prog_key.clear();
+                let n = self.project.ops.len();
+                self.status = format!("G-Code automatisch: {} Bearbeitungen angelegt", n);
+                let min = e.minuten;
+                self.auto_bericht = Some((format!("{} Bearbeitungen · {} {} · rund {}:{:02} min", n, e.werkzeuge + 1, if e.werkzeuge == 0 { "Werkzeug" } else { "Werkzeugeinsätze" }, min as i64, ((min - min.floor()) * 60.0) as i64), e.hinweise));
+            }
             Ergebnis::Nehmen(d) => {
                 let p = t.pfad.clone();
-                self.teil3d = None;
+                let teil = self.teil3d.take();
                 match dxf::parse_dxf(&d, 0.002) {
                     Ok(raw) => {
                         self.set_drawing(raw, &p);
+                        self.modell = teil;
                         self.mode = Mode::Cam;
                         self.sim_on = false;
                         self.view.d3 = false;
@@ -526,6 +606,45 @@ impl App {
                     Err(e) => self.status = format!("Fehler: {}", e),
                 }
             }
+        }
+    }
+
+    fn teil_waehlen(&self) -> Option<PathBuf> {
+        let mut d = rfd::FileDialog::new().set_title("3D-Teil für den automatischen G-Code wählen").add_filter("3D-Teil (STEP, STL)", &["step", "stp", "stl", "STEP", "STP", "STL"]);
+        if let Some(dir) = &self.last_dir {
+            d = d.set_directory(dir);
+        }
+        d.pick_file()
+    }
+
+    fn auto_oeffnen(&mut self, p: PathBuf) {
+        self.last_dir = p.parent().map(|p| p.to_path_buf());
+        let mut t = Box::new(super::teil3d::Teil3d::neu(p));
+        t.auto_modus(self.project.stock.clone(), self.project.tools.clone(), self.project.settings.clone(), !self.project.contours.is_empty());
+        self.teil3d = Some(t);
+    }
+
+    /// „G-Code automatisch“: das 3D-Teil der Zeichnung nehmen oder danach fragen
+    pub fn auto_start(&mut self) {
+        self.auto_bericht = None;
+        if let Some(mut t) = self.modell.take() {
+            t.auto_modus(self.project.stock.clone(), self.project.tools.clone(), self.project.settings.clone(), !self.project.ops.is_empty());
+            self.teil3d = Some(t);
+        } else if let Some(p) = self.teil_waehlen() {
+            self.auto_oeffnen(p);
+        }
+    }
+
+    fn auto_bericht_fenster(&mut self, ctx: &egui::Context) {
+        let Some((kopf, hin)) = &self.auto_bericht else { return };
+        let (sim, zu) = crate::uikit::auto_bericht(ctx, "auto_bericht", kopf, "Das Programm wurde simuliert und mit dem 3D-Teil verglichen.", hin, "Spannpratzen und Schraubstock kennt Chiply nicht. Vor dem Start immer die Simulation ansehen.");
+        if sim {
+            self.refresh_program();
+            self.build_sim();
+            self.sim_on = true;
+        }
+        if zu {
+            self.auto_bericht = None;
         }
     }
 
@@ -1230,7 +1349,35 @@ impl App {
         };
         let act = self.mu.roh;
         if !v.d3 {
-            painter.add(Shape::convex_polygon(pts.clone(), Color32::from_rgb(58, 42, 35), Stroke::NONE));
+            // eigene Farbe mit Schraffur: so ist es sofort als Rohteil zu erkennen
+            let hell = crate::theme::is_light();
+            let clip = painter.with_clip_rect(rect.shrink(0.25));
+            crate::theme::protect_clip(rect.shrink(0.25));
+            let (fl, sch) = if hell { (Color32::from_rgb(247, 226, 204), Color32::from_rgb(236, 206, 176)) } else { (Color32::from_rgb(84, 56, 38), Color32::from_rgb(104, 70, 48)) };
+            clip.add(Shape::convex_polygon(pts.clone(), fl, Stroke::NONE));
+            let r = Rect::from_points(&pts);
+            let m = r.center();
+            let rad = r.width() / 2.0;
+            // Striche fest an der Zeichnung, damit sie beim Verschieben mitwandern
+            let st = 14.0f32;
+            let mut d = ((r.left() - r.bottom()).max(rect.left() - rect.bottom()) / st).floor() * st;
+            while d < (r.right() - r.top()).min(rect.right() - rect.top()) {
+                // Gerade x = y + d
+                let (mut y0, mut y1) = (r.top().max(r.left() - d), r.bottom().min(r.right() - d));
+                if s.rund {
+                    let e = (m.x - m.y - d) / 2.0;
+                    let h2 = rad * rad / 2.0 - e * e;
+                    if h2 <= 0.0 {
+                        d += st;
+                        continue;
+                    }
+                    (y0, y1) = (m.y + e - h2.sqrt(), m.y + e + h2.sqrt());
+                }
+                if y1 > y0 {
+                    clip.line_segment([Pos2::new(y0 + d, y0), Pos2::new(y1 + d, y1)], Stroke::new(1.0f32, sch));
+                }
+                d += st;
+            }
         }
         painter.add(Shape::closed_line(pts, Stroke::new(if act { 2.5f32 } else { 1.5 }, col)));
         if v.d3 {
@@ -1404,6 +1551,66 @@ impl App {
         flush(&mut cur, kind);
     }
 
+    /// Kontur an dieser Stelle (nächste Linie, sonst das Loch oder die Fläche unter der Maus)
+    fn kontur_bei(&self, w: P) -> Option<(usize, f64)> {
+        let tol = 8.0 / self.view.s;
+        let mut best: Option<(usize, f64)> = None;
+        for (i, c) in self.project.contours.iter().enumerate() {
+            let b = c.bbox();
+            if w.x < b.min.x - tol || w.x > b.max.x + tol || w.y < b.min.y - tol || w.y > b.max.y + tol {
+                continue;
+            }
+            let n = c.pts.len();
+            let segs = if c.closed { n } else { n - 1 };
+            for k in 0..segs {
+                let d = dist_point_seg(w, c.pts[k], c.pts[(k + 1) % n]);
+                if d < tol && best.map_or(true, |bb| d < bb.1) {
+                    best = Some((i, d));
+                }
+            }
+        }
+        // im Inneren eines Kreises geklickt: das Loch ist gemeint
+        let kind = self.mu.pick.map(|p| p.kind);
+        if best.map_or(true, |b| kind.map_or(false, |k| !ui::fits(k, &self.project.contours[b.0]))) {
+            let mut inner: Option<(usize, f64)> = None;
+            for (i, c) in self.project.contours.iter().enumerate() {
+                if c.circle.is_none() && kind.is_none() || kind.map_or(false, |k| !ui::fits(k, c)) || !c.closed || !point_in_poly(w, &c.pts) {
+                    continue;
+                }
+                let a = area(&c.pts).abs();
+                if inner.map_or(true, |b| a < b.1) {
+                    inner = Some((i, a));
+                }
+            }
+            if let Some((i, _)) = inner {
+                best = Some((i, 0.0));
+            }
+        }
+        best
+    }
+
+    /// Rechtsklick: worauf bezieht sich das Menü? Angeklicktes wird gewählt, eine passende Auswahl bleibt.
+    fn rechtsklick(&mut self, w: P) {
+        self.mu.menu_pos = Some(w);
+        self.mu.ziel_kontur = true;
+        let b = anordnen::bbox_of(&self.project, &self.sel);
+        let t = 6.0 / self.view.s;
+        let innen = b.is_valid() && w.x > b.min.x - t && w.x < b.max.x + t && w.y > b.min.y - t && w.y < b.max.y + t;
+        let hit = self.kontur_bei(w).map(|h| h.0).or_else(|| {
+            // Fläche einer geschlossenen Kontur: die innerste
+            let c = &self.project.contours;
+            (0..c.len()).filter(|&i| c[i].closed && point_in_poly(w, &c[i].pts)).min_by(|&p, &q| area(&c[p].pts).abs().total_cmp(&area(&c[q].pts).abs()))
+        });
+        match hit {
+            Some(i) if !self.sel.contains(&i) && !(innen && self.sel.len() > 1) => {
+                self.sel = anordnen::gruppe_von(&self.project, i).into_iter().collect();
+                self.sel_op = self.op_of_contour(i);
+            }
+            None if !innen => self.sel.clear(),
+            _ => {}
+        }
+    }
+
     fn cam_canvas(&mut self, ui: &mut egui::Ui) {
         let (resp, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
         let rect = resp.rect;
@@ -1434,24 +1641,16 @@ impl App {
             }
         }
         // Eingaben
-        if resp.hovered() {
-            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-            if scroll != 0.0 {
-                if let Some(pos) = resp.hover_pos() {
-                    self.view.zoom_at(rect, pos, (scroll as f64 * 0.0025).exp());
-                }
-            }
+        let f = crate::bedienung::zoom(ui, &resp);
+        if let Some(pos) = resp.hover_pos().filter(|_| f != 1.0) {
+            self.view.zoom_at(rect, pos, f);
         }
-        if resp.dragged_by(egui::PointerButton::Secondary) || resp.dragged_by(egui::PointerButton::Middle) {
+        if !self.view.d3 && (resp.dragged_by(egui::PointerButton::Secondary) || resp.dragged_by(egui::PointerButton::Middle)) {
             self.view.pan(resp.drag_delta());
         }
         let shift = ui.input(|i| i.modifiers.shift || i.modifiers.ctrl || i.modifiers.command);
         if self.view.d3 {
-            if resp.dragged_by(egui::PointerButton::Primary) {
-                let d = resp.drag_delta();
-                self.view.yaw += d.x as f64 * 0.01;
-                self.view.tilt = (self.view.tilt + d.y as f64 * 0.01).clamp(0.0, std::f64::consts::FRAC_PI_2);
-            }
+            self.view.maus3(ui, &resp);
         } else if self.mu.roh && !self.sim_on && !self.pick_zero {
             self.stock_input(ui, &resp, rect);
         } else {
@@ -1555,39 +1754,8 @@ impl App {
             } else if resp.clicked() {
                 if let Some(pos) = resp.interact_pointer_pos() {
                     let w = self.view.to_world(rect, pos);
-                    let tol = 8.0 / self.view.s;
-                    let mut best: Option<(usize, f64)> = None;
-                    for (i, c) in self.project.contours.iter().enumerate() {
-                        let b = c.bbox();
-                        if w.x < b.min.x - tol || w.x > b.max.x + tol || w.y < b.min.y - tol || w.y > b.max.y + tol {
-                            continue;
-                        }
-                        let n = c.pts.len();
-                        let segs = if c.closed { n } else { n - 1 };
-                        for k in 0..segs {
-                            let d = dist_point_seg(w, c.pts[k], c.pts[(k + 1) % n]);
-                            if d < tol && best.map_or(true, |bb| d < bb.1) {
-                                best = Some((i, d));
-                            }
-                        }
-                    }
-                    // im Inneren eines Kreises geklickt: das Loch ist gemeint
-                    let kind = self.mu.pick.map(|p| p.kind);
-                    if best.map_or(true, |b| kind.map_or(false, |k| !ui::fits(k, &self.project.contours[b.0]))) {
-                        let mut inner: Option<(usize, f64)> = None;
-                        for (i, c) in self.project.contours.iter().enumerate() {
-                            if c.circle.is_none() && kind.is_none() || kind.map_or(false, |k| !ui::fits(k, c)) || !c.closed || !point_in_poly(w, &c.pts) {
-                                continue;
-                            }
-                            let a = area(&c.pts).abs();
-                            if inner.map_or(true, |b| a < b.1) {
-                                inner = Some((i, a));
-                            }
-                        }
-                        if let Some((i, _)) = inner {
-                            best = Some((i, 0.0));
-                        }
-                    }
+                    let best = self.kontur_bei(w);
+                    self.mu.ziel_kontur = true;
                     match best {
                         Some((i, _)) if self.mu.pick.is_some() && !self.sim_on => {
                             let g = anordnen::gruppe_von(&self.project, i);
@@ -1619,6 +1787,19 @@ impl App {
             }
         }
 
+        if !self.sim_on && !self.view.d3 && self.mu.pick.is_none() {
+            if resp.secondary_clicked() {
+                if let Some(q) = resp.interact_pointer_pos() {
+                    let w = self.view.to_world(rect, q);
+                    self.rechtsklick(w);
+                }
+            }
+            let mut act = None;
+            resp.context_menu(|ui| act = self.kontext_menu(ui));
+            if let Some(a) = act {
+                self.kontext_aktion(a);
+            }
+        }
         // Zeichnen
         let v = &self.view;
         self.draw_grid(&painter, rect, v);
@@ -2149,6 +2330,9 @@ impl App {
                         if op.kind != OpKind::Kreistasche {
                             ui.radio_value(&mut op.entry, Entry::Rampe, "Rampe");
                         }
+                        if matches!(op.kind, OpKind::KonturAussen | OpKind::KonturInnen) {
+                            ui.radio_value(&mut op.entry, Entry::Kontur, "mit der Kontur").on_hover_text(Entry::Kontur.help());
+                        }
                         if matches!(op.kind, OpKind::Tasche | OpKind::Kreistasche) {
                             ui.radio_value(&mut op.entry, Entry::Helix, "Helix");
                         }
@@ -2160,6 +2344,9 @@ impl App {
                 }
                 if !matches!(op.kind, OpKind::Tasche | OpKind::Kreistasche) && matches!(op.entry, Entry::Helix | Entry::Vorgebohrt) {
                     op.entry = Entry::Rampe;
+                }
+                if op.entry == Entry::Kontur && !matches!(op.kind, OpKind::KonturAussen | OpKind::KonturInnen) {
+                    op.entry = if op.kind == OpKind::Tasche { Entry::Helix } else { Entry::Rampe };
                 }
                 if op.kind == OpKind::Kreistasche && op.entry == Entry::Rampe {
                     op.entry = Entry::Helix;
@@ -2470,7 +2657,7 @@ impl App {
                             self.tool_cam.c = [0.0, 0.0, h / 2.0];
                             self.tool_cam.s = ((rect.height() as f64 - 50.0) / (h + rmax)).min((rect.width() as f64 - 30.0) / (2.2 * rmax)).clamp(0.05, 500.0);
                         }
-                        self.tool_cam.input(ui, &resp, true);
+                        self.tool_cam.input(ui, &resp);
                         if resp.double_clicked() {
                             self.tool_cam.fitted = false;
                         }
@@ -3071,20 +3258,14 @@ impl App {
                 self.mview.fitted = true;
             }
         }
-        if resp.hovered() {
-            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-            if scroll != 0.0 {
-                if let Some(pos) = resp.hover_pos() {
-                    self.mview.zoom_at(rect, pos, (scroll as f64 * 0.0025).exp());
-                }
-            }
+        let f = crate::bedienung::zoom(ui, &resp);
+        if let Some(pos) = resp.hover_pos().filter(|_| f != 1.0) {
+            self.mview.zoom_at(rect, pos, f);
         }
-        if resp.dragged_by(egui::PointerButton::Secondary) || resp.dragged_by(egui::PointerButton::Middle) || (!self.mview.d3 && resp.dragged_by(egui::PointerButton::Primary)) {
+        if self.mview.d3 {
+            self.mview.maus3(ui, &resp);
+        } else if [egui::PointerButton::Primary, egui::PointerButton::Secondary, egui::PointerButton::Middle].into_iter().any(|b| resp.dragged_by(b)) {
             self.mview.pan(resp.drag_delta());
-        } else if self.mview.d3 && resp.dragged_by(egui::PointerButton::Primary) {
-            let d = resp.drag_delta();
-            self.mview.yaw += d.x as f64 * 0.01;
-            self.mview.tilt = (self.mview.tilt + d.y as f64 * 0.01).clamp(0.0, std::f64::consts::FRAC_PI_2);
         }
         let v = &self.mview;
         self.draw_grid(&painter, rect, v);
@@ -3278,7 +3459,7 @@ impl eframe::App for App {
                     if ui.selectable_label(!self.view.d3, RichText::new("2D").strong()).on_hover_text("Draufsicht").clicked() {
                         self.view.d3 = false;
                     }
-                    if ui.selectable_label(self.view.d3, RichText::new("3D").strong()).on_hover_text("Werkstück und Fräsbahnen räumlich: links ziehen = drehen, rechts/Mitte = verschieben, Rad = zoomen").clicked() {
+                    if ui.selectable_label(self.view.d3, RichText::new("3D").strong()).on_hover_text(format!("Werkstück und Fräsbahnen räumlich: {} (änderbar in Einstellungen › Bedienung)", crate::bedienung::hilfe())).clicked() {
                         self.view.d3 = true;
                     }
                     if self.view.d3 {
@@ -3326,6 +3507,9 @@ impl eframe::App for App {
                         if ui.add_enabled(has, dark("An Maschine")).on_hover_text("Programm in den eingebauten grblHAL-Sender laden (Reiter Steuerung)").clicked() {
                             self.send_to_machine();
                         }
+                        if ui.add(dark("G-Code automatisch")).on_hover_text("Aus einem 3D-Teil (STEP, STL) und den Maßen des Rohteils alle Bearbeitungen selbst anlegen: Tiefen aus dem Modell, Werkzeuge aus der Liste. Danach ist alles normal änderbar.").clicked() {
+                            self.auto_req = true;
+                        }
                         ui.add_space(6.0);
                     }
                     let (txt, col) = if st.connected { (format!("● {} {}", st.port, st.state), Color32::from_rgb(90, 220, 120)) } else { ("○ nicht verbunden".to_string(), Color32::GRAY) };
@@ -3370,7 +3554,11 @@ impl eframe::App for App {
         }
 
         self.est_window(ctx);
+        if std::mem::take(&mut self.auto_req) {
+            self.auto_start();
+        }
         self.teil3d_fenster(ctx);
+        self.auto_bericht_fenster(ctx);
         if self.zero_open {
             let mut open = true;
             egui::Window::new("Nullpunkt (X0 Y0 Z0)").open(&mut open).resizable(false).default_pos(egui::pos2(700.0, 170.0)).show(ctx, |ui| self.zero_editor(ui));

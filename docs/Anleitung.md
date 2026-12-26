@@ -2,6 +2,18 @@
 
 CAM-Programm für die eigene CNC-Drehmaschine (grblHAL) und Fräse (grblHAL oder Estlcam als Sender).
 
+## Neu in Version 0.12 (26.12.2026)
+
+* **G-Code automatisch (Fräsen und Drehen):** neuer Knopf oben in beiden Bereichen. STEP laden (beim Fräsen auch STL), Rohteil angeben, fertig: Chiply legt alle Schritte selbst an, nimmt die Tiefen aus dem 3D-Teil und die Werkzeuge aus deiner Liste. Beim Fräsen wird das Teil mit möglichst wenig Verschnitt ins Rohteil gelegt, beim Drehen werden Aufspannungen und Trennlinie gesucht. Danach wird das Programm simuliert und mit dem Teil verglichen, ein Bericht sagt, was nicht geht. Alle Schritte sind normal änderbar. Ein schon eingezeichnetes Rohteil ist vorausgefüllt.
+* **Rechtsklick-Menü in der Zeichnung:** ausschneiden, kopieren, einfügen, drehen, spiegeln, skalieren, gruppieren, als DXF speichern, auf dem Rohteil ausrichten, Rohteil auffüllen. Strg+C, Strg+X und Strg+V gehen auch mit Konturen samt Bearbeitung.
+* **Gruppen:** mehrere Konturen zusammenfassen, gemeinsam verschieben, drehen und skalieren, wieder auflösen.
+* **Rohteil auffüllen und ausrichten:** so viele Teile wie möglich auf der Platte, auf Wunsch gedreht, mit einstellbarem Abstand.
+* **Rohteil in eigener Farbe** mit Schraffur, damit man es nicht mit einer Kontur verwechselt.
+* **Einstellungen › Bedienung:** Welche Maustaste in 3D dreht und verschiebt, Richtungen, Tempo und Zoom zur Maus, mit Vorlagen (Onshape, Fusion 360, SolidWorks) und Würfel zum Ausprobieren. Das Verschieben in 3D folgt jetzt genau der Maus.
+* **Eintauchen „mit der Kontur“:** Der Fräser senkt sich beim Umfahren laufend ab und bleibt zwischen den Tiefen nicht mehr stehen.
+
+**G-Code automatisch, was es nicht kann:** Freiformflächen, Bearbeitung von unten oder von der Seite, Gewinde erkennen (im STEP steht nur das Kernloch, darum anhaken). Spannpratzen, Backen und Reitstock kennt das Programm nicht. Immer zuerst die Simulation ansehen.
+
 ## Neu in Version 0.11 (26.12.2026)
 
 * **Adaptiv Speed** (Tasche → Strategie): fräst hin und her statt immer in eine Richtung. Am Ende eines Bogens geht es direkt seitlich ins Material und zurück, abwechselnd Gleichlauf und Gegenlauf. Für eckige Taschen die schnellste Strategie. Der Gegenlauf belastet Fräser und Maschine etwas mehr; für schwer zerspanbares Material oder eine weiche Maschine weiter „Adaptiv (Schälen)“ nehmen. In sehr engen Nuten sind Wirbelfräsen oder Konturparallel schneller.

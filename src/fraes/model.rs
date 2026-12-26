@@ -711,6 +711,12 @@ pub struct Operation {
     pub insel: Option<bool>,
     #[serde(default)]
     pub islands: Vec<usize>,
+    /// nur `islands` bleiben stehen, „Außen“ belegte Konturen darin nicht (G-Code automatisch)
+    #[serde(default)]
+    pub nur_inseln: bool,
+    /// Fase: innen oder außen an der Kontur (None = nach Verschachtelung)
+    #[serde(default)]
+    pub fase_innen: Option<bool>,
 }
 
 fn adapt_default() -> f64 {
@@ -836,6 +842,8 @@ pub enum Entry {
     Helix,
     /// durch ein vorgebohrtes Loch
     Vorgebohrt,
+    /// Kontur: eine durchgehende Schräge rund um das Teil bis zum Grund
+    Kontur,
 }
 
 impl Entry {
@@ -845,12 +853,14 @@ impl Entry {
             Entry::Rampe => "Rampe",
             Entry::Helix => "Helix",
             Entry::Vorgebohrt => "vorgebohrt",
+            Entry::Kontur => "mit der Kontur",
         }
     }
     pub fn help(&self) -> &'static str {
         match self {
             Entry::Senkrecht => "Gerade nach unten mit dem Eintauchvorschub. Nur mit Fräsern, die über die Mitte schneiden.",
-            Entry::Rampe => "Schräg entlang der Bahn nach unten, danach bleibt der Fräser unten.",
+            Entry::Rampe => "Schräg entlang der Bahn nach unten, dann eine ebene Runde. So geht es Ebene für Ebene weiter.",
+            Entry::Kontur => "Eine durchgehende Schräge rund um die Kontur bis zum Grund, dann eine ebene Runde. Der Fräser bleibt nie stehen: schneller und schonender als Ebene für Ebene. Je Runde geht es höchstens um die Zustellung tiefer.",
             Entry::Helix => "Im Kreis nach unten (Schraubenlinie). Schont den Fräser; wo kein Platz ist, wird eine Rampe gefahren.",
             Entry::Vorgebohrt => "In ein vorhandenes Loch eintauchen: vorher in der Tasche bohren (mindestens so groß wie der Fräser) oder mit „Start“ die Stelle setzen.",
         }
@@ -907,6 +917,8 @@ impl Operation {
             flat: false,
             insel: Some(false),
             islands: Vec::new(),
+            nur_inseln: false,
+            fase_innen: None,
         }
     }
 }
@@ -1270,7 +1282,7 @@ pub fn pocket_areas(p: &Project, op: &Operation) -> Vec<(usize, Vec<usize>)> {
                     if op.contours.contains(&j) {
                         return level(j) == lv + 1;
                     }
-                    op.islands.contains(&j) || p.ops.iter().any(|o| o.enabled && o.kind == OpKind::KonturAussen && o.contours.contains(&j))
+                    op.islands.contains(&j) || !op.nur_inseln && p.ops.iter().any(|o| o.enabled && o.kind == OpKind::KonturAussen && o.contours.contains(&j))
                 };
                 let all: Vec<usize> = (0..p.contours.len()).filter(|&j| closed(j) && is_inside(p, j, ci) && stays(j)).collect();
                 // Insel in einer Insel zählt nicht

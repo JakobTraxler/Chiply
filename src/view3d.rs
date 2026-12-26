@@ -56,30 +56,24 @@ impl Cam3 {
         self.pan = Vec2::ZERO;
         self.fitted = true;
     }
-    /// Maus: links drehen, rechts/Mitte verschieben, Rad zoomen (zur Mausposition)
-    pub fn input(&mut self, ui: &egui::Ui, resp: &egui::Response, rotate_with_left: bool) {
-        if rotate_with_left && resp.dragged_by(egui::PointerButton::Primary) {
-            let d = resp.drag_delta();
-            // das Teil folgt der Maus: nach rechts ziehen dreht die Vorderseite nach rechts
-            self.yaw += d.x as f64 * 0.01;
-            self.elev = (self.elev + d.y as f64 * 0.01).clamp(-1.45, 1.55);
+    /// Maus: Tasten und Richtungen aus den Einstellungen („Bedienung“)
+    #[cfg(not(test))]
+    pub fn input(&mut self, ui: &egui::Ui, resp: &egui::Response) {
+        let (dreh, schieb) = crate::bedienung::bewegung(ui, resp);
+        if let Some(d) = dreh {
+            self.yaw += d[0];
+            self.elev = (self.elev + d[1]).clamp(-1.45, 1.55);
         }
-        if resp.dragged_by(egui::PointerButton::Secondary) || resp.dragged_by(egui::PointerButton::Middle) {
-            self.pan += resp.drag_delta();
+        if let Some(d) = schieb {
+            self.pan += d;
         }
-        if resp.hovered() {
-            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-            if scroll != 0.0 {
-                let f = (scroll as f64 * 0.0025).exp();
-                let old = self.s;
-                self.s = (self.s * f).clamp(0.02, 5000.0);
-                let k = (self.s / old) as f32;
-                if let Some(m) = resp.hover_pos() {
-                    let cen = resp.rect.center();
-                    let rel = m - cen;
-                    self.pan = (self.pan - rel) * k + rel;
-                }
-            }
+        let f = crate::bedienung::zoom(ui, resp);
+        if f != 1.0 {
+            let old = self.s;
+            self.s = (self.s * f).clamp(0.02, 5000.0);
+            let k = (self.s / old) as f32;
+            let rel = resp.hover_pos().filter(|_| crate::bedienung::maus().zur_maus).map_or(Vec2::ZERO, |m| m - resp.rect.center());
+            self.pan = (self.pan - rel) * k + rel;
         }
     }
 }

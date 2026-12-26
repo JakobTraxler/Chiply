@@ -2,7 +2,10 @@
 
 use crate::gl3d::{rgba, MeshData};
 use crate::simkit::FERTIG3;
-use crate::step::koerper::{dxf, Ablage, Koerper};
+use super::auto::{self, Loch, Wunsch};
+use super::geom::P;
+use super::model::{Rohteil, Settings, Tool};
+use crate::step::koerper::{dxf, Ablage, Hoehen, Koerper};
 use crate::uikit::{komma, LINE, MUTED};
 use crate::view3d::{Cam3, BG3};
 use egui::{Color32, Pos2, Rect, RichText, Sense, Vec2};
@@ -14,7 +17,7 @@ use std::time::Instant;
 pub struct Teil3d {
     pub pfad: PathBuf,
     rx: Option<Receiver<Result<Koerper, String>>>,
-    k: Koerper,
+    k: Arc<Koerper>,
     pub fehler: Option<String>,
     netz: Arc<MeshData>,
     /// Fläche unter der Maus mit ihrem hervorgehobenen Netz
@@ -26,6 +29,8 @@ pub struct Teil3d {
     cam: Cam3,
     /// Kamerafahrt nach der Wahl: Beginn, Startwinkel
     fahrt: Option<(Instant, f64, f64)>,
+    /// „G-Code automatisch“: Rohteil und Wünsche
+    auto: Option<AutoUi>,
 }
 
 pub enum Ergebnis {
@@ -33,9 +38,199 @@ pub enum Ergebnis {
     Zu,
     /// DXF-Text in die Zeichnung übernehmen
     Nehmen(String),
+    /// fertige Konturen und Bearbeitungen
+    Fertig(Box<auto::Ergebnis>, Rohteil),
+    /// anderes 3D-Teil wählen (G-Code automatisch)
+    Anderes,
+}
+
+/// Angaben für „G-Code automatisch“
+struct AutoUi {
+    /// eingezeichnetes Rohteil (Maße vorausgefüllt)
+    vorgabe: Option<Rohteil>,
+    rohteil: Rohteil,
+    /// Benutzer hat die Maße geändert
+    fest: bool,
+    durch: f64,
+    planen: bool,
+    stege: bool,
+    fasen: bool,
+    /// Lochgrößen: Ø, Anzahl, möglicher Gewindename, gewünscht
+    loecher: Vec<(f64, usize, Option<&'static str>, bool)>,
+    groesse: [f64; 3],
+    tools: Vec<Tool>,
+    settings: Settings,
+    lauf: Option<Receiver<Result<auto::Ergebnis, String>>>,
+    fehler: Option<String>,
+    /// die vorhandene Zeichnung wird ersetzt
+    ersetzt: bool,
 }
 
 impl Teil3d {
+    /// Fenster für „G-Code automatisch“ einrichten
+    pub fn auto_modus(&mut self, vorgabe: Option<Rohteil>, tools: Vec<Tool>, settings: Settings, ersetzt: bool) {
+        let r = vorgabe.clone().unwrap_or(Rohteil { rund: false, c: P::new(0.0, 0.0), w: 0.0, h: 0.0, z: 0.0 });
+        self.auto = Some(AutoUi { fest: vorgabe.is_some(), vorgabe, rohteil: r, durch: 0.3, planen: true, stege: true, fasen: true, loecher: Vec::new(), groesse: [0.0; 3], tools, settings, lauf: None, fehler: None, ersetzt });
+        self.fehler = None;
+        if self.rx.is_none() {
+            self.auto_vorbereiten();
+        }
+    }
+    pub fn auto_aus(&mut self) {
+        self.auto = None;
+    }
+
+    /// Oberseite vorschlagen, Löcher suchen, Rohteil vorausfüllen
+    fn auto_vorbereiten(&mut self) {
+        if self.wahl.is_none() {
+            match self.k.beste_oberseite() {
+                Some(i) => self.waehle(i),
+                None => return,
+            }
+        }
+        self.auto_lage();
+    }
+
+    fn auto_lage(&mut self) {
+        let (Some(a), Some(ab)) = (self.auto.as_mut(), self.lage.as_ref()) else { return };
+        let l = self.k.liegend(ab);
+        let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+        for p in l.tris.iter().flatten() {
+            for k in 0..2 {
+                lo[k] = lo[k].min(p[k]);
+                hi[k] = hi[k].max(p[k]);
+            }
+        }
+        a.groesse = [hi[0] - lo[0], hi[1] - lo[1], l.dicke];
+        let loch: Vec<Loch> = auto::loecher(&l, &Hoehen::neu(&l));
+        let alt = std::mem::take(&mut a.loecher);
+        a.loecher = auto::gewinde_vorschlaege(&loch).into_iter().map(|(d, n, g)| (d, n, g, alt.iter().any(|x| x.3 && (x.0 - d).abs() < 0.03))).collect();
+        if !a.fest {
+            let rund = |v: f64| ((v + 26.0) / 5.0).ceil() * 5.0;
+            let (w, h) = (rund(a.groesse[0]), rund(a.groesse[1]));
+            a.rohteil = Rohteil { rund: false, c: P::new(w / 2.0, h / 2.0), w, h, z: (a.groesse[2] * 100.0).round() / 100.0 };
+        } else if a.rohteil.z <= 0.0 {
+            a.rohteil.z = (a.groesse[2] * 100.0).round() / 100.0;
+        }
+    }
+
+    fn auto_start(&mut self) {
+        let (Some(a), Some(ab)) = (self.auto.as_mut(), self.lage) else { return };
+        let w = Wunsch { rohteil: a.rohteil.clone(), durch: a.durch, planen: a.planen, stege: a.stege, fasen: a.fasen, gewinde: a.loecher.iter().filter(|l| l.3).map(|l| l.0).collect() };
+        let (k, tools, set) = (self.k.clone(), a.tools.clone(), a.settings.clone());
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| auto::planen(&k, &ab, &tools, &set, &w))).unwrap_or_else(|_| Err("Dieses Teil ließ sich nicht automatisch auswerten.".into()));
+            let _ = tx.send(r);
+        });
+        a.fehler = None;
+        a.lauf = Some(rx);
+    }
+
+    fn auto_spalte(&mut self, ui: &mut egui::Ui) -> Option<Ergebnis> {
+        let bereit = self.wahl.is_some() && self.rx.is_none();
+        let a = self.auto.as_mut()?;
+        let mut erg = None;
+        let mut start = false;
+        let kopf = |ui: &mut egui::Ui, t: &str| {
+            ui.add_space(8.0);
+            ui.label(RichText::new(t).strong().size(14.0));
+            ui.add_space(2.0);
+        };
+        kopf(ui, "Rohteil");
+        if a.vorgabe.is_some() {
+            ui.label(RichText::new("Maße aus dem eingezeichneten Rohteil").size(12.0).color(MUTED));
+        }
+        egui::Grid::new("autoroh").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+            let mm = |ui: &mut egui::Ui, v: &mut f64| ui.add(crate::uikit::dvk(v).speed(0.2).range(0.1..=5000.0).max_decimals(2).suffix(" mm")).changed();
+            let r = &mut a.rohteil;
+            let (x0, y0) = (r.c.x - r.w / 2.0, r.c.y - r.h / 2.0);
+            let mut neu = false;
+            if r.rund {
+                ui.label("Durchmesser");
+                neu |= mm(ui, &mut r.w);
+                r.h = r.w;
+                ui.end_row();
+            } else {
+                ui.label("Länge (X)");
+                neu |= mm(ui, &mut r.w);
+                ui.end_row();
+                ui.label("Breite (Y)");
+                neu |= mm(ui, &mut r.h);
+                ui.end_row();
+            }
+            ui.label("Dicke (Z)");
+            neu |= mm(ui, &mut r.z);
+            ui.end_row();
+            if neu {
+                // vordere linke Ecke bleibt
+                r.c = P::new(x0 + r.w / 2.0, y0 + r.h / 2.0);
+                a.fest = true;
+            }
+        });
+        ui.label(RichText::new(format!("Teil: {} × {} × {} mm", komma(a.groesse[0], 1), komma(a.groesse[1], 1), komma(a.groesse[2], 2))).size(12.0).color(MUTED));
+        if a.groesse[2] > 0.0 && a.rohteil.z > a.groesse[2] + 0.01 {
+            ui.checkbox(&mut a.planen, "Oberseite auf Maß planen").on_hover_text("Das Rohteil ist dicker als das Teil. Ohne Planen bleibt unten Material stehen.");
+        }
+        kopf(ui, "Löcher");
+        if a.loecher.is_empty() {
+            ui.label(RichText::new("keine runden Löcher").size(12.5).color(MUTED));
+        }
+        for (d, n, g, an) in a.loecher.iter_mut() {
+            ui.horizontal(|ui| {
+                ui.label(format!("{} × Ø{}", n, komma(*d, 2)));
+                if let Some(g) = g {
+                    ui.checkbox(an, format!("Gewinde {g}")).on_hover_text("Im 3D-Modell stehen Gewinde meist nur als Kernloch. Hier ankreuzen, wenn eines gefräst werden soll.");
+                }
+            });
+        }
+        kopf(ui, "Einstellungen");
+        ui.checkbox(&mut a.fasen, "Fasen fräsen");
+        ui.checkbox(&mut a.stege, "Haltestege").on_hover_text("Halten das Teil und ausgeschnittene Stücke bis zum Schluss fest");
+        ui.horizontal(|ui| {
+            ui.label("Durchbrüche tiefer um");
+            ui.add(crate::uikit::dvk(&mut a.durch).speed(0.02).range(0.0..=5.0).max_decimals(2).suffix(" mm")).on_hover_text("So weit fährt der Fräser unter die Unterkante. Opferplatte unterlegen!");
+        });
+        ui.add_space(12.0);
+        let laeuft = a.lauf.is_some();
+        ui.horizontal(|ui| {
+            let b = egui::Button::new(RichText::new("G-Code erzeugen").strong().color(crate::theme::ON_ACCENT)).fill(crate::theme::accent());
+            start = ui.add_enabled(bereit && !laeuft, b).clicked();
+            if laeuft {
+                ui.spinner();
+                ui.label("rechnet …");
+            } else if ui.button("Anderes Teil …").clicked() {
+                erg = Some(Ergebnis::Anderes);
+            }
+        });
+        if let Some(f) = &a.fehler {
+            ui.label(RichText::new(f).color(Color32::from_rgb(255, 140, 120)));
+        }
+        ui.add_space(6.0);
+        let t = if a.ersetzt { "Die jetzige Zeichnung und ihre Bearbeitungen werden ersetzt (Strg+Z holt sie zurück). " } else { "" };
+        ui.label(RichText::new(format!("{t}Werkzeuge kommen aus deiner Werkzeugliste. Danach ist alles normal änderbar.")).size(12.0).color(MUTED));
+        if let Some(rx) = &a.lauf {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(80));
+            match rx.try_recv() {
+                Ok(r) => {
+                    a.lauf = None;
+                    match r {
+                        Ok(e) => erg = Some(Ergebnis::Fertig(Box::new(e), a.rohteil.clone())),
+                        Err(e) => a.fehler = Some(e),
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    a.lauf = None;
+                    a.fehler = Some("Die Berechnung ist abgebrochen.".into());
+                }
+                _ => {}
+            }
+        }
+        if start || (std::env::var_os("CHIPLY_AUTO").is_some() && bereit && !laeuft && erg.is_none() && self.auto.as_ref().map_or(false, |a| a.fehler.is_none())) {
+            self.auto_start();
+        }
+        erg
+    }
     pub fn neu(pfad: PathBuf) -> Self {
         let (tx, rx) = channel();
         let p = pfad.clone();
@@ -46,7 +241,7 @@ impl Teil3d {
         Teil3d {
             pfad,
             rx: Some(rx),
-            k: Koerper::default(),
+            k: Arc::default(),
             fehler: None,
             netz: Arc::default(),
             maus: None,
@@ -56,6 +251,7 @@ impl Teil3d {
             lage: None,
             cam: Cam3 { yaw: -0.6, elev: 0.65, ..Cam3::default() },
             fahrt: None,
+            auto: None,
         }
     }
 
@@ -127,6 +323,7 @@ impl Teil3d {
         self.wahl = Some(i);
         self.lage = self.k.ablage(i, self.viertel);
         self.baue();
+        self.auto_lage();
         self.cam.yaw = -0.5;
         self.cam.elev = 0.8;
         self.cam.fitted = false;
@@ -142,8 +339,11 @@ impl Teil3d {
             self.rx = None;
             match r {
                 Ok(k) => {
-                    self.k = k;
+                    self.k = Arc::new(k);
                     self.baue();
+                    if self.auto.is_some() {
+                        self.auto_vorbereiten();
+                    }
                     if let Some(i) = std::env::var("CHIPLY_FLAECHE").ok().and_then(|v| v.parse().ok()) {
                         self.waehle(i); // nur für Bildschirmfotos
                     }
@@ -164,11 +364,27 @@ impl Teil3d {
         });
         let size = Vec2::new((voll.width() - 120.0).clamp(420.0, 1100.0), (voll.height() - 130.0).clamp(320.0, 760.0));
         let name = self.pfad.file_name().unwrap_or_default().to_string_lossy().to_string();
-        let w = egui::Window::new(format!("3D-Teil in Zeichnung umwandeln – {name}")).id(egui::Id::new("teil3d")).order(egui::Order::Foreground).open(&mut offen).collapsible(false).resizable(false).fixed_size(size).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO);
+        let w = egui::Window::new(format!("{} – {name}", if self.auto.is_some() { "G-Code automatisch" } else { "3D-Teil in Zeichnung umwandeln" })).id(egui::Id::new("teil3d")).order(egui::Order::Foreground).open(&mut offen).collapsible(false).resizable(false).fixed_size(size).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO);
         w.show(ctx, |ui| {
             let schritt = if self.wahl.is_some() { "2. So wird das Teil gefräst: Die blaue Fläche liegt oben. Andere Fläche anklicken geht auch." } else { "1. Klicke die ebene Fläche an, die beim Fräsen oben liegen soll." };
+            let schritt = if self.auto.is_some() { "Die farbige Fläche liegt beim Fräsen oben. Passt das nicht, eine andere ebene Fläche anklicken." } else { schritt };
             ui.label(RichText::new(schritt.replace("blaue ", "farbige ")).size(14.5).strong());
             ui.add_space(4.0);
+            if self.auto.is_some() {
+                ui.horizontal_top(|ui| {
+                    let (resp, painter) = ui.allocate_painter(Vec2::new(ui.available_width() - 300.0, size.y - 96.0), Sense::click_and_drag());
+                    self.bild(ui, &resp, &painter);
+                    ui.vertical(|ui| {
+                        ui.set_width(285.0);
+                        egui::ScrollArea::vertical().id_salt("autosp").max_height(size.y - 100.0).show(ui, |ui| {
+                            if let Some(e) = self.auto_spalte(ui) {
+                                erg = e;
+                            }
+                        });
+                    });
+                });
+                return;
+            }
             let (resp, painter) = ui.allocate_painter(Vec2::new(ui.available_width(), size.y - 128.0), Sense::click_and_drag());
             self.bild(ui, &resp, &painter);
             ui.add_space(6.0);
@@ -241,7 +457,7 @@ impl Teil3d {
             }
             ui.ctx().request_repaint();
         }
-        self.cam.input(ui, resp, true);
+        self.cam.input(ui, resp);
         let hit = resp.hover_pos().filter(|_| !resp.dragged() && self.fahrt.is_none()).and_then(|m| self.treffer(rect, m));
         let eben = hit.filter(|&i| self.k.flaechen[i].ist_eben());
         let mark = eben.filter(|i| self.wahl != Some(*i));
@@ -264,7 +480,7 @@ impl Teil3d {
             painter.text(rect.center_bottom() - Vec2::new(0.0, 30.0), egui::Align2::CENTER_BOTTOM, "Diese Fläche ist gekrümmt – bitte eine ebene Fläche wählen", egui::FontId::proportional(13.0), Color32::from_gray(200));
         }
         let (lo, hi) = self.k.grenzen();
-        let mut txt = "Links drehen · rechts verschieben · Rad zoomen".to_string();
+        let mut txt = crate::bedienung::hilfe();
         if lo[0].is_finite() {
             let (mut a, mut b) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
             if self.wahl.is_some() {

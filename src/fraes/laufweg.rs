@@ -158,6 +158,14 @@ pub fn order_ops(p: &Project) -> Vec<usize> {
         if a.kind == OpKind::Tasche && b.kind == OpKind::Tasche && (a.rest_tool != 0 || b.rest_tool != 0) {
             return b.rest_tool != 0 && (a.rest_tool == 0 || i < j);
         }
+        // Kernloch gefräst: vor dem Gewinde darin
+        let teilt = || a.contours.iter().any(|c| b.contours.contains(c));
+        if a.kind == OpKind::Kreistasche && b.kind == OpKind::GewindeInnen && teilt() {
+            return true;
+        }
+        if a.kind == OpKind::GewindeInnen && b.kind == OpKind::Kreistasche && teilt() {
+            return false;
+        }
         let (ra, rb) = (rank(a.kind), rank(b.kind));
         ra < rb || (ra == rb && i < j && a.contours.iter().any(|c| b.contours.contains(c)))
     };

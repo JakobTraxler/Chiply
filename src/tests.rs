@@ -2127,3 +2127,39 @@ fn stress_lathe_undercuts() {
     p.ops = all_outside(false);
     stress_lathe(p, "quaelteil_hinterschnitte", 15.0);
 }
+
+/// G-Code automatisch beim Drehen: nichts verletzt, keine Eilgänge im Material, (fast) nichts vergessen
+#[test]
+fn auto_lathe_program_is_clean() {
+    use crate::drehauto::*;
+    for (datei, laenge, rest) in [("welle.step", 0.0, 4.0), ("buchse.stp", 0.0, 1.0), ("onshape_spline.step", 0.0, 60.0), ("revol_spline.step", 0.0, 6.0), ("welle.step", 100.0, 4.0)] {
+        let t = std::fs::read_to_string(input(datei)).unwrap();
+        let mut tools = default_tools();
+        if datei != "buchse.stp" {
+            tools.push(LTool { id: 20, name: "Bohrer Ø6".into(), diameter: 6.0, max_depth: 80.0, ..tools[4].clone() });
+            tools.push(LTool { id: 21, name: "Bohrstange klein".into(), min_bore: 5.0, ..tools[5].clone() });
+        } else {
+            tools.push(LTool { id: 20, name: "Bohrer Ø14".into(), diameter: 14.0, max_depth: 80.0, ..tools[4].clone() });
+            tools[2].max_depth = 30.0;
+        }
+        let mut p = LProject { base: step::import_step(&t).unwrap().profile, tools, ..Default::default() };
+        p.mat = default_materials().iter().find(|m| m.name == p.material).cloned().unwrap_or_default();
+        let d = (2.0 * p.base.bbox().max.y / 2.0).ceil() * 2.0 + 2.0;
+        let l = p.length();
+        let w = Wunsch { d, bohrung: 0.0, laenge: if laenge > 0.0 { l + 2.0 } else { 0.0 }, aufmass: 1.0 };
+        let t0 = std::time::Instant::now();
+        let e = planen(&p, &w).unwrap();
+        println!("== {datei} L {:.1} Ø{:.1} aus Ø{d}: {:.1} min, umgedreht {}, Trennlinie {:.1}, {:?}", l, 2.0 * p.base.bbox().max.y, e.minuten, e.p.flipped, e.p.split, t0.elapsed());
+        for o in &e.p.ops {
+            println!("   A{} T{} {}", o.setup, o.tool_id, o.name);
+        }
+        for h in &e.hinweise {
+            println!("   ! {h}");
+        }
+        assert!(!e.hinweise.iter().any(|h| h.starts_with("Achtung")), "{:?}", e.hinweise);
+        for s in [1, 2] {
+            assert!(generate(&e.p, s).errors.is_empty());
+        }
+        assert!(e.rest <= rest, "{datei}: {} mm² bleiben stehen", e.rest);
+    }
+}
