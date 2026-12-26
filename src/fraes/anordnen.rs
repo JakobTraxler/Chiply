@@ -1,5 +1,6 @@
 //! Konturen verschieben, drehen, spiegeln, skalieren, vervielfältigen, verbinden, gruppieren.
 
+use crate::fraes::cam;
 use crate::fraes::geom::*;
 use crate::fraes::model::*;
 use std::collections::BTreeSet;
@@ -56,6 +57,15 @@ pub fn bbox_of(p: &Project, ids: &BTreeSet<usize>) -> BBox {
 
 /// gewählte Konturen verändern
 pub fn anwenden(p: &mut Project, ids: &BTreeSet<usize>, a: Abb) {
+    // von Hand gesetzte Haltestege wandern mit ihrer Kontur
+    for k in 0..p.ops.len() {
+        for m in 0..p.ops[k].tab_at.len() {
+            let q = p.ops[k].tab_at[m];
+            if ids.iter().any(|i| p.ops[k].contours.contains(i) && p.contours.get(*i).map_or(false, |c| cam::auf_kontur(c, q))) {
+                p.ops[k].tab_at[m] = a.p(q);
+            }
+        }
+    }
     for &i in ids {
         if let Some(c) = p.contours.get_mut(i) {
             *c = a.contour(c);
@@ -102,7 +112,12 @@ pub fn gruppe_von(p: &Project, i: usize) -> Vec<usize> {
 /// Kopien anlegen; Bearbeitungen der Vorlage gelten auch für die Kopien. Liefert die neuen Konturen.
 pub fn kopieren(p: &mut Project, ids: &BTreeSet<usize>, lagen: &[Abb]) -> BTreeSet<usize> {
     let mut neu = BTreeSet::new();
+    // Haltestege von Hand, die zur Vorlage gehören
+    let stege: Vec<Vec<P>> = p.ops.iter().map(|o| o.tab_at.iter().copied().filter(|q| ids.iter().any(|i| o.contours.contains(i) && p.contours.get(*i).map_or(false, |c| cam::auf_kontur(c, *q)))).collect()).collect();
     for a in lagen {
+        for (o, s) in p.ops.iter_mut().zip(&stege) {
+            o.tab_at.extend(s.iter().map(|q| a.p(*q)));
+        }
         let mut map: Vec<(usize, usize)> = Vec::new();
         let mut groups: Vec<(u32, u32)> = Vec::new();
         for &i in ids {
@@ -140,6 +155,74 @@ pub fn kopieren(p: &mut Project, ids: &BTreeSet<usize>, lagen: &[Abb]) -> BTreeS
 
 pub fn next_group(p: &Project) -> u32 {
     p.contours.iter().map(|c| c.group).chain(p.texts.iter().map(|t| t.group)).max().unwrap_or(0) + 1
+}
+
+/// Bearbeitungen eines Teils auf alle gleichen Teile übertragen (auch gedreht oder gespiegelt liegende).
+/// Gibt zurück, auf wie viele Teile und Konturen.
+pub fn uebertragen(p: &mut Project, vorlage: &BTreeSet<usize>, teile: &[BTreeSet<usize>]) -> (usize, usize) {
+    // Merkmal einer Kontur, das Drehen und Spiegeln nicht ändert: Fläche, Umfang, Abstand zur Mitte des Umrisses
+    let merkmal = |p: &Project, t: &BTreeSet<usize>| -> Vec<(usize, [f64; 3])> {
+        let gross = t.iter().copied().max_by(|a, b| area(&p.contours[*a].pts).abs().total_cmp(&area(&p.contours[*b].pts).abs()));
+        let m = gross.map_or(P::new(0.0, 0.0), |i| schwerpunkt(&p.contours[i].pts));
+        t.iter().map(|&i| (i, [area(&p.contours[i].pts).abs().sqrt(), perimeter(&p.contours[i].pts, p.contours[i].closed), schwerpunkt(&p.contours[i].pts).dist(m)])).collect()
+    };
+    let v = merkmal(p, vorlage);
+    let gleich = |a: &[f64; 3], b: &[f64; 3]| (a[0] - b[0]).abs() < 0.03 && (a[1] - b[1]).abs() < 0.03 + 0.001 * a[1] && (a[2] - b[2]).abs() < 0.05;
+    let (mut n, mut m) = (0, 0);
+    for t in teile.iter().filter(|t| t.len() == vorlage.len() && t.is_disjoint(vorlage)) {
+        let w = merkmal(p, t);
+        let mut frei = w.clone();
+        // jede Kontur der Vorlage braucht genau ein Gegenstück
+        let paare: Option<Vec<(usize, usize)>> = v.iter().map(|(i, a)| frei.iter().position(|(_, b)| gleich(a, b)).map(|k| (*i, frei.swap_remove(k).0))).collect();
+        let Some(paare) = paare else { continue };
+        n += 1;
+        for o in p.ops.iter_mut() {
+            for (alt, neu) in &paare {
+                if o.contours.contains(alt) && !o.contours.contains(neu) {
+                    o.contours.push(*neu);
+                    m += 1;
+                }
+                if o.islands.contains(alt) && !o.islands.contains(neu) {
+                    o.islands.push(*neu);
+                }
+            }
+        }
+    }
+    (n, m)
+}
+
+/// Schwerpunkt der Linie
+fn schwerpunkt(l: &[P]) -> P {
+    let (mut s, mut u) = (P::new(0.0, 0.0), 0.0);
+    for k in 0..l.len() {
+        let (a, b) = (l[k], l[(k + 1) % l.len()]);
+        let d = a.dist(b);
+        s = s.add(a.add(b).mul(d / 2.0));
+        u += d;
+    }
+    if u > 1e-12 { s.mul(1.0 / u) } else { l.first().copied().unwrap_or(P::new(0.0, 0.0)) }
+}
+
+/// Weitere Zeichnung rechts neben alles Vorhandene (auch das Rohteil) setzen, unten bündig; gibt die neuen Konturen zurück
+pub fn dazu(p: &mut Project, neu: Vec<Contour>) -> BTreeSet<usize> {
+    let mut da = bbox_of(p, &(0..p.contours.len()).collect());
+    if let Some(s) = &p.stock {
+        let b = s.bbox();
+        da.add(b.min);
+        da.add(b.max);
+    }
+    let mut b = BBox::empty();
+    for c in &neu {
+        let k = c.bbox();
+        b.add(k.min);
+        b.add(k.max);
+    }
+    let v = if da.is_valid() && b.is_valid() { P::new(da.max.x + 10.0 - b.min.x, da.min.y - b.min.y) } else { P::new(0.0, 0.0) };
+    let a = Abb::schieben(v);
+    let n = p.contours.len();
+    p.contours.extend(neu.iter().map(|c| a.contour(c)));
+    analyze_nesting(&mut p.contours);
+    (n..p.contours.len()).collect()
 }
 
 /// Konturen löschen; Bearbeitungen und Indizes werden angepasst

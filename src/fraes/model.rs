@@ -640,6 +640,9 @@ pub struct Operation {
     pub tab_count: u32,
     pub tab_width: f64,
     pub tab_height: f64,
+    /// Haltestege von Hand: Punkte auf den Konturen. Konturen ohne eigene Punkte bekommen sie gleichmäßig verteilt.
+    #[serde(default)]
+    pub tab_at: Vec<P>,
     /// Bahnüberlappung Tasche in % vom Durchmesser
     pub stepover_pct: f64,
     /// Bohren: Zustellung je Hub (0 = durchbohren)
@@ -891,6 +894,7 @@ impl Operation {
             tab_count: 4,
             tab_width: 4.0,
             tab_height: 1.0,
+            tab_at: Vec::new(),
             stepover_pct: 45.0,
             peck: 0.0,
             dwell: 0.0,

@@ -30,14 +30,21 @@ pub enum Akt {
     Alles,
     Einpassen,
     Rohteil,
+    /// Bearbeitungen auf alle gleichen Teile übertragen
+    Uebertragen,
+    StegWeg(usize),
+    StegDa,
+    StegeAuto,
 }
 
 pub struct PlattenFenster {
     pub offen: bool,
     /// zuletzt gewählt: auffüllen statt ausrichten
     fuellen: bool,
-    /// vom Benutzer geändert, sonst passend zum Fräser
-    abstand: Option<f64>,
+    /// Durchmesser des Fräsers, der die Teile ausschneidet (None = aus den Bearbeitungen)
+    fraeser: Option<f64>,
+    /// so viel bleibt zwischen den Teilen zusätzlich stehen
+    steg: f64,
     rand: f64,
     dreh: Dreh,
     hoechstens: usize,
@@ -47,7 +54,7 @@ pub struct PlattenFenster {
 
 impl Default for PlattenFenster {
     fn default() -> Self {
-        PlattenFenster { offen: false, fuellen: true, abstand: None, rand: 5.0, dreh: Dreh::Frei, hoechstens: 0, lauf: None, text: None }
+        PlattenFenster { offen: false, fuellen: true, fraeser: None, steg: 1.0, rand: 5.0, dreh: Dreh::Frei, hoechstens: 0, lauf: None, text: None }
     }
 }
 
@@ -64,6 +71,12 @@ impl App {
                 ui.close();
             }
         };
+        if let Some(k) = self.mu.menu_steg {
+            ui.label(RichText::new("Haltesteg").size(12.0).color(theme::accent()));
+            e(ui, "Haltesteg entfernen", "", Akt::StegWeg(k), true);
+            e(ui, "Stege wieder gleichmäßig verteilen", "", Akt::StegeAuto, self.sel_op.and_then(|i| self.project.ops.get(i)).map_or(false, |o| !o.tab_at.is_empty()));
+            return act;
+        }
         if da {
             let t = if n == 1 { self.project.contours.get(*self.sel.iter().next().unwrap()).map(|c| c.describe()).unwrap_or_default() } else { format!("{} Konturen gewählt", n) };
             ui.label(RichText::new(t).size(12.0).color(theme::accent()));
@@ -120,6 +133,13 @@ impl App {
                     }
                 }
             });
+            let o = self.sel_op.and_then(|i| self.project.ops.get(i));
+            if o.map_or(false, |o| o.tabs && matches!(o.kind, OpKind::KonturAussen | OpKind::KonturInnen)) {
+                e(ui, "Haltesteg hier setzen", "", Akt::StegDa, self.mu.menu_pos.is_some());
+                e(ui, "Stege gleichmäßig verteilen", "", Akt::StegeAuto, o.map_or(false, |o| !o.tab_at.is_empty()));
+            }
+            let mit = self.project.ops.iter().any(|o| o.contours.iter().any(|c| self.sel.contains(c)));
+            e(ui, "Bearbeitungen auf gleiche Teile übertragen", "", Akt::Uebertragen, mit);
             e(ui, "Als DXF exportieren …", "", Akt::Dxf, true);
         } else {
             hinw.push(("Alles wählen", Akt::Alles, "Strg+A", !self.project.contours.is_empty()));
@@ -202,6 +222,41 @@ impl App {
                     };
                 }
             }
+            Akt::Uebertragen => {
+                let v: BTreeSet<usize> = platte::teile(&self.project, &self.sel).into_iter().next().unwrap_or_default();
+                let alle: BTreeSet<usize> = (0..self.project.contours.len()).collect();
+                let teile = platte::teile(&self.project, &alle);
+                let (n, m) = anordnen::uebertragen(&mut self.project, &v, &teile);
+                self.status = if n == 0 { "Kein zweites Teil mit derselben Form gefunden".into() } else { format!("Bearbeitungen auf {} gleiche {} übertragen ({} Konturen)", n, if n == 1 { "Teil" } else { "Teile" }, m) };
+            }
+            Akt::StegWeg(k) => {
+                if let Some((oi, _, n)) = self.steg_fest(k) {
+                    let o = &mut self.project.ops[oi];
+                    o.tab_at.remove(n);
+                    if o.tab_at.is_empty() {
+                        o.tabs = false;
+                        self.status = "Letzter Haltesteg entfernt – Haltestege sind für diese Bearbeitung aus".into();
+                    }
+                }
+            }
+            Akt::StegDa => {
+                if let (Some(oi), Some(w)) = (self.sel_op, self.mu.menu_pos) {
+                    let ci = self.project.ops[oi].contours.iter().copied().filter(|c| *c < self.project.contours.len()).min_by(|a, b| cam::naechster(&self.project.contours[*a], w).dist(w).total_cmp(&cam::naechster(&self.project.contours[*b], w).dist(w)));
+                    if let Some(ci) = ci {
+                        // die vorhandenen bleiben, wo sie sind
+                        if let Some(k) = self.prog.as_ref().and_then(|p| p.stege.iter().position(|s| s.op == oi && s.contour == ci)) {
+                            self.steg_fest(k);
+                        }
+                        let q = cam::naechster(&self.project.contours[ci], w);
+                        self.project.ops[oi].tab_at.push(q);
+                    }
+                }
+            }
+            Akt::StegeAuto => {
+                if let Some(o) = self.sel_op.and_then(|i| self.project.ops.get_mut(i)) {
+                    o.tab_at.clear();
+                }
+            }
             Akt::Anordnen => self.mu.arrange = true,
             Akt::Alles => self.sel = (0..self.project.contours.len()).collect(),
             Akt::Einpassen => self.view.fitted = false,
@@ -223,9 +278,15 @@ impl App {
     }
 
     /// Abstand passend zum Fräser, der die gewählten Teile ausschneidet
-    fn platten_abstand(&self) -> f64 {
+    /// Fräser der Außenkontur, sonst der größte Schaftfräser im Projekt bis Ø12
+    fn platten_fraeser(&self) -> f64 {
         let d = self.project.ops.iter().filter(|o| o.enabled && o.kind == OpKind::KonturAussen && o.contours.iter().any(|c| self.sel.contains(c))).filter_map(|o| self.project.tool(o.tool_id)).map(|t| t.diameter).fold(0.0, f64::max);
-        if d > 0.0 { (d + 1.0).ceil() } else { 7.0 }
+        if d > 0.0 {
+            return d;
+        }
+        let t: Vec<&Tool> = self.project.tools.iter().filter(|t| t.kind == ToolKind::Schaftfraeser).collect();
+        // sonst der gewählte Fräser, sonst der größte (Abstand lieber zu groß als zu klein)
+        t.iter().find(|t| Some(t.id) == self.mu.act_tool).map(|t| t.diameter).unwrap_or_else(|| t.iter().map(|t| t.diameter).filter(|d| *d <= 12.0).fold(0.0, f64::max)).max(0.1)
     }
 
     pub(super) fn platte_start(&mut self, fuellen: bool) {
@@ -246,12 +307,12 @@ impl App {
             rohteil: s,
             teile: teile.iter().map(|t| platte::umriss(&self.project, t)).collect(),
             fest,
-            abstand: self.mu.platte.abstand.unwrap_or_else(|| self.platten_abstand()),
+            abstand: self.mu.platte.fraeser.unwrap_or_else(|| self.platten_fraeser()) + self.mu.platte.steg,
             rand: self.mu.platte.rand,
             dreh: self.mu.platte.dreh,
             fuellen,
             hoechstens: self.mu.platte.hoechstens,
-            zeit: 5.0,
+            zeit: if fuellen { 5.0 } else { 7.0 },
         };
         let (tx, rx) = channel();
         std::thread::spawn(move || {
@@ -312,7 +373,12 @@ impl App {
         let mut offen = true;
         let mut start = None;
         let mut zeichnen = false;
-        let auto = self.platten_abstand();
+        let auto = self.platten_fraeser();
+        let fraeser: Vec<(String, f64)> = self.project.tools.iter().filter(|t| t.kind == ToolKind::Schaftfraeser).map(|t| (format!("T{} · Ø{} · {}", t.id, komma(t.diameter, 2), t.name), t.diameter)).collect();
+        // was schon an Bearbeitungen an den gewählten Teilen hängt
+        let bearb: Vec<&Operation> = self.project.ops.iter().filter(|o| o.contours.iter().any(|c| self.sel.contains(c))).collect();
+        let n_bearb = bearb.len();
+        let d_bearb = bearb.iter().filter(|o| o.enabled && o.kind == OpKind::KonturAussen).filter_map(|o| self.project.tool(o.tool_id)).map(|t| t.diameter).fold(0.0, f64::max);
         let teile = platte::teile(&self.project, &self.sel).len();
         let roh = self.project.stock.clone();
         egui::Window::new("Auf der Platte verteilen").id(Id::new("mill_platte")).open(&mut offen).collapsible(false).resizable(false).default_pos(rect.left_top() + Vec2::new(200.0, 60.0)).show(ctx, |ui| {
@@ -330,11 +396,26 @@ impl App {
             }
             ui.add_space(4.0);
             egui::Grid::new("plg").num_columns(2).spacing([14.0, 8.0]).show(ui, |ui| {
-                ui.label("Abstand zwischen den Teilen");
-                let mut v = f.abstand.unwrap_or(auto);
-                if ui.add(dvk(&mut v).speed(0.1).range(0.0..=200.0).max_decimals(2).suffix(" mm")).on_hover_text("Mindestens der Durchmesser des Fräsers, der die Teile ausschneidet. Vorgabe: Fräser-Ø + 1 mm.").changed() {
-                    f.abstand = Some(v);
-                }
+                ui.label("Fräser zum Ausschneiden");
+                ui.horizontal(|ui| {
+                    let mut v = f.fraeser.unwrap_or(auto);
+                    if ui.add(dvk(&mut v).speed(0.1).range(0.0..=100.0).max_decimals(2).prefix("Ø ").suffix(" mm")).on_hover_text("Zwischen zwei Teilen muss dieser Fräser durchpassen. Teile, die in ein anderes hineinragen, kommen nur dort hin, wo er rundherum Platz hat.").changed() {
+                        f.fraeser = Some(v);
+                    }
+                    egui::ComboBox::from_id_salt("plfr").selected_text("aus Liste").width(86.0).show_ui(ui, |ui| {
+                        for (n, d) in &fraeser {
+                            if ui.selectable_label((v - d).abs() < 1e-6, n).clicked() {
+                                f.fraeser = Some(*d);
+                            }
+                        }
+                    });
+                });
+                ui.end_row();
+                ui.label("Steg zwischen den Teilen");
+                ui.horizontal(|ui| {
+                    ui.add(dvk(&mut f.steg).speed(0.05).range(0.0..=100.0).max_decimals(2).suffix(" mm")).on_hover_text("So viel Material bleibt zwischen zwei Fräsbahnen stehen. 0 = beide Teile teilen sich eine Bahn.");
+                    ui.label(RichText::new(format!("Abstand {} mm", komma(f.fraeser.unwrap_or(auto) + f.steg, 2))).size(12.0).color(MUTED));
+                });
                 ui.end_row();
                 ui.label("Rand frei lassen");
                 ui.add(dvk(&mut f.rand).speed(0.1).range(0.0..=500.0).max_decimals(2).suffix(" mm")).on_hover_text("Platz am Rand für Spannpratzen und den Fräser");
@@ -350,7 +431,19 @@ impl App {
                 ui.add(egui::DragValue::new(&mut f.hoechstens).speed(0.1).range(0..=5000).custom_formatter(|v, _| if v < 0.5 { "so viele wie möglich".into() } else { format!("{} Stück", v) }));
                 ui.end_row();
             });
-            ui.add_space(6.0);
+            ui.add_space(4.0);
+            if d_bearb > f.fraeser.unwrap_or(auto) + 1e-6 {
+                ui.label(RichText::new(format!("Achtung: Die Außenkontur ist mit Ø{} angelegt, der Abstand ist für Ø{} gerechnet.", komma(d_bearb, 2), komma(f.fraeser.unwrap_or(auto), 2))).size(12.5).color(Color32::from_rgb(240, 200, 80)));
+            }
+            if teile > 0 {
+                let t = match n_bearb {
+                    0 => "Noch keine Bearbeitungen. Tipp: Lege sie zuerst an einem Teil an, dann bekommt sie jede Kopie mit.".to_string(),
+                    1 => "1 Bearbeitung wird auf jede Kopie übernommen.".to_string(),
+                    n => format!("{n} Bearbeitungen werden auf jede Kopie übernommen."),
+                };
+                ui.label(RichText::new(t).size(12.5).color(if n_bearb == 0 { MUTED } else { theme::accent() }));
+            }
+            ui.add_space(4.0);
             let laeuft = f.lauf.is_some();
             ui.horizontal(|ui| {
                 let ok = !laeuft && teile > 0 && roh.is_some();

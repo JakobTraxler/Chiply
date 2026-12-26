@@ -20,6 +20,12 @@ use std::time::{Duration, Instant};
 mod ui;
 #[path = "menue.rs"]
 mod menue;
+#[path = "laden.rs"]
+mod laden;
+#[path = "autozeichnung.rs"]
+mod autozeichnung;
+#[path = "blaetter.rs"]
+mod blaetter;
 
 #[derive(PartialEq, Clone, Copy)]
 enum Mode {
@@ -167,6 +173,7 @@ struct ProgCache {
     warnings: Vec<String>,
     errors: Vec<String>,
     bbox: BBox,
+    stege: Vec<cam::Steg>,
     bahn: super::bahn::Bahn,
 }
 
@@ -203,6 +210,12 @@ pub struct App {
     teil3d: Option<Box<super::teil3d::Teil3d>>,
     /// 3D-Teil, aus dem die jetzige Zeichnung stammt (für „G-Code automatisch“)
     modell: Option<Box<super::teil3d::Teil3d>>,
+    lade: laden::Laden,
+    /// Automatik aus der Zeichnung: Fenster und zuletzt benutzte Tiefen
+    auto_zeichnung: Option<autozeichnung::AutoZ>,
+    auto_merk: std::collections::HashMap<String, (super::auto::Boden, f64)>,
+    /// Tabs: die nicht sichtbaren Projekte, das sichtbare liegt in den Feldern hier
+    blaetter: blaetter::Blaetter,
     /// Bericht nach „G-Code automatisch“
     auto_bericht: Option<(String, Vec<String>)>,
     auto_req: bool,
@@ -346,6 +359,10 @@ impl App {
             sim: None,
             teil3d: None,
             modell: None,
+            lade: Default::default(),
+            auto_zeichnung: None,
+            auto_merk: Default::default(),
+            blaetter: Default::default(),
             auto_bericht: None,
             auto_req: false,
             preview_hm: None,
@@ -434,6 +451,9 @@ impl App {
                     "zero" => app.zero_open = true,
                     "adv" => app.mu.adv = true,
                     "text" => app.new_text(),
+                    "autoz" => app.auto_zeichnung_auf(),
+                    x if x.starts_with("laden=") => app.laden(x[6..].split(';').map(PathBuf::from).collect(), None),
+                    x if x.starts_with("wahl=") => app.sel_op = x[5..].parse().ok(),
                     "menue" => {
                         app.sel = (0..app.project.contours.len()).collect();
                         app.mu.platte.offen = true;
@@ -496,27 +516,6 @@ impl App {
 
     // ------------------------------------------------------------------ Daten
 
-    fn load_dxf(&mut self, path: PathBuf) {
-        match std::fs::read(&path) {
-            Ok(bytes) => {
-                let text = String::from_utf8_lossy(&bytes);
-                let svg = path.extension().map_or(false, |e| e.eq_ignore_ascii_case("svg"));
-                let res = if svg { crate::fraes::svg::parse_svg(&text, 0.004) } else { dxf::parse_dxf(&text, 0.002).map(|r| (r, Vec::new())) };
-                match res {
-                    Ok((raw, hints)) => {
-                        self.last_dir = path.parent().map(|p| p.to_path_buf());
-                        self.set_drawing(raw, &path);
-                        for h in hints {
-                            self.status += &format!(" · {}", h);
-                        }
-                    }
-                    Err(e) => self.status = format!("Fehler: {}", e),
-                }
-            }
-            Err(e) => self.status = format!("Datei nicht lesbar: {}", e),
-        }
-    }
-
     /// Neue Zeichnung: Konturen ersetzen, Bearbeitungen zurücksetzen
     fn set_drawing(&mut self, raw: Vec<dxf::RawPath>, path: &std::path::Path) {
         let cs = build_contours(raw, self.project.settings.join_tol);
@@ -554,11 +553,15 @@ impl App {
         let Some(t) = self.teil3d.as_mut() else { return };
         match t.zeigen(ctx) {
             Ergebnis::Offen => {}
-            Ergebnis::Zu => self.teil3d = None,
+            Ergebnis::Zu => {
+                self.teil3d = None;
+                self.laden_weiter();
+            }
             Ergebnis::Anderes => {
                 if let Some(p) = self.teil_waehlen() {
                     self.modell = None;
-                    self.auto_oeffnen(p);
+                    self.teil3d = None;
+                    self.auto_datei(p);
                 }
             }
             Ergebnis::Fertig(e, roh) => {
@@ -597,11 +600,13 @@ impl App {
                 let teil = self.teil3d.take();
                 match dxf::parse_dxf(&d, 0.002) {
                     Ok(raw) => {
-                        self.set_drawing(raw, &p);
-                        self.modell = teil;
-                        self.mode = Mode::Cam;
-                        self.sim_on = false;
+                        let allein = !self.lade.dazu;
+                        self.aufnehmen(raw, &p);
+                        if allein {
+                            self.modell = teil;
+                        }
                         self.view.d3 = false;
+                        self.laden_weiter();
                     }
                     Err(e) => self.status = format!("Fehler: {}", e),
                 }
@@ -610,11 +615,23 @@ impl App {
     }
 
     fn teil_waehlen(&self) -> Option<PathBuf> {
-        let mut d = rfd::FileDialog::new().set_title("3D-Teil für den automatischen G-Code wählen").add_filter("3D-Teil (STEP, STL)", &["step", "stp", "stl", "STEP", "STP", "STL"]);
+        let mut d = rfd::FileDialog::new().set_title("3D-Teil oder Zeichnung für den automatischen G-Code wählen").add_filter("3D-Teil oder Zeichnung", &["step", "stp", "stl", "dxf", "svg", "STEP", "STP", "STL", "DXF", "SVG"]);
         if let Some(dir) = &self.last_dir {
             d = d.set_directory(dir);
         }
         d.pick_file()
+    }
+
+    /// Datei für die Automatik: 3D-Teil ins 3D-Fenster, Zeichnung laden und nach den Tiefen fragen
+    fn auto_datei(&mut self, p: PathBuf) {
+        if p.extension().map_or(false, |e| e.eq_ignore_ascii_case("dxf") || e.eq_ignore_ascii_case("svg")) {
+            self.laden(vec![p], Some(false));
+            if self.project.contours.iter().any(|c| c.closed) {
+                self.auto_zeichnung_auf();
+            }
+        } else {
+            self.auto_oeffnen(p);
+        }
     }
 
     fn auto_oeffnen(&mut self, p: PathBuf) {
@@ -630,14 +647,16 @@ impl App {
         if let Some(mut t) = self.modell.take() {
             t.auto_modus(self.project.stock.clone(), self.project.tools.clone(), self.project.settings.clone(), !self.project.ops.is_empty());
             self.teil3d = Some(t);
+        } else if self.project.contours.iter().any(|c| c.closed) {
+            self.auto_zeichnung_auf();
         } else if let Some(p) = self.teil_waehlen() {
-            self.auto_oeffnen(p);
+            self.auto_datei(p);
         }
     }
 
     fn auto_bericht_fenster(&mut self, ctx: &egui::Context) {
         let Some((kopf, hin)) = &self.auto_bericht else { return };
-        let (sim, zu) = crate::uikit::auto_bericht(ctx, "auto_bericht", kopf, "Das Programm wurde simuliert und mit dem 3D-Teil verglichen.", hin, "Spannpratzen und Schraubstock kennt Chiply nicht. Vor dem Start immer die Simulation ansehen.");
+        let (sim, zu) = crate::uikit::auto_bericht(ctx, "auto_bericht", kopf, "Das Programm wurde simuliert und mit den Vorgaben verglichen.", hin, "Spannpratzen und Schraubstock kennt Chiply nicht. Vor dem Start immer die Simulation ansehen.");
         if sim {
             self.refresh_program();
             self.build_sim();
@@ -648,13 +667,14 @@ impl App {
         }
     }
 
-    fn open_dxf_dialog(&mut self) {
+    /// `dazu`: None = nachfragen, wenn schon etwas da ist
+    fn open_dxf_dialog(&mut self, dazu: Option<bool>) {
         let mut d = rfd::FileDialog::new().add_filter("Zeichnung oder 3D-Teil", &["dxf", "svg", "step", "stp", "stl", "DXF", "SVG", "STEP", "STP", "STL"]).add_filter("Zeichnung (DXF, SVG)", &["dxf", "svg", "DXF", "SVG"]).add_filter("3D-Teil (STEP, STL)", &["step", "stp", "stl", "STEP", "STP", "STL"]);
         if let Some(dir) = &self.last_dir {
             d = d.set_directory(dir);
         }
-        if let Some(p) = d.pick_file() {
-            self.open_path(p);
+        if let Some(p) = d.set_title("Zeichnungen oder 3D-Teile laden (mehrere mit Strg oder Umschalt)").pick_files() {
+            self.laden(p, dazu);
         }
     }
 
@@ -681,8 +701,7 @@ impl App {
     pub fn open_path(&mut self, p: PathBuf) {
         let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
         match ext.as_str() {
-            "dxf" | "svg" => self.load_dxf(p),
-            "step" | "stp" | "stl" => self.open_3d(p),
+            "dxf" | "svg" | "step" | "stp" | "stl" => self.laden(vec![p], Some(false)),
             "fcam" => self.load_project(p),
             "nc" | "gcode" | "ngc" | "tap" | "txt" => {
                 if let Ok(s) = std::fs::read_to_string(&p) {
@@ -749,6 +768,7 @@ impl App {
             segs: std::sync::Arc::new(timed),
             total,
             moves: prog.moves,
+            stege: prog.stege,
             time_min: t + rapid_time,
             warnings,
             errors: prog.errors,
@@ -1011,7 +1031,15 @@ impl App {
         let fein = self.project.ops.iter().enumerate().any(|(i, o)| o.enabled && self.ist_gravur(i));
         let res = |b: &BBox| {
             let span = (b.max.x - b.min.x).max(b.max.y - b.min.y);
-            if fein { self.mesh_res.max((span / 0.05).min(1500.0)) } else { self.mesh_res }
+            let r = if fein { self.mesh_res.max((span / 0.05).min(1500.0)) } else { self.mesh_res };
+            // große Platte, kleiner Fräser: mindestens rund acht Zellen über den Fräser, solange der Speicher reicht
+            let d = self.project.ops.iter().filter(|o| o.enabled).filter_map(|o| self.project.tool(o.tool_id)).map(|t| t.diameter).fold(f64::INFINITY, f64::min);
+            if !d.is_finite() {
+                return r;
+            }
+            let flaeche = (b.max.x - b.min.x) * (b.max.y - b.min.y);
+            let zelle = (d / 8.0).max((flaeche / 9.0e6 * (600.0 / self.mesh_res).clamp(0.5, 4.0)).sqrt()).max(span / 4000.0);
+            r.max(span / zelle)
         };
         let Some(s) = &self.project.stock else { return Some(cam::HeightMap::with_res(bb, top, deep, res(&bb))) };
         let bottom = if s.z > 0.0 { -s.z } else { deep };
@@ -1590,8 +1618,14 @@ impl App {
     }
 
     /// Rechtsklick: worauf bezieht sich das Menü? Angeklicktes wird gewählt, eine passende Auswahl bleibt.
-    fn rechtsklick(&mut self, w: P) {
+    fn rechtsklick(&mut self, w: P, steg: Option<usize>) {
         self.mu.menu_pos = Some(w);
+        self.mu.menu_steg = steg;
+        if let Some(s) = steg.and_then(|k| self.prog.as_ref()?.stege.get(k).copied()) {
+            self.sel = [s.contour].into();
+            self.sel_op = Some(s.op);
+            return;
+        }
         self.mu.ziel_kontur = true;
         let b = anordnen::bbox_of(&self.project, &self.sel);
         let t = 6.0 / self.view.s;
@@ -1611,6 +1645,64 @@ impl App {
         }
     }
 
+    /// Haltesteg unter der Maus (Nummer in der Liste des Programms); die gewählte Bearbeitung geht vor
+    fn steg_bei(&self, rect: Rect, q: Pos2) -> Option<usize> {
+        if self.view.d3 {
+            return None;
+        }
+        let l = &self.prog.as_ref()?.stege;
+        l.iter().enumerate().map(|(i, s)| (i, self.view.to_screen(rect, s.q.x, s.q.y, 0.0).distance(q), self.sel_op == Some(s.op))).filter(|x| x.1 < 11.0).min_by(|a, b| b.2.cmp(&a.2).then(a.1.total_cmp(&b.1))).map(|x| x.0)
+    }
+
+    /// automatisch verteilte Stege dieser Kontur festschreiben; gibt (Bearbeitung, Kontur, Nummer des Punkts) zurück
+    fn steg_fest(&mut self, k: usize) -> Option<(usize, usize, usize)> {
+        let l = &self.prog.as_ref()?.stege;
+        let s = *l.get(k)?;
+        let c = self.project.contours.get(s.contour)?;
+        let alle: Vec<P> = l.iter().filter(|x| x.op == s.op && x.contour == s.contour).map(|x| x.p).collect();
+        let o = self.project.ops.get_mut(s.op)?;
+        o.tab_at.retain(|q| !cam::auf_kontur(c, *q));
+        let n = o.tab_at.len();
+        let nr = alle.iter().position(|q| q.dist(s.p) < 1e-9)?;
+        o.tab_at.extend(alle);
+        Some((s.op, s.contour, n + nr))
+    }
+
+    /// Haltestege als gelbe Klötze quer über der Bahn
+    fn stege_zeichnen(&self, painter: &egui::Painter, rect: Rect, maus: Option<Pos2>) {
+        let Some(p) = &self.prog else { return };
+        let v = &self.view;
+        let nah = maus.and_then(|q| self.steg_bei(rect, q));
+        let gelb = Color32::from_rgb(255, 205, 40);
+        for (i, s) in p.stege.iter().enumerate() {
+            let Some(o) = self.project.ops.get(s.op) else { continue };
+            let m = v.to_screen(rect, s.q.x, s.q.y, if v.d3 { s.z } else { 0.0 });
+            if !rect.expand(10.0).contains(m) {
+                continue;
+            }
+            let r = self.project.tool(o.tool_id).map_or(1.5, |t| t.diameter / 2.0);
+            // Richtung quer zur Bahn: von der Kontur zur Bahnmitte
+            let quer = s.q.sub(s.p);
+            let quer = if quer.len() > 1e-6 { quer.norm() } else { P::new(1.0, 0.0) };
+            let laengs = P::new(-quer.y, quer.x);
+            let (a, b) = (r.max(4.0 / v.s), (o.tab_width / 2.0).max(3.0 / v.s));
+            let ecke = |x: f64, y: f64| {
+                let w = s.q.add(quer.mul(x)).add(laengs.mul(y));
+                v.to_screen(rect, w.x, w.y, if v.d3 { s.z } else { 0.0 })
+            };
+            let pts = vec![ecke(-a, -b), ecke(a, -b), ecke(a, b), ecke(-a, b)];
+            let gew = self.sel_op == Some(s.op);
+            let f = if self.sel_op.is_some() && !gew { 0.4 } else { 1.0 };
+            painter.add(Shape::convex_polygon(pts, gelb.gamma_multiply(f), Stroke::new(if gew || nah == Some(i) { 2.0f32 } else { 1.0f32 }, Color32::from_rgb(70, 45, 0).gamma_multiply(f))));
+            if nah == Some(i) || self.mu.steg.is_some() && gew {
+                painter.circle_stroke(m, 11.0, Stroke::new(2.0f32, gelb));
+            }
+        }
+        if nah.is_some() || self.mu.steg.is_some() {
+            painter.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+        }
+    }
+
     fn cam_canvas(&mut self, ui: &mut egui::Ui) {
         let (resp, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
         let rect = resp.rect;
@@ -1626,7 +1718,7 @@ impl App {
                 bb.add(s.bbox().max);
             }
             if bb.is_valid() {
-                let fr = if self.sim_on { rect } else { Self::free_rect(rect, bb) };
+                let fr = if self.sim_on { rect } else { Self::free_rect(if self.auto_zeichnung.is_some() { Rect::from_min_max(rect.min + Vec2::new(450.0, 0.0), rect.max) } else { rect }, bb) };
                 self.view.fit(bb, fr);
                 if !self.view.d3 {
                     let d = fr.center() - rect.center();
@@ -1662,9 +1754,23 @@ impl App {
                     let t = 6.0 / self.view.s;
                     self.mu.can_drag() && !self.sim_on && b.is_valid() && w.x > b.min.x - t && w.x < b.max.x + t && w.y > b.min.y - t && w.y < b.max.y + t
                 });
+                // Haltesteg angefasst? Dann bekommen die Stege dieser Kontur feste Plätze
+                self.mu.steg = press.filter(|_| !self.sim_on).and_then(|q| self.steg_bei(rect, q)).and_then(|k| self.steg_fest(k));
+                let grab = grab.filter(|_| self.mu.steg.is_none());
                 self.mu.grab = grab;
-                if grab.is_none() {
+                if grab.is_none() && self.mu.steg.is_none() {
                     self.box_start = press;
+                }
+            }
+            if let (Some((oi, ci, k)), Some(q)) = (self.mu.steg, resp.interact_pointer_pos()) {
+                let w = self.view.to_world(rect, q);
+                if let (Some(c), Some(o)) = (self.project.contours.get(ci), self.project.ops.get_mut(oi)) {
+                    if let Some(t) = o.tab_at.get_mut(k) {
+                        *t = cam::naechster(c, w);
+                    }
+                }
+                if resp.drag_stopped() {
+                    self.mu.steg = None;
                 }
             }
             if let (Some(g), Some(q)) = (self.mu.grab, resp.interact_pointer_pos()) {
@@ -1791,7 +1897,8 @@ impl App {
             if resp.secondary_clicked() {
                 if let Some(q) = resp.interact_pointer_pos() {
                     let w = self.view.to_world(rect, q);
-                    self.rechtsklick(w);
+                    let s = self.steg_bei(rect, q);
+                    self.rechtsklick(w, s);
                 }
             }
             let mut act = None;
@@ -1862,7 +1969,7 @@ impl App {
         if self.show_width && !v.d3 && !sim_active {
             if let Some(p) = &self.prog {
                 let o = v.to_screen(rect, 0.0, 0.0, 0.0);
-                p.bahn.paint(&painter, o, v.s as f32);
+                p.bahn.paint(&painter, o, v.s as f32, self.sel_op);
             }
         }
         self.draw_zero(&painter, rect, v);
@@ -1898,6 +2005,10 @@ impl App {
                 (1.3f32, Color32::from_rgb(150, 150, 150))
             };
             if !v.d3 || self.sel.contains(&i) || op_sel_contours.contains(&i) {
+                if !sim_active && op_sel_contours.contains(&i) {
+                    // heller Schein: gewählte Bearbeitung auf einen Blick finden
+                    painter.add(Shape::line(pts.clone(), Stroke::new(9.0f32, crate::theme::accent().gamma_multiply(0.55))));
+                }
                 painter.add(Shape::line(pts, Stroke::new(w, col)));
             }
         }
@@ -1924,9 +2035,17 @@ impl App {
             let ops = &self.project.ops;
             let st = |rapid: bool, op: Option<usize>| match rapid {
                 true => self.show_rapids.then(|| Strich::new(1.0, Color32::from_rgb(200, 80, 80), true)),
-                false => Some(Strich::new(1.2, op.and_then(|o| ops.get(o)).map_or(Color32::LIGHT_BLUE, |o| c32(o.kind.color())), false)),
+                false => {
+                    let c = op.and_then(|o| ops.get(o)).map_or(Color32::LIGHT_BLUE, |o| c32(o.kind.color()));
+                    let (w, f) = if self.sel_op.is_none() { (1.2, 1.0) } else if op == self.sel_op { (2.2, 1.0) } else { (1.0, 0.35) };
+                    Some(Strich::new(w, c.gamma_multiply(f), false))
+                }
             };
             painter.extend(p.flach.shapes(rect, v.to_screen(rect, p.flach.base.x, p.flach.base.y, 0.0), v.s, None, &st));
+        }
+        if !sim_active {
+            self.auto_tiefen_zeichnen(&painter, rect);
+            self.stege_zeichnen(&painter, rect, resp.hover_pos());
         }
         if let (Some(a), Some(b)) = (self.box_start, resp.interact_pointer_pos()) {
             if resp.dragged_by(egui::PointerButton::Primary) && !v.d3 {
@@ -1977,7 +2096,7 @@ impl App {
         }
         let cursor = resp.hover_pos().map(|pos| v.to_world(rect, pos));
         if self.project.contours.is_empty() {
-            painter.text(rect.center(), egui::Align2::CENTER_CENTER, "DXF, SVG, STEP oder STL hier hineinziehen\noder unten links „Laden“", egui::FontId::proportional(20.0), Color32::from_gray(120));
+            painter.text(rect.center(), egui::Align2::CENTER_CENTER, "DXF, SVG, STEP oder STL hier hineinziehen\noder links „Laden“", egui::FontId::proportional(20.0), Color32::from_gray(120));
         }
         let hint = if self.sim_on {
             ""
@@ -3326,12 +3445,8 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // Dateien per Drag & Drop
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
-        for p in dropped {
-            let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-            if matches!(ext.as_str(), "dxf" | "svg" | "fcam" | "step" | "stp" | "stl") {
-                self.mode = Mode::Cam;
-            }
-            self.open_path(p);
+        if !dropped.is_empty() {
+            self.laden(dropped, None);
         }
         // Tastatur
         if !ctx.wants_keyboard_input() && self.mode == Mode::Cam {
@@ -3377,7 +3492,11 @@ impl eframe::App for App {
                 ui.menu_button("Datei", |ui| {
                     if ui.button("Zeichnung oder 3D-Teil öffnen…").clicked() {
                         ui.close();
-                        self.open_dxf_dialog();
+                        self.open_dxf_dialog(None);
+                    }
+                    if ui.add_enabled(!self.project.contours.is_empty(), egui::Button::new("Datei dazuladen…")).on_hover_text("Eine oder mehrere Zeichnungen und 3D-Teile neben die vorhandene setzen").clicked() {
+                        ui.close();
+                        self.open_dxf_dialog(Some(true));
                     }
                     if ui.button("Projekt öffnen…").clicked() {
                         ui.close();
@@ -3456,11 +3575,17 @@ impl eframe::App for App {
                 }
                 if self.mode == Mode::Cam {
                     ui.separator();
-                    if ui.selectable_label(!self.view.d3, RichText::new("2D").strong()).on_hover_text("Draufsicht").clicked() {
+                    if crate::uikit::umschalter(ui, "2D", !self.view.d3).on_hover_text("Draufsicht").clicked() {
                         self.view.d3 = false;
                     }
-                    if ui.selectable_label(self.view.d3, RichText::new("3D").strong()).on_hover_text(format!("Werkstück und Fräsbahnen räumlich: {} (änderbar in Einstellungen › Bedienung)", crate::bedienung::hilfe())).clicked() {
+                    if crate::uikit::umschalter(ui, "3D", self.view.d3).on_hover_text(format!("Werkstück und Fräsbahnen räumlich: {} (änderbar in Einstellungen › Bedienung)", crate::bedienung::hilfe())).clicked() {
                         self.view.d3 = true;
+                    }
+                    if crate::uikit::tbtn(ui, crate::icons::Icon::Fit, "Einpassen", false, true).on_hover_text("Alles ins Bild holen (F)").clicked() {
+                        self.view.fitted = false;
+                    }
+                    if !self.view.d3 && !self.sim_on && crate::uikit::tbtn(ui, crate::icons::Icon::Width, "Fräsbreite", self.show_width, true).on_hover_text("Fläche zeigen, die der Fräser abträgt. Rot = bleibt in der Tasche stehen, weil der Fräser nicht hinkommt.").clicked() {
+                        self.show_width = !self.show_width;
                     }
                     if self.view.d3 {
                         ui.checkbox(&mut self.paths3d, "Bahnen").on_hover_text("Fräsbahnen über dem Werkstück zeigen");
@@ -3504,16 +3629,16 @@ impl eframe::App for App {
                         if ui.add_enabled(has, dark("CNC-Programm speichern")).on_hover_text("G-Code-Datei schreiben – für grblHAL oder das Estlcam-Steuerprogramm").clicked() {
                             self.export_gcode();
                         }
-                        if ui.add_enabled(has, dark("An Maschine")).on_hover_text("Programm in den eingebauten grblHAL-Sender laden (Reiter Steuerung)").clicked() {
+                        // schmales Fenster: gibt es auch unter „Steuerung“
+                        if ui.available_width() > 130.0 && ui.add_enabled(has, dark("An Maschine")).on_hover_text("Programm in den eingebauten grblHAL-Sender laden (Reiter Steuerung)").clicked() {
                             self.send_to_machine();
-                        }
-                        if ui.add(dark("G-Code automatisch")).on_hover_text("Aus einem 3D-Teil (STEP, STL) und den Maßen des Rohteils alle Bearbeitungen selbst anlegen: Tiefen aus dem Modell, Werkzeuge aus der Liste. Danach ist alles normal änderbar.").clicked() {
-                            self.auto_req = true;
                         }
                         ui.add_space(6.0);
                     }
                     let (txt, col) = if st.connected { (format!("● {} {}", st.port, st.state), Color32::from_rgb(90, 220, 120)) } else { ("○ nicht verbunden".to_string(), Color32::GRAY) };
-                    ui.label(RichText::new(txt).color(col));
+                    if ui.available_width() > 150.0 {
+                        ui.label(RichText::new(txt).color(col));
+                    }
                 });
             });
         });
@@ -3525,6 +3650,9 @@ impl eframe::App for App {
             ui.label(RichText::new(&self.status).small());
         });
 
+        if self.mode == Mode::Cam && !self.sim_on {
+            self.blaetter_leiste(ctx);
+        }
         match self.mode {
             Mode::Cam => {
                 if self.sim_on {
@@ -3557,6 +3685,7 @@ impl eframe::App for App {
         if std::mem::take(&mut self.auto_req) {
             self.auto_start();
         }
+        self.laden_frage(ctx);
         self.teil3d_fenster(ctx);
         self.auto_bericht_fenster(ctx);
         if self.zero_open {
@@ -3665,7 +3794,7 @@ impl eframe::App for App {
 }
 
 const HELP: &str = "ABLAUF\n\
-1. DXF oder SVG laden (unten links „Laden“ oder ins Fenster ziehen). Maßeinheit mm, Zeichnungsnullpunkt = Werkstücknullpunkt.\n\
+1. DXF oder SVG laden (links „Laden“ oder ins Fenster ziehen). Maßeinheit mm, Zeichnungsnullpunkt = Werkstücknullpunkt.\n\
 2. Oben rechts das Werkzeug wählen, links die Funktion (Außen, Innen, Tasche, Bohren …), unten rechts die Tiefe.\n\
 3. Konturen anklicken oder mit einem Rahmen aufziehen – alles gehört zur selben Bearbeitung. Rechts Werkzeug, Tiefe usw. einstellen.\n\
 4. Reihenfolge unten durch Ziehen festlegen oder „Laufweg optimieren“ drücken. „G-Code speichern“ oder „An Maschine“.\n\n\

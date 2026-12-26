@@ -1,0 +1,160 @@
+//! Tabs: mehrere Drehprojekte gleichzeitig offen.
+
+use super::*;
+use crate::uikit::{blatt_leiste, blatt_schliessen, BlattAkt};
+
+/// was zu einem Projekt gehört
+struct Blatt {
+    p: LProject,
+    setup: u8,
+    undo: Vec<String>,
+    redo: Vec<String>,
+    committed: String,
+    proj_path: Option<std::path::PathBuf>,
+    autosaved: String,
+}
+
+#[derive(Default)]
+pub struct Blaetter {
+    /// None = das sichtbare
+    alle: Vec<Option<Blatt>>,
+    aktiv: usize,
+    zu: Option<usize>,
+}
+
+fn name(p: &LProject) -> String {
+    if p.name.is_empty() { "Neues Projekt".into() } else { p.name.clone() }
+}
+
+impl App {
+    /// leeres Projekt mit denselben Werkzeugen, Werkstoff und Futter
+    fn blatt_leer(&self) -> Blatt {
+        let mut p = self.p.clone();
+        p.base = Profile::default();
+        p.sketch = None;
+        p.ops.clear();
+        p.ignored.clear();
+        p.name.clear();
+        p.flipped = false;
+        p.split = 0.0;
+        p.stickout = [0.0; 2];
+        p.stock.length = 0.0;
+        p.stock.bore = 0.0;
+        let s = serde_json::to_string(&p).unwrap_or_default();
+        Blatt { p, setup: 1, undo: Vec::new(), redo: Vec::new(), committed: s.clone(), proj_path: None, autosaved: s }
+    }
+
+    fn blatt_hinein(&mut self, b: Blatt) {
+        self.p = b.p;
+        self.setup = b.setup;
+        self.undo = b.undo;
+        self.redo = b.redo;
+        self.committed = b.committed;
+        self.proj_path = b.proj_path;
+        self.autosaved = b.autosaved;
+        self.sel_op = None;
+        self.dialog = None;
+        self.sel_face = None;
+        self.sel_faces.clear();
+        self.sim = None;
+        self.auto = None;
+        self.auto_bericht = None;
+        self.prev_key.clear();
+        self.mesh3 = None;
+        self.sim_mesh3 = None;
+        self.view.fitted = false;
+        self.cam3.fitted = false;
+        self.cu.pick_leer();
+        self.status.clear();
+    }
+
+    fn blatt_heraus(&mut self) -> Blatt {
+        // offene Projektdatei gleich sichern, sie wird sonst nur im sichtbaren Tab automatisch gespeichert
+        let jetzt = self.snapshot();
+        if let Some(pp) = self.proj_path.as_ref().filter(|_| jetzt != self.autosaved) {
+            if std::fs::write(pp, &jetzt).is_ok() {
+                self.autosaved = jetzt.clone();
+            }
+        }
+        if jetzt != self.committed {
+            self.undo.push(std::mem::take(&mut self.committed));
+            self.redo.clear();
+        }
+        Blatt { p: self.p.clone(), setup: self.setup, undo: std::mem::take(&mut self.undo), redo: std::mem::take(&mut self.redo), committed: jetzt, proj_path: self.proj_path.take(), autosaved: std::mem::take(&mut self.autosaved) }
+    }
+
+    fn blatt_wechsel(&mut self, i: usize) {
+        if i == self.blaetter.aktiv || i >= self.blaetter.alle.len() {
+            return;
+        }
+        let Some(neu) = self.blaetter.alle[i].take() else { return };
+        let tools = self.p.tools.clone();
+        let alt = self.blatt_heraus();
+        let a = self.blaetter.aktiv;
+        self.blaetter.alle[a] = Some(alt);
+        self.blaetter.aktiv = i;
+        self.blatt_hinein(neu);
+        // inzwischen angelegte Werkzeuge gibt es auch hier
+        for t in tools {
+            if !self.p.tools.iter().any(|x| x.id == t.id) {
+                self.p.tools.push(t);
+            }
+        }
+    }
+
+    fn blatt_neu(&mut self) {
+        if self.blaetter.alle.is_empty() {
+            self.blaetter.alle.push(None);
+        }
+        let b = self.blatt_leer();
+        self.blaetter.alle.push(Some(b));
+        self.blatt_wechsel(self.blaetter.alle.len() - 1);
+    }
+
+    fn blatt_zu(&mut self, i: usize) {
+        if self.blaetter.alle.len() < 2 {
+            let b = self.blatt_leer();
+            self.blatt_hinein(b);
+            return;
+        }
+        if i == self.blaetter.aktiv {
+            self.blatt_wechsel(if i > 0 { i - 1 } else { 1 });
+        }
+        self.blaetter.alle.remove(i);
+        if self.blaetter.aktiv > i {
+            self.blaetter.aktiv -= 1;
+        }
+    }
+
+    pub(super) fn blaetter_leiste(&mut self, ctx: &egui::Context) {
+        if self.blaetter.alle.is_empty() {
+            self.blaetter.alle.push(None);
+        }
+        let namen: Vec<String> = self.blaetter.alle.iter().map(|b| name(b.as_ref().map_or(&self.p, |b| &b.p))).collect();
+        match blatt_leiste(ctx, "blaetter_d", &namen, self.blaetter.aktiv) {
+            Some(BlattAkt::Wahl(i)) => self.blatt_wechsel(i),
+            Some(BlattAkt::Neu) => self.blatt_neu(),
+            Some(BlattAkt::Zu(i)) => {
+                let p = self.blaetter.alle[i].as_ref().map_or(&self.p, |b| &b.p);
+                if p.base.loops.is_empty() && p.sketch.is_none() {
+                    self.blatt_zu(i);
+                } else {
+                    self.blaetter.zu = Some(i);
+                }
+            }
+            None => {}
+        }
+        if let Some(i) = self.blaetter.zu {
+            match blatt_schliessen(ctx, "blatt_zu_d", namen.get(i).map_or("", |n| n)) {
+                Some(true) => {
+                    self.blaetter.zu = None;
+                    if i < self.blaetter.alle.len() {
+                        self.blatt_zu(i);
+                    }
+                }
+                Some(false) => self.blaetter.zu = None,
+                None => {}
+            }
+        }
+    }
+}

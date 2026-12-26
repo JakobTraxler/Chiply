@@ -158,10 +158,14 @@ enum SkPopup {
 
 #[path = "drehauto_ui.rs"]
 mod autoui;
+#[path = "drehblaetter.rs"]
+mod blaetter;
 
 pub struct App {
     auto: Option<autoui::AutoDreh>,
     auto_bericht: Option<(String, Vec<String>)>,
+    /// Tabs: die nicht sichtbaren Projekte
+    blaetter: blaetter::Blaetter,
     p: LProject,
     setup: u8,
     mode: Mode,
@@ -415,6 +419,7 @@ impl App {
             sim: None,
             auto: None,
             auto_bericht: None,
+            blaetter: Default::default(),
             undo: Vec::new(),
             redo: Vec::new(),
             committed: String::new(),
@@ -1860,8 +1865,8 @@ impl App {
                     }
                 } else if op.and_then(|i| self.p.ops.get(i)).and_then(|o| self.p.tool(o.tool_id)).map_or(true, |t| !round_nose(t)) {
                     let col = op.and_then(|i| self.p.ops.get(i)).map(|o| c32(o.kind.color())).unwrap_or(Color32::LIGHT_BLUE);
-                    let w = if op.is_some() && *op == self.sel_op { 2.4f32 } else { 1.2f32 };
-                    painter.line_segment([pa, pb], Stroke::new(w, col));
+                    let (w, f) = self.betont(*op);
+                    painter.line_segment([pa, pb], Stroke::new(w, col.gamma_multiply(f)));
                 }
             }
             if !pv.leftover.is_empty() {
@@ -1898,19 +1903,28 @@ impl App {
             }
             for (l, oi) in &pv.cuts {
                 let col = self.p.ops.get(*oi).map(|o| c32(o.kind.color())).unwrap_or(Color32::LIGHT_BLUE);
-                let w = if self.sel_op == Some(*oi) { 2.4f32 } else { 1.2f32 };
-                painter.add(Shape::line(l.iter().map(|q| self.view.sc(rect, *q)).collect(), Stroke::new(w, col)));
+                let (w, f) = self.betont(Some(*oi));
+                painter.add(Shape::line(l.iter().map(|q| self.view.sc(rect, *q)).collect(), Stroke::new(w, col.gamma_multiply(f))));
             }
         }
         self.draw_stech_marker(&painter, rect);
         self.draw_op_tool(&painter, rect);
         self.chuck_drag(ui, rect);
         if self.p.base.loops.is_empty() {
-            painter.text(rect.center(), egui::Align2::CENTER_CENTER, "Kein Teil – unten links STEP laden (oder Datei hineinziehen) oder Skizze zeichnen", egui::FontId::proportional(18.0), Color32::from_gray(130));
+            painter.text(rect.center(), egui::Align2::CENTER_CENTER, "Kein Teil – links STEP laden (oder Datei hineinziehen) oder Skizze zeichnen", egui::FontId::proportional(18.0), Color32::from_gray(130));
         }
     }
 
     // ------------------------------------------------------------- 3D
+
+    /// Strichstärke und Helligkeit der Bahnen: der gewählte Schritt sticht heraus, die anderen treten zurück
+    fn betont(&self, op: Option<usize>) -> (f32, f32) {
+        match self.sel_op.filter(|&i| self.p.ops.get(i).map_or(false, |o| o.setup == self.setup)) {
+            None => (1.2, 1.0),
+            s if s == op => (3.0, 1.0),
+            _ => (1.0, 0.35),
+        }
+    }
 
     /// Winkelbereich des Rotationskörpers (Halbschnitt: vordere Hälfte weg)
     fn rev_range(&self) -> (f64, f64) {
@@ -2183,8 +2197,8 @@ impl App {
                     }
                 } else {
                     let col = op.and_then(|i| self.p.ops.get(i)).map(|o| c32(o.kind.color())).unwrap_or(Color32::LIGHT_BLUE);
-                    let w = if op.is_some() && *op == self.sel_op { 2.2f32 } else { 1.1f32 };
-                    line(painter, rect, &self.cam3, rev_pt(a.x, a.y, th), rev_pt(b.x, b.y, th), Stroke::new(w, col));
+                    let (w, f) = self.betont(*op);
+                    line(painter, rect, &self.cam3, rev_pt(a.x, a.y, th), rev_pt(b.x, b.y, th), Stroke::new(w, col.gamma_multiply(f)));
                 }
             }
         }
@@ -6918,13 +6932,17 @@ impl eframe::App for App {
                 if crate::uikit::tbtn(ui, crate::icons::Icon::Control, "Steuerung", self.mode == Mode::Maschine, true).on_hover_text("grblHAL verbinden, ankratzen, Programm abfahren").clicked() {
                     self.mode = Mode::Maschine;
                 }
-                if self.mode != Mode::Maschine && !self.sk_mode && (self.d3 || self.mode == Mode::Sim) {
+                if self.mode != Mode::Maschine && !self.sk_mode {
                     ui.separator();
-                    if ui.selectable_label(!self.d3, RichText::new("2D").strong()).on_hover_text("Ansicht als Zeichnung (Schnitt)").clicked() {
+                    if crate::uikit::umschalter(ui, "2D", !self.d3).on_hover_text("Ansicht als Zeichnung (Schnitt)").clicked() {
                         self.d3 = false;
                     }
-                    if ui.selectable_label(self.d3, RichText::new("3D").strong()).on_hover_text(format!("Drehteil räumlich: {} (änderbar in Einstellungen › Bedienung)", crate::bedienung::hilfe())).clicked() && !self.d3 {
+                    if crate::uikit::umschalter(ui, "3D", self.d3).on_hover_text(format!("Drehteil räumlich: {} (änderbar in Einstellungen › Bedienung)", crate::bedienung::hilfe())).clicked() && !self.d3 {
                         self.d3 = true;
+                        self.cam3.fitted = false;
+                    }
+                    if crate::uikit::tbtn(ui, crate::icons::Icon::Fit, "Einpassen", false, true).on_hover_text("Alles ins Bild holen").clicked() {
+                        self.view.fitted = false;
                         self.cam3.fitted = false;
                     }
                     if self.d3 {
@@ -6950,9 +6968,6 @@ impl eframe::App for App {
                         if ui.add(b).on_hover_text("G-Code der gewählten Aufspannung speichern").clicked() {
                             self.export_gcode(self.setup);
                         }
-                        if ui.button("G-Code automatisch").on_hover_text("Aus dem Drehteil (STEP) und den Maßen des Rohteils alle Schritte selbst anlegen: Aufspannungen, Reihenfolge und Werkzeuge aus der Liste. Danach ist alles normal änderbar.").clicked() {
-                            self.auto_start();
-                        }
                         ui.add_space(6.0);
                         for su in [2u8, 1] {
                             let sel = self.setup == su;
@@ -6969,13 +6984,18 @@ impl eframe::App for App {
                         ui.add_space(6.0);
                     }
                     let (t, c) = if st.connected { (format!("● {} {}", st.port, st.state), Color32::from_rgb(90, 220, 120)) } else { ("○ nicht verbunden".to_string(), Color32::GRAY) };
-                    ui.label(RichText::new(t).color(c));
+                    if ui.available_width() > 150.0 {
+                        ui.label(RichText::new(t).color(c));
+                    }
                 });
             });
         });
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
             ui.label(RichText::new(&self.status).small());
         });
+        if self.mode == Mode::Cam && !self.sk_mode {
+            self.blaetter_leiste(ctx);
+        }
         match self.mode {
             Mode::Cam if !self.sk_mode => {
                 egui::TopBottomPanel::bottom("sequence").frame(egui::Frame::new().fill(Color32::from_rgb(27, 30, 36)).inner_margin(egui::Margin::symmetric(12, 5))).show(ctx, |ui| self.sequence_bar(ui));

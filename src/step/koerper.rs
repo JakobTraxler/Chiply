@@ -1099,12 +1099,18 @@ impl Koerper {
         // die am weitesten oben liegende Fläche dieser Lage nehmen
         let i = best?.1;
         let z = self.flaechen[i].eben?.z;
-        (0..self.flaechen.len()).filter(|&j| self.flaechen[j].eben.map_or(false, |l| l.z.dot(z) > 0.9999)).max_by(|&p, &q| self.flaechen[p].eben.unwrap().o.dot(z).total_cmp(&self.flaechen[q].eben.unwrap().o.dot(z)))
+        (0..self.flaechen.len()).filter(|&j| self.flaechen[j].eben.map_or(false, |l| l.z.dot(z) > 0.9999)).max_by_key(|&p| ((self.flaechen[p].eben.unwrap().o.dot(z) * 1000.0).round() as i64, (fl(&self.flaechen[p]) * 1000.0) as i64))
     }
 
-    /// Umriss der Fläche als flache Zeichnung. Mit `tiefer` dazu die parallelen Flächen darunter (Taschenböden, Absätze),
-    /// jede als eigene geschlossene Kontur, und der gesamte Umriss.
+    /// wie `zeichnung_z`, ohne Höhen
     pub fn zeichnung(&self, i: usize, ab: &Ablage, tiefer: bool) -> Vec<Teil> {
+        self.zeichnung_z(i, ab, tiefer).into_iter().map(|t| t.0).collect()
+    }
+
+    /// Umriss der Fläche als flache Zeichnung, dazu die Höhe jeder Linie (0 = gewählte Fläche). Mit `tiefer` auch alles, was
+    /// auf anderen Ebenen liegt und von oben zu sehen ist: Taschenböden, Absätze, Ränder von Fasen, Rundungen und Schrägen,
+    /// jede als eigene geschlossene Kontur, und der gesamte Umriss.
+    pub fn zeichnung_z(&self, i: usize, ab: &Ablage, tiefer: bool) -> Vec<(Teil, f64)> {
         let g = ab.0;
         let p2 = |p: V3| {
             let q = g.rein(p);
@@ -1130,7 +1136,7 @@ impl Koerper {
             }
         };
         if !tiefer {
-            return self.flaechen[i].loops.iter().flatten().map(teil).collect();
+            return self.flaechen[i].loops.iter().flatten().map(|k| (teil(k), 0.0)).collect();
         }
         // Punkte einer Kante, Bögen fein genug zum Fräsen
         let fein = |k: &Kante| -> Vec<P> {
@@ -1151,10 +1157,10 @@ impl Koerper {
             }
         };
         let gleich = |p: P, q: P| p.dist(q) < 0.003;
-        let mut out: Vec<Teil> = Vec::new();
+        let mut out: Vec<(Teil, f64)> = Vec::new();
         // schon ausgegebene Konturen: Schwerpunkt der Punkte und Umfang
         let mut da: Vec<(P, f64)> = Vec::new();
-        let mut neu = |v: Vec<P>, out: &mut Vec<Teil>| {
+        let mut neu = |v: Vec<P>, z: f64, out: &mut Vec<(Teil, f64)>| {
             let u: f64 = (0..v.len()).map(|k| v[k].dist(v[(k + 1) % v.len()])).sum();
             let m = (0..v.len()).map(|k| (v[k], v[(k + 1) % v.len()])).fold(P::new(0.0, 0.0), |s, (p, q)| {
                 let l = p.dist(q) / u.max(1e-9) / 2.0;
@@ -1164,21 +1170,34 @@ impl Koerper {
                 da.push((m, u));
                 let mut v = v;
                 v.push(v[0]);
-                out.push(Teil::Zug(v));
+                out.push((Teil::Zug(v), z));
             }
         };
         let mut kreise: Vec<(P, f64)> = Vec::new();
         let mut rand: Vec<(Vec<P>, usize)> = Vec::new();
         let mut suche: HashMap<[i64; 2], Vec<usize>> = HashMap::new();
         let mut order: Vec<usize> = vec![i];
-        order.extend((0..self.flaechen.len()).filter(|&j| j != i && self.flaechen[j].eben.map_or(false, |l| l.z.dot(g.z) > 0.9999 && g.rein(l.o).z < 1e-4)));
+        // von oben zu sehen? (Höhen zählen ab der höchsten Stelle des Teils)
+        let lieg = self.liegend(ab);
+        let hoch = Hoehen::neu(&lieg);
+        let oben = self.flaechen.iter().flat_map(|f| f.tris.iter()).flat_map(|t| t.0).map(|p| g.rein(v(p)).z).fold(f64::NEG_INFINITY, f64::max);
+        let frei = |x: f64, y: f64, z: f64| hoch.bei(x, y).map_or(true, |h| h + oben <= z + 0.02);
+        order.extend((0..self.flaechen.len()).filter(|&j| {
+            j != i
+                && self.flaechen[j].eben.map_or(false, |l| l.z.dot(g.z) > 0.9999)
+                && self.flaechen[j].tris.iter().any(|t| {
+                    let q = t.0.map(|p| g.rein(v(p)));
+                    frei((q[0].x + q[1].x + q[2].x) / 3.0, (q[0].y + q[1].y + q[2].y) / 3.0, q[0].z)
+                })
+        }));
         for j in order {
+            let ez = self.flaechen[j].eben.map_or(0.0, |l| g.rein(l.o).z);
             for l in &self.flaechen[j].loops {
                 if let [k] = &l[..] {
                     if let Teil::Kreis(c, r) = teil(k) {
                         if !kreise.iter().any(|k| gleich(k.0, c) && (k.1 - r).abs() < 0.003) {
                             kreise.push((c, r));
-                            out.push(Teil::Kreis(c, r));
+                            out.push((Teil::Kreis(c, r), ez));
                         }
                         continue;
                     }
@@ -1203,7 +1222,7 @@ impl Koerper {
                         }
                     }
                 }
-                neu(ring, &mut out);
+                neu(ring, ez, &mut out);
             }
         }
         // übrige Kanten zu geschlossenen Umrissen verketten
@@ -1220,10 +1239,116 @@ impl Koerper {
             }
             if v.len() > 3 && gleich(v[0], v[v.len() - 1]) {
                 v.pop();
-                neu(v, &mut out);
+                neu(v, f64::NEG_INFINITY, &mut out);
             }
         }
+        // waagrechte Kanten, die zu keiner waagrechten Fläche gehören: Fasen, Senkungen, Rundungen, Schrägen
+        let mut kanten: HashMap<i64, Vec<Vec<P>>> = HashMap::new();
+        for f in self.flaechen.iter().filter(|f| f.eben.map_or(true, |l| l.z.dot(g.z).abs() < 0.9999)) {
+            for k in f.loops.iter().flatten() {
+                let z = g.rein(k.pts[0]).z;
+                if k.pts.iter().any(|p| (g.rein(*p).z - z).abs() > 2e-4) {
+                    continue;
+                }
+                if let Teil::Kreis(c, r) = teil(k) {
+                    let sicht = (0..8).all(|n| {
+                        let t = (n as f64 + 0.37) * TAU / 8.0;
+                        [r - 0.02, r + 0.02].iter().any(|r| frei(c.x + r * t.cos(), c.y + r * t.sin(), z))
+                    });
+                    if sicht && !kreise.iter().any(|k| gleich(k.0, c) && (k.1 - r).abs() < 0.003) {
+                        kreise.push((c, r));
+                        out.push((Teil::Kreis(c, r), z));
+                    }
+                    continue;
+                }
+                let w = fein(k);
+                let m = w.len() / 2;
+                let (p, q) = (w[m - 1], w[m]);
+                let l = p.dist(q);
+                if l < 1e-6 {
+                    continue;
+                }
+                let (mx, my, nx, ny) = ((p.x + q.x) / 2.0, (p.y + q.y) / 2.0, (q.y - p.y) / l * 0.02, (p.x - q.x) / l * 0.02);
+                if !frei(mx + nx, my + ny, z) && !frei(mx - nx, my - ny, z) {
+                    continue;
+                }
+                let e = kanten.entry((z * 1000.0).round() as i64).or_default();
+                let (a, b, c) = (w[0], w[w.len() - 1], P::new(mx, my));
+                let doppelt = e.iter().any(|x| {
+                    let (s, t, n) = (x[0], x[x.len() - 1], x.len() / 2);
+                    (gleich(s, a) && gleich(t, b) || gleich(s, b) && gleich(t, a)) && x[n - 1].lerp(x[n], 0.5).dist(c) < 0.05
+                });
+                if !doppelt {
+                    e.push(w);
+                }
+            }
+        }
+        let mut ebenen: Vec<(i64, Vec<Vec<P>>)> = kanten.into_iter().collect();
+        ebenen.sort_by_key(|e| -e.0);
+        for (z, mut rest) in ebenen {
+            let z = z as f64 / 1000.0;
+            while let Some(mut v) = rest.pop() {
+                while !gleich(v[0], v[v.len() - 1]) {
+                    let e = v[v.len() - 1];
+                    let Some(n) = rest.iter().position(|r| gleich(r[0], e) || gleich(r[r.len() - 1], e)) else { break };
+                    let mut r = rest.swap_remove(n);
+                    if !gleich(r[0], e) {
+                        r.reverse();
+                    }
+                    v.extend(&r[1..]);
+                }
+                if v.len() < 4 || !gleich(v[0], v[v.len() - 1]) {
+                    continue;
+                }
+                v.pop();
+                // viele kurze Striche im Kreis (STL) sind ein Kreis
+                if let Some((c, r)) = fit(&v).filter(|(c, r)| v.len() >= 8 && v.iter().all(|p| (p.dist(*c) - r).abs() < 0.004 + r * 2e-4) && (0..v.len()).all(|k| v[k].dist(v[(k + 1) % v.len()]) < r * 0.9)) {
+                    if !kreise.iter().any(|k| k.0.dist(c) < 0.01 && (k.1 - r).abs() < 0.01) {
+                        kreise.push((c, r));
+                        out.push((Teil::Kreis(c, r), z));
+                    }
+                    continue;
+                }
+                neu(v, z, &mut out);
+            }
+        }
+        let tief = -lieg.dicke + oben;
+        out.iter_mut().filter(|t| t.1 == f64::NEG_INFINITY).for_each(|t| t.1 = tief);
         out
+    }
+}
+
+/// Zeichnung so schieben, dass sie links unten bei 0/0 beginnt
+pub fn an_null(t: &mut [Teil]) {
+    let (mut x, mut y) = (f64::INFINITY, f64::INFINITY);
+    let mut nimm = |p: P| {
+        x = x.min(p.x);
+        y = y.min(p.y);
+    };
+    for t in t.iter() {
+        match t {
+            Teil::Linie(p, q) => [*p, *q].into_iter().for_each(&mut nimm),
+            Teil::Kreis(c, r) => nimm(P::new(c.x - r, c.y - r)),
+            Teil::Bogen(c, r, a, b) => {
+                let w = (b - a).rem_euclid(TAU);
+                (0..=64).map(|k| a + w * k as f64 / 64.0).chain([PI, 1.5 * PI].into_iter().filter(|q| (q - a).rem_euclid(TAU) < w)).for_each(|t| nimm(P::new(c.x + r * t.cos(), c.y + r * t.sin())));
+            }
+            Teil::Zug(p) => p.iter().copied().for_each(&mut nimm),
+        }
+    }
+    if !x.is_finite() {
+        return;
+    }
+    let s = |p: &mut P| *p = P::new(p.x - x, p.y - y);
+    for t in t.iter_mut() {
+        match t {
+            Teil::Linie(p, q) => {
+                s(p);
+                s(q);
+            }
+            Teil::Kreis(c, _) | Teil::Bogen(c, ..) => s(c),
+            Teil::Zug(p) => p.iter_mut().for_each(s),
+        }
     }
 }
 
@@ -1306,5 +1431,48 @@ mod tests {
         }
         assert!(lies_stl(b"kaputt").is_err() && lies_step("nix").is_err());
         assert!(lies_stl(&[1u8; 200]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod ebenen_tests {
+    use super::*;
+
+    /// Linien auf anderen Ebenen kommen in die Zeichnung, egal welche waagrechte Fläche angeklickt wurde
+    #[test]
+    fn linien_auf_allen_ebenen() {
+        for n in ["auto_platte.step", "auto_stufen.step", "ebenen_fasen.step"] {
+            let k = Koerper::aus_datei(std::path::Path::new(&format!("{}/Testdateien/{n}", env!("CARGO_MANIFEST_DIR")))).unwrap();
+            let i = k.beste_oberseite().unwrap();
+            let z0 = k.flaechen[i].eben.unwrap().z;
+            let mut zahl = Vec::new();
+            for j in 0..k.flaechen.len() {
+                if !k.flaechen[j].eben.map_or(false, |l| l.z.dot(z0) > 0.9999) {
+                    continue;
+                }
+                let ab = k.ablage(j, 0).unwrap();
+                let nur = k.zeichnung(j, &ab, false).len();
+                let t = k.zeichnung_z(j, &ab, true);
+                if j == i {
+                    println!("{n}: nur Fläche {nur} Linien, alle Ebenen {} Konturen", t.len());
+                    for (t, z) in &t {
+                        match t {
+                            Teil::Kreis(c, r) => println!("   Z {z:.2} Kreis Ø{:.2} bei {:.1}/{:.1}", 2.0 * r, c.x, c.y),
+                            Teil::Zug(p) => {
+                                let b = p.iter().fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |b, q| [b[0].min(q.x), b[1].min(q.y), b[2].max(q.x), b[3].max(q.y)]);
+                                println!("   Z {z:.2} Zug {:.2} x {:.2}", b[2] - b[0], b[3] - b[1]);
+                            }
+                            _ => println!("   {t:?}"),
+                        }
+                    }
+                }
+                zahl.push(t.len());
+            }
+            assert!(zahl.iter().all(|z| *z == zahl[0]), "{n}: {zahl:?}");
+            if n.starts_with("ebenen") {
+                // Zapfen, Rand innen und außen an der Fase, Tasche mit Fase, Senkung mit Loch, Loch im Boden; nicht das Sackloch von unten
+                assert_eq!(zahl[0], 8);
+            }
+        }
     }
 }

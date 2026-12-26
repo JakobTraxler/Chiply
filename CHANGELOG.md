@@ -2,6 +2,21 @@
 
 Der Abschnitt zur aktuellen Version erscheint auf GitHub und in Chiply unter „Was ist neu?“.
 
+## 0.13.0 (26.12.2026)
+
+- **Oberfläche aufgeräumt, beim Fräsen und Drehen gleich:** Links steht, was man macht, in der Reihenfolge, in der man arbeitet. Rechts steht, was gewählt ist, mit allen Aktionen dazu. Unten nur der Ablauf, oben das ganze Projekt. Die schwebende Leiste unten ist weg, der Rechtsklick ist nur noch eine Abkürzung.
+- **Tabs:** mehrere Projekte gleichzeitig offen, im Fräsen und im Drehen.
+- **Dateien dazuladen:** mehrere DXF, SVG, STEP und STL auf einmal auswählen oder hineinziehen. Ist schon etwas da, fragt Chiply: dazuladen, neuer Tab oder ersetzen.
+- **G-Code automatisch ohne 3D-Teil:** geht jetzt auch mit einer Zeichnung. Für jedes Loch und jede Tasche gibst du die Tiefe an, den Rest macht die Automatik. Der Knopf „Automatik“ steht links.
+- **3D-Teil in Zeichnung umwandeln:** Linien auf allen Ebenen kommen mit, auch Ränder von Fasen, Senkungen und Rundungen. Orange Linien zeigen vorher, was übernommen wird.
+- **Auf Platte verteilen:** Fräserdurchmesser wählbar, der Abstand richtet sich danach. Beim Ausrichten rücken Teile auch in Lücken anderer Teile, wenn der Fräser rundherum Platz hat. Es wird angezeigt, wie viele Bearbeitungen jede Kopie mitbekommt.
+- **Bearbeitungen übertragen:** an einem Teil anlegen und mit einem Klick auf alle gleichen Teile übernehmen.
+- **Warnung,** wenn der Fräser einer Außenkontur ins Nachbarteil schneiden würde.
+- **Haltestege** sind gelb in der Zeichnung und lassen sich mit der Maus verschieben. Rechtsklick entfernt einen oder setzt einen neuen.
+- **Runde Taschen schälen:** eine durchgehende Spirale bis zur Wand mit ganzem Kreis am Schluss, ohne Abheben.
+- **Simulation großer Platten** rechnet so fein, dass auch kleine Fräser saubere Kanten zeigen.
+- **Auswahl deutlicher:** Die gewählte Bearbeitung leuchtet, die anderen treten zurück. Auch der aktive Bereich links ist klar zu erkennen.
+
 ## 0.12.0 (26.12.2026)
 
 - **G-Code automatisch (Fräsen und Drehen):** neuer Knopf oben in beiden Bereichen. STEP laden (beim Fräsen auch STL), Rohteil angeben, fertig: Chiply legt alle Schritte selbst an, nimmt die Tiefen aus dem 3D-Teil und die Werkzeuge aus deiner Liste. Beim Fräsen wird das Teil mit möglichst wenig Verschnitt ins Rohteil gelegt, beim Drehen werden Aufspannungen und Trennlinie gesucht. Danach wird das Programm simuliert und mit dem Teil verglichen, ein Bericht sagt, was nicht geht. Alle Schritte sind normal änderbar. Ein schon eingezeichnetes Rohteil ist vorausgefüllt.

@@ -12,6 +12,7 @@ use egui::{Align2, Area, FontId, Id, Order, Ui};
 /// Gruppe mit mehreren Funktionen (klappt neben der Spalte auf)
 #[derive(PartialEq, Clone, Copy, Debug)]
 pub(super) enum Fly {
+    Zeichnen,
     Gravur,
     Loch,
     Gewinde,
@@ -60,7 +61,7 @@ pub(super) struct MillUi {
     pub neu_thr: Option<String>,
     /// zuletzt benutzte Werte je Art
     last: Vec<Operation>,
-    act_tool: Option<u32>,
+    pub act_tool: Option<u32>,
     table_open: bool,
     pub tool_win: bool,
     pub adv: bool,
@@ -70,11 +71,17 @@ pub(super) struct MillUi {
     /// zuletzt optimierter Laufweg (Text)
     way: Option<String>,
     /// Text wird bearbeitet (Gruppe)
-    text: Option<u32>,
+    pub text: Option<u32>,
     font_find: String,
     pub arrange: bool,
     /// gewählte Konturen werden mit der Maus gezogen (letzter Punkt)
     pub grab: Option<P>,
+    /// Aktion aus einem Knopf, wird im selben Bild ausgeführt
+    pub act: &'static str,
+    /// Haltesteg wird gezogen: Bearbeitung, Kontur, Nummer in `tab_at`
+    pub steg: Option<(usize, usize, usize)>,
+    /// Haltesteg unter dem Rechtsklick
+    pub menu_steg: Option<usize>,
     arr: Arr,
     /// gespeicherte Einstellungen (Vorlagen)
     vorl: Option<Vec<Operation>>,
@@ -118,7 +125,7 @@ fn vorlagen_file() -> Option<PathBuf> {
 
 impl Default for MillUi {
     fn default() -> Self {
-        MillUi { fly: None, pick: None, clip: None, kclip: Default::default(), ziel_kontur: false, menu_pos: None, menu_wert: [45.0, 200.0], platte: Default::default(), roh: false, roh_rund: false, griff: None, griff_alt: None, neu: None, neu_thr: None, last: Vec::new(), act_tool: None, table_open: true, tool_win: false, adv: false, msg_open: false, tools_dirty: false, cursor: None, way: None, text: None, font_find: String::new(), arrange: false, grab: None, arr: Arr::default(), vorl: None }
+        MillUi { fly: None, pick: None, clip: None, kclip: Default::default(), ziel_kontur: false, menu_pos: None, menu_wert: [45.0, 200.0], platte: Default::default(), roh: false, roh_rund: false, griff: None, griff_alt: None, neu: None, neu_thr: None, last: Vec::new(), act_tool: None, table_open: true, tool_win: false, adv: false, msg_open: false, tools_dirty: false, cursor: None, way: None, text: None, font_find: String::new(), arrange: false, grab: None, act: "", steg: None, menu_steg: None, arr: Arr::default(), vorl: None }
     }
 }
 
@@ -162,7 +169,8 @@ impl App {
         self.functions(ctx, rect);
         self.tool_table(ctx, rect);
         self.properties(ctx, rect);
-        self.edit_card(ctx, rect);
+        self.auto_zeichnung_fenster(ctx, rect);
+        self.aktionen(ctx);
         self.pick_banner(ctx, rect);
         self.mill_windows(ctx, rect);
         self.text_window(ctx, rect);
@@ -190,33 +198,43 @@ impl App {
             Fly(Fly),
             Roh,
             Null,
-            Sim,
+            Laden,
+            Auto,
         }
-        let list: [(F, Icon, &str, &str); 11] = [
-            (F::Wahl, Icon::Select, "Auswählen", "Konturen und Bearbeitungen anklicken. Strg+Klick wählt mehrere, Rahmen aufziehen wählt alles darin. Esc führt immer hierher zurück."),
-            (F::Op(OpKind::KonturAussen), Icon::MillOut, "Außen", OpKind::KonturAussen.help()),
-            (F::Op(OpKind::KonturInnen), Icon::MillIn, "Innen", OpKind::KonturInnen.help()),
-            (F::Op(OpKind::Tasche), Icon::Pocket, "Tasche", OpKind::Tasche.help()),
-            (F::Fly(Fly::Loch), Icon::DrillTop, "Bohren", "Löcher bohren oder als Kreistasche fräsen"),
-            (F::Fly(Fly::Gravur), Icon::Engrave, "Gravur", "Auf der Linie gravieren oder V-Carving für Schriften und Verzierungen"),
-            (F::Fly(Fly::Gewinde), Icon::ThreadMillIn, "Gewinde", "Gewinde fräsen – innen oder außen"),
-            (F::Op(OpKind::Fase), Icon::Chamfer, "Fase", OpKind::Fase.help()),
-            (F::Roh, Icon::Stock, "Rohteil", "Rohteil als Rechteck oder Kreis über die Zeichnung ziehen: Man sieht, ob das Teil hineinpasst, und kann den Nullpunkt darauf setzen"),
-            (F::Null, Icon::Zero, "Nullpunkt", "Werkstück-Nullpunkt X0 Y0 Z0 festlegen"),
-            (F::Sim, Icon::Play, "Vorschau", "Programm abspielen und den Abtrag ansehen"),
+        // in der Reihenfolge, in der man arbeitet; None = Trennlinie
+        let list: [Option<(F, Icon, &str, &str)>; 17] = [
+            Some((F::Wahl, Icon::Select, "Auswählen", "Konturen und Bearbeitungen anklicken. Strg+Klick wählt mehrere, Rahmen aufziehen wählt alles darin. Esc führt immer hierher zurück.")),
+            None,
+            Some((F::Laden, Icon::Dxf, "Laden", "Zeichnungen (DXF, SVG) oder 3D-Teile (STEP, STL) laden, auch mehrere auf einmal oder zu einer vorhandenen Zeichnung dazu – geht auch durch Hineinziehen. Beim 3D-Teil wählst du die Fläche, die oben liegt.")),
+            Some((F::Fly(Fly::Zeichnen), Icon::Sketch, "Zeichnen", "Frästeil selbst zeichnen, Kreis oder Rechteck mit Maßen, Text")),
+            None,
+            Some((F::Roh, Icon::Stock, "Rohteil", "Rohteil als Rechteck oder Kreis über die Zeichnung ziehen: Man sieht, ob das Teil hineinpasst, und kann den Nullpunkt darauf setzen")),
+            Some((F::Null, Icon::Zero, "Nullpunkt", "Werkstück-Nullpunkt X0 Y0 Z0 festlegen")),
+            None,
+            Some((F::Auto, Icon::Auto, "Automatik", "G-Code automatisch erstellen: aus einem 3D-Teil (STEP, STL) kommen die Tiefen von selbst, bei einer Zeichnung gibst du sie je Loch und Tasche an. Werkzeuge kommen aus der Liste, alles bleibt änderbar.")),
+            None,
+            Some((F::Op(OpKind::KonturAussen), Icon::MillOut, "Außen", OpKind::KonturAussen.help())),
+            Some((F::Op(OpKind::KonturInnen), Icon::MillIn, "Innen", OpKind::KonturInnen.help())),
+            Some((F::Op(OpKind::Tasche), Icon::Pocket, "Tasche", OpKind::Tasche.help())),
+            Some((F::Fly(Fly::Loch), Icon::DrillTop, "Bohren", "Löcher bohren oder als Kreistasche fräsen")),
+            Some((F::Fly(Fly::Gravur), Icon::Engrave, "Gravur", "Auf der Linie gravieren oder V-Carving für Schriften und Verzierungen")),
+            Some((F::Fly(Fly::Gewinde), Icon::ThreadMillIn, "Gewinde", "Gewinde fräsen – innen oder außen")),
+            Some((F::Op(OpKind::Fase), Icon::Chamfer, "Fase", OpKind::Fase.help())),
         ];
-        let bh = ((rect.height() - 36.0) / list.len() as f32 - 5.0).clamp(36.0, 58.0);
+        let bh = crate::uikit::spalte_hoehe(rect.height(), 13, 4);
         let cur = self.mu.pick.map(|p| p.kind).or(self.sel_op.and_then(|i| self.project.ops.get(i)).map(|o| o.kind));
         let is = |f: F| match f {
             F::Wahl => cur.is_none() && self.mu.fly.is_none() && !self.zero_open && !self.mu.roh,
             F::Roh => self.mu.roh,
             F::Null => self.zero_open,
-            F::Sim => false,
+            F::Laden => false,
+            F::Auto => self.auto_zeichnung.is_some(),
             F::Op(k) => cur == Some(k) && self.mu.fly.is_none(),
             F::Fly(g) => self.mu.fly == Some(g) || self.mu.fly.is_none() && cur.map_or(false, |k| subs(g).iter().any(|s| s.2 == k)),
         };
         fn subs(g: Fly) -> Vec<(Icon, &'static str, OpKind)> {
             match g {
+                Fly::Zeichnen => Vec::new(),
                 Fly::Gravur => vec![(Icon::Engrave, "Auf Linie", OpKind::AufLinie), (Icon::VCarve, "V-Carving", OpKind::VCarve)],
                 Fly::Loch => vec![(Icon::DrillTop, "Bohren", OpKind::Bohren), (Icon::CirclePocket, "Kreistasche", OpKind::Kreistasche)],
                 Fly::Gewinde => vec![(Icon::ThreadMillIn, "Innen", OpKind::GewindeInnen), (Icon::ThreadMillOut, "Außen", OpKind::GewindeAussen)],
@@ -227,7 +245,11 @@ impl App {
         Area::new(Id::new("mill_fun")).order(Order::Middle).fixed_pos(rect.left_top() + Vec2::new(10.0, 10.0)).constrain(false).show(ctx, |ui| {
             card().show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 5.0;
-                for (f, ic, name, tip) in list {
+                for x in list {
+                    let Some((f, ic, name, tip)) = x else {
+                        crate::uikit::trenner(ui, 76.0);
+                        continue;
+                    };
                     let r = fbtn(ui, ic, name, is(f), true, Vec2::new(76.0, bh));
                     if matches!(f, F::Fly(g) if self.mu.fly == Some(g)) {
                         fly_y = r.rect.top() - 8.0;
@@ -238,7 +260,29 @@ impl App {
                 }
             });
         });
-        if let Some(g) = self.mu.fly {
+        if self.mu.fly == Some(Fly::Zeichnen) {
+            let mut go = "";
+            Area::new(Id::new("mill_fly_z")).order(Order::Middle).fixed_pos(Pos2::new(rect.left() + 112.0, fly_y)).constrain(false).show(ctx, |ui| {
+                card().show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 5.0;
+                    for (ic, name, id, tip) in [
+                        (Icon::Sketch, "Skizze", "sketch", "Frästeil selbst zeichnen oder die vorhandene Skizze bearbeiten"),
+                        (Icon::Circle, "Kreis", "kreis", "Kreis mit Koordinaten einfügen, z. B. für eine Bohrung"),
+                        (Icon::Rect, "Rechteck", "rechteck", "Rechteck mit Koordinaten einfügen"),
+                        (Icon::Text, "Text", "text", "Text einfügen – mit jeder Schrift des Rechners oder einer einlinigen Gravurschrift"),
+                    ] {
+                        if fbtn(ui, ic, name, false, true, Vec2::new(82.0, bh)).on_hover_text(tip).clicked() {
+                            go = id;
+                        }
+                    }
+                });
+            });
+            if !go.is_empty() {
+                self.mu.fly = None;
+                self.mu.roh = false;
+                self.mu.act = go;
+            }
+        } else if let Some(g) = self.mu.fly {
             let mut go = None;
             Area::new(Id::new("mill_fly")).order(Order::Middle).fixed_pos(Pos2::new(rect.left() + 112.0, fly_y)).constrain(false).show(ctx, |ui| {
                 card().show(ui, |ui| {
@@ -281,10 +325,8 @@ impl App {
                     }
                 }
                 F::Null => self.zero_open = !self.zero_open,
-                F::Sim => {
-                    self.sim_on = true;
-                    self.build_sim();
-                }
+                F::Laden => self.mu.act = "dxf",
+                F::Auto => self.auto_req = true,
             }
         }
     }
@@ -608,7 +650,78 @@ impl App {
                     self.extras(ui, i);
                 });
             }
+            if i.is_some() || !self.sel.is_empty() || self.mu.clip.is_some() || !self.mu.kclip.leer() {
+                ui.add_space(2.0);
+                card().show(ui, |ui| {
+                    ui.set_width(398.0);
+                    self.auswahl_karte(ui, i);
+                });
+            }
         });
+    }
+
+    /// Was man mit der gewählten Bearbeitung und den gewählten Konturen machen kann (dasselbe wie im Rechtsklick)
+    fn auswahl_karte(&mut self, ui: &mut Ui, op: Option<usize>) {
+        let sz = Vec2::new(61.0, 46.0);
+        let zeile = |ui: &mut Ui, t: String| {
+            ui.label(RichText::new(t).size(12.0).color(MUTED));
+        };
+        let mut act = "";
+        let mut akt = None;
+        if op.is_some() || self.mu.clip.is_some() {
+            zeile(ui, "Bearbeitung".into());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.4;
+                if fbtn(ui, Icon::Copy, "Kopieren", false, op.is_some(), sz).on_hover_text("Bearbeitung kopieren (Strg+C)").clicked() {
+                    act = "copy";
+                }
+                if fbtn(ui, Icon::Paste, "Einfügen", false, self.mu.clip.is_some(), sz).on_hover_text("Bearbeitung einfügen (Strg+V). Sind Konturen gewählt, gilt sie für diese.").clicked() {
+                    act = "paste";
+                }
+                if fbtn(ui, Icon::SameCircles, "Übertragen", false, op.is_some() && !self.sel.is_empty(), sz).on_hover_text("Alle Teile mit derselben Form bekommen dieselben Bearbeitungen: einmal anlegen, für hunderte Teile übernehmen").clicked() {
+                    akt = Some(menue::Akt::Uebertragen);
+                }
+                if fbtn(ui, Icon::Trash, "Löschen", false, op.is_some(), sz).on_hover_text("Bearbeitung löschen (Entf). Die Konturen bleiben.").clicked() {
+                    act = "del";
+                }
+            });
+            ui.add_space(4.0);
+        }
+        let da = !self.sel.is_empty();
+        if da || !self.mu.kclip.leer() {
+            zeile(ui, if self.sel.len() == 1 { "1 Kontur".into() } else { format!("{} Konturen", self.sel.len()) });
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.4;
+                for (ic, t, a, en, tip) in [
+                    (Icon::Copy, "Kopieren", menue::Akt::Kopieren, da, "Konturen samt ihren Bearbeitungen kopieren"),
+                    (Icon::Paste, "Einfügen", menue::Akt::Einfuegen, !self.mu.kclip.leer(), "Kopierte Konturen einfügen"),
+                    (Icon::Arrange, "Anordnen", menue::Akt::Anordnen, da, "Verschieben, drehen, spiegeln, skalieren, vervielfältigen, verbinden"),
+                    (Icon::Stock, "Auf Platte", menue::Akt::Platte(true), da, "Rohteil mit Kopien auffüllen oder die gewählten Teile mit wenig Verschnitt ausrichten. Bearbeitungen kommen mit."),
+                    (Icon::Trash, "Löschen", menue::Akt::Loeschen, da, "Konturen löschen"),
+                ] {
+                    if fbtn(ui, ic, t, false, en, sz).on_hover_text(tip).clicked() {
+                        akt = Some(a);
+                    }
+                }
+                if da {
+                    ui.menu_button("Mehr …", |ui| {
+                        self.mu.menu_steg = None;
+                        if let Some(a) = self.kontext_menu(ui) {
+                            akt = Some(a);
+                        }
+                    }).response.on_hover_text("Alles, was auch der Rechtsklick kann");
+                }
+            });
+        }
+        if !act.is_empty() {
+            self.mu.act = act;
+        }
+        if let Some(a) = akt {
+            if a == menue::Akt::Einfuegen || a == menue::Akt::StegDa {
+                self.mu.menu_pos = None;
+            }
+            self.kontext_aktion(a);
+        }
     }
 
     /// Rohteil: Form, Maße, Lage und ob das Teil hineinpasst
@@ -713,7 +826,7 @@ impl App {
         ui.add_space(3.0);
         let n = self.project.contours.len();
         if n == 0 {
-            ui.label(RichText::new("Links unten eine Zeichnung (DXF, SVG) oder ein 3D-Teil (STEP, STL) laden, selbst zeichnen oder Text einfügen.").color(MUTED));
+            ui.label(RichText::new("Links mit „Laden“ eine Zeichnung (DXF, SVG) oder ein 3D-Teil (STEP, STL) laden, selbst zeichnen oder Text einfügen.").color(MUTED));
             return;
         }
         let mut bb = BBox::empty();
@@ -736,9 +849,6 @@ impl App {
                 let g = self.sel.iter().next().and_then(|&c| self.project.contours.get(c)).map_or(0, |c| c.group);
                 if g != 0 && self.project.texts.iter().any(|t| t.group == g) && b(ui, "Text ändern").clicked() {
                     self.edit_text(g);
-                }
-                if b(ui, "Anordnen …").on_hover_text("Verschieben, drehen, spiegeln, skalieren, vervielfältigen, verbinden").clicked() {
-                    self.mu.arrange = true;
                 }
             });
         }
@@ -990,7 +1100,9 @@ impl App {
                     allow(ui, &mut op);
                     if op.tabs {
                         lab(ui, "Haltestege", "Anzahl");
-                        fld(ui, egui::DragValue::new(&mut op.tab_count).speed(0.03).range(1..=50), false, "Anzahl der Haltestege. Breite, Höhe und Form unter „Erweitert“.");
+                        if fld(ui, egui::DragValue::new(&mut op.tab_count).speed(0.03).range(1..=50), false, "Anzahl der Haltestege je Kontur, gleichmäßig verteilt. In der Zeichnung sind sie gelb: mit der Maus verschieben, Rechtsklick entfernt oder setzt einen. Breite, Höhe und Form unter „Erweitert“.").changed() {
+                            op.tab_at.clear();
+                        }
                     }
                     ui.end_row();
                     let n = n_of(&op, auto);
@@ -1182,37 +1294,12 @@ impl App {
         }
     }
 
-    // ------------------------------------------------------------- unten links
+    // ------------------------------------------------------------- Aktionen
 
-    fn edit_card(&mut self, ctx: &egui::Context, rect: Rect) {
-        let mut act = "";
+    /// Knöpfe und Tasten ausführen
+    fn aktionen(&mut self, ctx: &egui::Context) {
+        let mut act = std::mem::take(&mut self.mu.act);
         let has = self.sel_op.map_or(false, |i| i < self.project.ops.len());
-        Area::new(Id::new("mill_edit")).order(Order::Middle).pivot(Align2::LEFT_BOTTOM).fixed_pos(rect.left_bottom() + Vec2::new(114.0, -10.0)).constrain(false).show(ctx, |ui| {
-            card().inner_margin(egui::Margin::same(6)).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    let mut b = |ui: &mut Ui, ic: Icon, name: &str, id: &'static str, en: bool, sel: bool, tip: &str| {
-                        if sbtn(ui, ic, name, sel, en).on_hover_text(tip).clicked() {
-                            act = id;
-                        }
-                    };
-                    b(ui, Icon::Dxf, "Laden", "dxf", true, false, "Zeichnung (DXF, SVG) oder 3D-Teil (STEP, STL) laden – geht auch durch Hineinziehen. Beim 3D-Teil wählst du die Fläche, die oben liegt.");
-                    b(ui, Icon::Sketch, "Zeichnen", "sketch", true, false, "Frästeil selbst zeichnen oder die vorhandene Skizze bearbeiten");
-                    b(ui, Icon::Circle, "Kreis", "kreis", true, false, "Kreis mit Koordinaten einfügen, z. B. für eine Bohrung");
-                    b(ui, Icon::Rect, "Rechteck", "rechteck", true, false, "Rechteck mit Koordinaten einfügen");
-                    b(ui, Icon::Text, "Text", "text", true, self.mu.text.is_some(), "Text einfügen – mit jeder Schrift des Rechners oder einer einlinigen Gravurschrift");
-                    b(ui, Icon::Arrange, "Anordnen", "arrange", !self.sel.is_empty() || self.mu.arrange, self.mu.arrange, "Gewählte Konturen verschieben, drehen, spiegeln, skalieren, vervielfältigen, verbinden oder löschen");
-                    ui.separator();
-                    b(ui, Icon::Copy, "Kopieren", "copy", has, false, "Bearbeitung kopieren (Strg+C)");
-                    b(ui, Icon::Paste, "Einfügen", "paste", self.mu.clip.is_some(), false, "Bearbeitung einfügen (Strg+V). Sind Konturen gewählt, gilt sie für diese.");
-                    b(ui, Icon::Trash, "Löschen", "del", has, false, "Bearbeitung löschen (Entf)");
-                    ui.separator();
-                    b(ui, Icon::Fit, "Einpassen", "fit", true, false, "Zeichnung einpassen (F)");
-                    b(ui, Icon::Width, "Breite", "width", true, self.show_width, "Fläche zeigen, die der Fräser abträgt. Rot = bleibt in der Tasche stehen, weil der Fräser nicht hinkommt.");
-                    b(ui, Icon::Cube, "3D", "3d", true, self.view.d3, "Räumliche Ansicht ein/aus");
-                });
-            });
-        });
         if !ctx.wants_keyboard_input() {
             ctx.input(|i| {
                 for e in &i.events {
@@ -1234,7 +1321,7 @@ impl App {
                 self.mu.menu_pos = self.mu.cursor;
                 self.kontext_aktion(menue::Akt::Einfuegen);
             }
-            "dxf" => self.open_dxf_dialog(),
+            "dxf" => self.open_dxf_dialog(None),
             "text" => self.new_text(),
             "arrange" => self.mu.arrange = !self.mu.arrange,
             "sketch" => self.sketch_req = true,
@@ -1268,9 +1355,6 @@ impl App {
                     self.mu.pick = None;
                 }
             }
-            "fit" => self.view.fitted = false,
-            "width" => self.show_width = !self.show_width,
-            "3d" => self.view.d3 = !self.view.d3,
             _ => {}
         }
     }
@@ -1343,7 +1427,7 @@ impl App {
                         let g = ui.painter().layout_no_wrap(format!("{} · {}  T{}", i + 1, op.name, op.tool_id), FontId::proportional(13.0), col);
                         let (r, resp) = ui.allocate_exact_size(Vec2::new(g.size().x + 34.0, 28.0), Sense::click_and_drag());
                         let p = ui.painter();
-                        p.rect(r, theme::rounding(), if sel { theme::accent() } else if resp.hovered() { HOVER } else { BTN }, Stroke::new(1.0f32, if sel { theme::accent() } else { LINE }), egui::StrokeKind::Inside);
+                        p.rect(r, theme::rounding(), if sel { theme::accent() } else if resp.hovered() { HOVER } else { BTN }, Stroke::new(if sel { 2.0f32 } else { 1.0f32 }, if sel { TXT } else { LINE }), egui::StrokeKind::Inside);
                         p.rect_filled(Rect::from_center_size(Pos2::new(r.left() + 14.0, r.center().y), Vec2::splat(9.0)), 3.0, if op.enabled { c32(op.kind.color()) } else { Color32::from_gray(90) });
                         let gp = Pos2::new(r.left() + 25.0, r.center().y - g.size().y / 2.0);
                         let gw = g.size().x;

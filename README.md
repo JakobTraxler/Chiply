@@ -36,7 +36,8 @@ Teil laden, Bearbeitungen anklicken, Programm speichern. Chiply erzeugt aus STEP
 - **Taschen** konturparallel, als Spirale, adaptiv (Schälen, gleichbleibender Eingriff), als „Adaptiv Speed“ hin und her fast ohne Leerwege, im Zickzack, einseitig oder mit Wirbelfräsen. Inseln bleiben stehen, wenn man sie auswählt, Restecken räumt ein kleinerer Fräser.
 - **Volle Fräserbreite in der Zeichnung:** Man sieht sofort, was in den Ecken stehen bleibt.
 - **Rohteil einzeichnen** (Rechteck oder Kreis), verschieben und den Nullpunkt darauf setzen.
-- **G-Code automatisch:** 3D-Teil laden, Plattenmaße angeben, Bearbeitungen und Tiefen kommen aus dem Modell.
+- **G-Code automatisch:** 3D-Teil laden, Plattenmaße angeben, Bearbeitungen und Tiefen kommen aus dem Modell. Geht auch mit einer Zeichnung, dann gibst du die Tiefen an.
+- **Mehrere Dateien und Tabs:** Zeichnungen und 3D-Teile zusammen in ein Projekt laden, mehrere Projekte gleichzeitig offen.
 - **Rechtsklick-Menü, Gruppen, Rohteil auffüllen:** kopieren, drehen, spiegeln, als DXF speichern, viele Teile mit wenig Verschnitt auf eine Platte legen.
 - **Eintauchen** mit Helix, Rampe, laufend mit der Kontur, senkrecht oder in ein vorgebohrtes Loch.
 - **Laufweg optimieren:** wenig Werkzeugwechsel, kurze Wege.

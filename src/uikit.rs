@@ -113,13 +113,13 @@ pub fn dvk<'a>(v: &'a mut f64) -> egui::DragValue<'a> {
 
 /// Knopf mit Symbol links und Text (Kopfzeile, Abspielen)
 pub fn tbtn(ui: &mut Ui, icon: Icon, label: &str, sel: bool, enabled: bool) -> egui::Response {
-    let col = if !enabled { Color32::from_gray(95) } else if sel { theme::accent() } else { TXT };
+    let col = if !enabled { Color32::from_gray(95) } else if sel { theme::ON_ACCENT } else { TXT };
     let g = (!label.is_empty()).then(|| ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(13.5), col));
     let w = 26.0 + g.as_ref().map_or(0.0, |g| g.size().x + 10.0);
     let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 24.0), if enabled { Sense::click() } else { Sense::hover() });
     let p = ui.painter();
     if sel {
-        p.rect_filled(r, theme::rounding(), theme::accent_soft());
+        p.rect_filled(r, theme::rounding(), theme::accent());
     } else if enabled && resp.hovered() {
         p.rect_filled(r, theme::rounding(), HOVER);
     }
@@ -159,4 +159,78 @@ pub fn auto_bericht(ctx: &egui::Context, id: &str, kopf: &str, zeile: &str, hin:
         });
     });
     (sim, sim || zu || !offen)
+}
+
+/// Knopfhöhe der linken Leiste: `n` Knöpfe und `t` Trennlinien müssen in die Höhe passen
+pub fn spalte_hoehe(h: f32, n: usize, t: usize) -> f32 {
+    ((h - 36.0 - t as f32 * 8.0) / n as f32 - 5.0).clamp(33.0, 54.0)
+}
+
+pub fn trenner(ui: &mut Ui, w: f32) {
+    let (r, _) = ui.allocate_exact_size(Vec2::new(w, 3.0), Sense::hover());
+    ui.painter().hline(r.x_range().shrink(8.0), r.center().y, Stroke::new(1.0f32, LINE));
+}
+
+/// Tabs für mehrere Projekte nebeneinander
+pub enum BlattAkt {
+    Wahl(usize),
+    Zu(usize),
+    Neu,
+}
+
+pub fn blatt_leiste(ctx: &egui::Context, id: &str, namen: &[String], aktiv: usize) -> Option<BlattAkt> {
+    let mut akt = None;
+    egui::TopBottomPanel::top(id.to_string()).frame(egui::Frame::new().fill(Color32::from_rgb(27, 30, 36)).inner_margin(egui::Margin::symmetric(8, 3))).show(ctx, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for (i, n) in namen.iter().enumerate() {
+                let an = i == aktiv;
+                let col = if an { theme::ON_ACCENT } else { TXT };
+                let kurz: String = if n.chars().count() > 28 { n.chars().take(27).chain(['…']).collect() } else { n.clone() };
+                let g = ui.painter().layout_no_wrap(kurz, FontId::proportional(13.0), col);
+                let (r, resp) = ui.allocate_exact_size(Vec2::new(g.size().x + 40.0, 24.0), Sense::click());
+                let p = ui.painter();
+                p.rect(r, theme::rounding(), if an { theme::accent() } else if resp.hovered() { HOVER } else { BTN }, Stroke::new(1.0f32, if an { theme::accent() } else { LINE }), egui::StrokeKind::Inside);
+                p.galley(Pos2::new(r.left() + 10.0, r.center().y - g.size().y / 2.0), g, col);
+                let x = Rect::from_center_size(Pos2::new(r.right() - 13.0, r.center().y), Vec2::splat(18.0));
+                let auf_x = ui.input(|i| i.pointer.hover_pos()).map_or(false, |q| x.contains(q));
+                ui.painter().text(x.center(), Align2::CENTER_CENTER, "×", FontId::proportional(if auf_x { 18.0 } else { 15.0 }), col);
+                if resp.middle_clicked() || resp.clicked() && auf_x {
+                    akt = Some(BlattAkt::Zu(i));
+                } else if resp.clicked() && !an {
+                    akt = Some(BlattAkt::Wahl(i));
+                }
+                resp.on_hover_text(n);
+            }
+            if ui.add(egui::Button::new(RichText::new("+").size(15.0).color(TXT)).fill(BTN).stroke(Stroke::new(1.0f32, LINE)).min_size(Vec2::new(26.0, 24.0))).on_hover_text("Neuer Tab mit leerem Projekt").clicked() {
+                akt = Some(BlattAkt::Neu);
+            }
+        });
+    });
+    akt
+}
+
+/// Rückfrage beim Schließen eines Tabs: Some(true) = schließen, Some(false) = abbrechen
+pub fn blatt_schliessen(ctx: &egui::Context, id: &str, name: &str) -> Option<bool> {
+    let mut a = None;
+    egui::Window::new("Tab schließen").id(egui::Id::new(id)).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, -40.0]).show(ctx, |ui| {
+        ui.set_width(360.0);
+        ui.label(RichText::new(name).strong().size(15.0));
+        ui.label("Alles, was du in diesem Tab nicht gespeichert hast, geht dabei verloren.");
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if ui.add(egui::Button::new(RichText::new("Schließen").strong().color(theme::ON_ACCENT)).fill(theme::accent())).clicked() {
+                a = Some(true);
+            }
+            if ui.button("Abbrechen").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                a = Some(false);
+            }
+        });
+    });
+    a
+}
+
+/// kleiner Umschalter (2D/3D), gewählt = gefüllt
+pub fn umschalter(ui: &mut Ui, t: &str, an: bool) -> egui::Response {
+    ui.add(egui::Button::new(RichText::new(t).strong().color(if an { theme::ON_ACCENT } else { TXT })).fill(if an { theme::accent() } else { Color32::TRANSPARENT }).stroke(Stroke::NONE))
 }

@@ -27,6 +27,152 @@ pub struct Wunsch {
     pub fasen: bool,
     /// Durchmesser der Löcher, die ein Gewinde bekommen
     pub gewinde: Vec<f64>,
+    /// Zeichnung: Teile bleiben liegen, wo sie sind
+    pub lage_fest: bool,
+    /// nur Löcher und Taschen in der Platte, kein Umriss
+    pub ohne_aussen: bool,
+}
+
+/// Was mit der Fläche innerhalb einer Kontur geschieht (Automatik aus einer Zeichnung)
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Boden {
+    /// ausgeschnitten
+    Durch,
+    /// Tiefe ab Oberkante
+    Tief(f64),
+    /// bleibt stehen (Teil oder Insel)
+    Steht,
+    /// Kontur nicht beachten
+    Egal,
+}
+
+/// Aus einer flachen Zeichnung mit Tiefen einen Körper machen, wie ihn `planen_liegend` braucht.
+/// `platte`: Umriss, wenn die Zeichnung selbst keinen hat. Zweiter Wert: Konturen ohne Umriss, die wegfallen.
+pub fn aus_zeichnung(cs: &[Contour], boden: &[Boden], dicke: f64, platte: Option<Vec<P>>) -> (Liegend, usize) {
+    let mut k: Vec<(Vec<P>, Boden)> = cs.iter().zip(boden).filter(|(c, b)| c.closed && c.pts.len() > 2 && **b != Boden::Egal).map(|(c, b)| (match c.circle {
+        Some((m, r)) => circle_points(m, r, 0.002),
+        None => c.pts.clone(),
+    }, *b)).collect();
+    if let Some(p) = platte {
+        k.push((p, Boden::Steht));
+    }
+    let fl: Vec<f64> = k.iter().map(|c| area(&c.0).abs()).collect();
+    let bb: Vec<BBox> = k.iter().map(|c| BBox::of(&c.0)).collect();
+    // kleinste Kontur, die diese umschließt
+    let eltern: Vec<Option<usize>> = (0..k.len()).map(|i| {
+        let p = k[i].0[0];
+        (0..k.len()).filter(|&j| j != i && fl[j] > fl[i] && bb[j].min.x <= p.x && p.x <= bb[j].max.x && bb[j].min.y <= p.y && p.y <= bb[j].max.y && point_in_poly(p, &k[j].0)).min_by(|&a, &b| fl[a].total_cmp(&fl[b]))
+    }).collect();
+    let mut kinder: Vec<Vec<usize>> = vec![Vec::new(); k.len()];
+    for (i, e) in eltern.iter().enumerate() {
+        if let Some(e) = e {
+            kinder[*e].push(i);
+        }
+    }
+    let mut l = Liegend { dicke, ..Default::default() };
+    let mut lose = 0;
+    // was in einer losen Kontur steckt, fällt mit weg
+    let wurzel = |mut i: usize| {
+        while let Some(e) = eltern[i] {
+            i = e;
+        }
+        i
+    };
+    for i in 0..k.len() {
+        if k[wurzel(i)].1 != Boden::Steht {
+            lose += 1;
+            continue;
+        }
+        let z = match k[i].1 {
+            Boden::Steht => 0.0,
+            Boden::Tief(t) if t < dicke - 1e-6 => -t.max(0.0),
+            _ => continue,
+        };
+        let loops: Vec<Vec<P>> = std::iter::once(i).chain(kinder[i].iter().copied()).map(|j| k[j].0.clone()).collect();
+        let Some(tris) = netz(&loops) else { continue };
+        let gross = tris.iter().max_by(|p, q| area(&p[..]).abs().total_cmp(&area(&q[..]).abs()));
+        let Some(innen) = gross.map(|t| P::new((t[0].x + t[1].x + t[2].x) / 3.0, (t[0].y + t[1].y + t[2].y) / 3.0)) else { continue };
+        l.tris.extend(tris.iter().map(|t| t.map(|p| [p.x, p.y, z])));
+        l.eben.push(crate::step::koerper::EbeneFlaeche { z, oben: true, loops: loops.clone(), innen });
+        l.eben.push(crate::step::koerper::EbeneFlaeche { z: -dicke, oben: false, loops, innen });
+    }
+    (l, lose)
+}
+
+/// Fläche mit Löchern in Dreiecke (gegen den Uhrzeigersinn)
+fn netz(loops: &[Vec<P>]) -> Option<Vec<[P; 3]>> {
+    use lyon_tessellation::{geometry_builder::BuffersBuilder, math::point, path::Path, FillOptions, FillTessellator, FillVertex, VertexBuffers};
+    let mut b = Path::builder();
+    // nahe am Ursprung rechnen: f32 bleibt genau
+    let o = loops[0][0];
+    for r in loops {
+        for (i, p) in r.iter().enumerate() {
+            let q = point((p.x - o.x) as f32, (p.y - o.y) as f32);
+            if i == 0 {
+                b.begin(q);
+            } else {
+                b.line_to(q);
+            }
+        }
+        b.end(true);
+    }
+    let mut buf: VertexBuffers<lyon_tessellation::math::Point, u32> = VertexBuffers::new();
+    FillTessellator::new().tessellate_path(&b.build(), &FillOptions::even_odd().with_tolerance(0.001), &mut BuffersBuilder::new(&mut buf, |v: FillVertex| v.position())).ok()?;
+    Some(buf.indices.chunks_exact(3).map(|t| {
+        let mut q = [t[0], t[1], t[2]].map(|i| buf.vertices[i as usize]).map(|q| P::new(q.x as f64 + o.x, q.y as f64 + o.y));
+        if area(&q[..]) < 0.0 {
+            q.swap(1, 2);
+        }
+        q
+    }).collect())
+}
+
+/// Abstand zum nächsten anderen Umriss (unendlich, wenn weiter als 60 mm)
+fn abstand(l: &[P], alle: &[(Vec<P>, BBox)]) -> f64 {
+    let bb = BBox::of(l);
+    let l = simplify(l, true, 0.02);
+    let mut m = f64::INFINITY;
+    for (o, b) in alle {
+        // er selbst
+        if b.min.dist(bb.min) < 1e-6 && b.max.dist(bb.max) < 1e-6 || b.min.x > bb.max.x + 60.0 || b.max.x < bb.min.x - 60.0 || b.min.y > bb.max.y + 60.0 || b.max.y < bb.min.y - 60.0 {
+            continue;
+        }
+        for (x, y) in [(&l, o), (o, &l)] {
+            for q in x.iter() {
+                for k in 0..y.len() {
+                    m = m.min(dist_point_seg(*q, y[k], y[(k + 1) % y.len()]));
+                }
+            }
+        }
+    }
+    m
+}
+
+/// gleiche Bearbeitungen (Werkzeug, Tiefe, Werte) an mehreren Stellen zu einer machen
+fn zusammenfassen(ops: Vec<Operation>) -> Vec<Operation> {
+    let schluessel = |o: &Operation| {
+        let mut o = o.clone();
+        o.contours.clear();
+        o.islands.clear();
+        o.insel = None;
+        serde_json::to_string(&o).unwrap_or_default()
+    };
+    let mut out: Vec<(String, Operation)> = Vec::new();
+    for o in ops {
+        let k = schluessel(&o);
+        // Taschen mit und ohne Inseln vertragen sich, Startpunkte nicht
+        match out.iter_mut().find(|x| x.0 == k && o.start_pt.is_none()) {
+            Some((_, z)) => {
+                z.contours.extend(&o.contours);
+                z.islands.extend(&o.islands);
+                if o.insel.is_some() {
+                    z.insel = Some(z.insel.unwrap_or(false) || o.insel.unwrap_or(false));
+                }
+            }
+            None => out.push((k, o)),
+        }
+    }
+    out.into_iter().map(|x| x.1).collect()
 }
 
 #[derive(Clone, Debug, Default)]
@@ -248,7 +394,14 @@ impl<'a> Bau<'a> {
     }
     /// so weit ist über dieser Form schon alles weg
     fn oberkante(&self, f: &Formen, ziel: f64, roh: f64) -> f64 {
-        self.frei.iter().filter(|g| g.1 > ziel + 1e-6 && flaeche(&putzen(minus(f, &g.0))) < 0.3).map(|g| g.1).fold(roh, f64::min)
+        let bf = BBox::of(&f.iter().flatten().flat_map(|l| von(l)).collect::<Vec<_>>());
+        let nah = |g: &Formen| {
+            // nur Flächen, die diese hier umschließen können (schnell bei vielen Teilen)
+            let mut b = BBox::empty();
+            g.iter().filter_map(|s| s.first()).flatten().for_each(|p| b.add(P::new(p[0], p[1])));
+            b.min.x <= bf.min.x + 0.6 && b.min.y <= bf.min.y + 0.6 && b.max.x >= bf.max.x - 0.6 && b.max.y >= bf.max.y - 0.6
+        };
+        self.frei.iter().filter(|g| g.1 > ziel + 1e-6 && nah(&g.0) && flaeche(&putzen(minus(f, &g.0))) < 0.3).map(|g| g.1).fold(roh, f64::min)
     }
     /// Kommt das Werkzeug so tief? (0 = ja, 1 = tiefer als die Schneide)
     fn reicht(t: &Tool, tiefe: f64) -> Option<bool> {
@@ -304,7 +457,7 @@ pub fn planen_liegend(l: &Liegend, tools: &[Tool], settings: &Settings, w: &Wuns
     if schatten.is_empty() {
         return Err("Der Umriss des Teils ließ sich nicht bestimmen.".into());
     }
-    if schatten.len() > 1 {
+    if schatten.len() > 1 && !w.lage_fest {
         b.hinweise.push(format!("Das 3D-Modell besteht aus {} getrennten Teilen – alle werden gefräst.", schatten.len()));
     }
     let voll: Formen = schatten.iter().map(|s| vec![s[0].clone()]).collect();
@@ -568,7 +721,8 @@ pub fn planen_liegend(l: &Liegend, tools: &[Tool], settings: &Settings, w: &Wuns
         let ende = unten - w.durch;
         let top = z0.min(0.0);
         let tiefe = top - ende;
-        for s in &schatten {
+        let umrisse: Vec<(Vec<P>, BBox)> = schatten.iter().map(|s| von(&s[0])).map(|l| (simplify(&l, true, 0.02), BBox::of(&l))).collect();
+        for s in schatten.iter().filter(|_| !w.ohne_aussen) {
             let pts = von(&s[0]);
             // Innenecken der Außenkontur: was ein Fräser nicht ausfräst
             let form = formen(vec![pts.clone()]);
@@ -581,6 +735,11 @@ pub fn planen_liegend(l: &Liegend, tools: &[Tool], settings: &Settings, w: &Wuns
                 // Ecken des Rahmens selbst zählen nicht
                 (flaeche(&luft) - erreicht(&luft, r) - (4.0 - std::f64::consts::PI) * r * r).max(0.0)
             }, g))).collect();
+            // Fräser, die ins Nachbarteil schneiden würden, nur nehmen, wenn es keinen anderen gibt
+            let luecke = abstand(&pts, &umrisse);
+            if kand.iter().any(|k| k.0.diameter <= luecke + 0.02) {
+                kand.retain(|k| k.0.diameter <= luecke + 0.02);
+            }
             nur_gute(&mut kand, 0.002 * ganz + 0.3);
             let Some(min) = kand.iter().map(|k| k.1).min_by(f64::total_cmp) else {
                 b.hinweise.push(format!("Außenkontur: kein Fräser reicht {} mm tief – ausgelassen.", fmt(tiefe)));
@@ -694,13 +853,26 @@ pub fn planen_liegend(l: &Liegend, tools: &[Tool], settings: &Settings, w: &Wuns
             }
         }
     }
+    let ops = zusammenfassen(ops);
     let mut p = Project { contours: b.contours, ops, tools: tools.to_vec(), settings: settings.clone(), stock: Some(w.rohteil.clone()), ..Default::default() };
     // ins Rohteil legen
-    let lage = einlegen(&mut p, &aussen, &w.rohteil, &mut b.hinweise);
+    let lage = if w.lage_fest {
+        let d = p.ops.iter().filter(|o| o.kind == OpKind::KonturAussen).filter_map(|o| p.tools.iter().find(|t| t.id == o.tool_id)).map(|t| t.diameter).fold(0.0, f64::max);
+        let rand = aussen.iter().flat_map(|&i| p.contours[i].pts.iter()).map(|q| w.rohteil.margin(*q)).fold(f64::INFINITY, f64::min);
+        if rand < -1e-6 {
+            b.hinweise.insert(0, format!("Achtung: Die Zeichnung ragt {} mm über das Rohteil hinaus.", fmt(-rand)));
+        } else if rand < d - 0.05 {
+            b.hinweise.push(format!("Am Rand sind nur {} mm Platz, der Fräser hat Ø{}. Er läuft dort über das Rohteil hinaus – Spannmittel beachten.", fmt(rand), fmt(d)));
+        }
+        super::anordnen::Abb::schieben(P::new(0.0, 0.0))
+    } else {
+        einlegen(&mut p, &aussen, &w.rohteil, &mut b.hinweise)
+    };
     analyze_nesting(&mut p.contours);
     p.ops = ordnen(&p);
     let prog = cam::generate(&p);
     b.hinweise.extend(prog.errors.iter().map(|e| format!("Fehler: {e}")));
+    b.hinweise.extend(prog.warnings.iter().filter(|w| w.contains("Nachbarteil")).map(|w| format!("Achtung: {w}")));
     let (zeit, mut fehlt) = vergleichen(&p, &prog, &h, l, z0, w, &lage);
     b.hinweise.append(&mut fehlt);
     // von oben nicht erreichbar

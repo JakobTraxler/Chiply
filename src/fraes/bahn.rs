@@ -198,15 +198,23 @@ impl Bahn {
         b
     }
 
-    pub fn paint(&self, p: &egui::Painter, o: Pos2, s: f32) {
+    /// `wahl`: gewählte Bearbeitung – sie leuchtet, die anderen treten zurück
+    pub fn paint(&self, p: &egui::Painter, o: Pos2, s: f32, wahl: Option<usize>) {
         let r = p.clip_rect().shrink(0.25);
         crate::theme::protect_clip(r);
         let p = &p.with_clip_rect(r);
         self.rest.paint(p, o, s, 0.0, mix([255, 60, 60], 0.75));
-        for (nets, c) in &self.ops {
+        let folge = (0..self.ops.len()).filter(|i| Some(*i) != wahl).chain(wahl.filter(|w| *w < self.ops.len()));
+        for i in folge {
+            let (nets, c) = &self.ops[i];
+            let stark = match wahl {
+                None => [(1.2, 0.95), (0.0, 0.38)],
+                Some(w) if w == i => [(2.6, 1.0), (0.0, 0.62)],
+                Some(_) => [(1.0, 0.36), (0.0, 0.14)],
+            };
             // nur was im Bild liegt, und alles in einem Netz
             let vis: Vec<&Net> = nets.iter().filter(|n| Rect::from_two_pos(Pos2::new(o.x + n.lo[0] * s, o.y - n.lo[1] * s), Pos2::new(o.x + n.hi[0] * s, o.y - n.hi[1] * s)).expand(2.0).intersects(r)).collect();
-            for (edge, f) in [(1.2, 0.95), (0.0, 0.38)] {
+            for (edge, f) in stark {
                 let mut m = egui::Mesh::default();
                 for n in &vis {
                     n.add_to(&mut m, o, s, edge, mix(*c, f));

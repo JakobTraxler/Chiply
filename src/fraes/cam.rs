@@ -51,11 +51,46 @@ pub struct Em {
     pub clearance: f64,
     /// Bearbeitung, die gerade erzeugt wird (Index in Project.ops)
     pub oi: usize,
+    pub stege: Vec<Steg>,
+}
+
+/// Lage eines Haltestegs (für Anzeige und Verschieben)
+#[derive(Clone, Copy, Debug)]
+pub struct Steg {
+    pub op: usize,
+    pub contour: usize,
+    /// Punkt auf der Kontur und Mitte der Bahn dort
+    pub p: P,
+    pub q: P,
+    pub z: f64,
+}
+
+/// Kontur als Linienzug, auf der dieser Punkt liegt?
+pub fn auf_kontur(c: &Contour, q: P) -> bool {
+    let b = c.bbox();
+    q.x > b.min.x - 0.1 && q.x < b.max.x + 0.1 && q.y > b.min.y - 0.1 && q.y < b.max.y + 0.1 && (0..c.pts.len()).any(|k| dist_point_seg(q, c.pts[k], c.pts[(k + 1) % c.pts.len()]) < 0.05)
+}
+
+/// nächster Punkt auf der Kontur
+pub fn naechster(c: &Contour, q: P) -> P {
+    let n = c.pts.len();
+    let mut best = (f64::INFINITY, q);
+    for k in 0..n {
+        let (a, b) = (c.pts[k], c.pts[(k + 1) % n]);
+        let d = b.sub(a);
+        let l = d.dot(d);
+        let t = if l > 1e-18 { (q.sub(a).dot(d) / l).clamp(0.0, 1.0) } else { 0.0 };
+        let p = a.lerp(b, t);
+        if p.dist(q) < best.0 {
+            best = (p.dist(q), p);
+        }
+    }
+    best.1
 }
 
 impl Em {
     pub fn new(safe_z: f64, clearance: f64) -> Self {
-        Em { mv: Vec::new(), pos: P3::new(0.0, 0.0, safe_z), safe_z, clearance, oi: 0 }
+        Em { mv: Vec::new(), pos: P3::new(0.0, 0.0, safe_z), safe_z, clearance, oi: 0, stege: Vec::new() }
     }
     pub fn comment(&mut self, s: String) {
         self.mv.push(Mv::Comment(s));
@@ -109,6 +144,7 @@ pub struct Program {
     pub moves: Vec<Mv>,
     pub warnings: Vec<String>,
     pub errors: Vec<String>,
+    pub stege: Vec<Steg>,
 }
 
 /// Tiefenstufen von z_top bis z_bottom
@@ -1106,6 +1142,7 @@ fn op_contour(em: &mut Em, p: &Project, op: &Operation, tool: &Tool, warn: &mut 
         rough: Vec<Vec<P>>,
         fin: Vec<Vec<P>>,
         region: Vec<Vec<P>>,
+        ci: usize,
     }
     let mut jobs: Vec<Job> = Vec::new();
     for &ci in &op.contours {
@@ -1129,7 +1166,7 @@ fn op_contour(em: &mut Em, p: &Project, op: &Operation, tool: &Tool, warn: &mut 
         }
         let rough = rough.into_iter().map(|l| orient(l, dr)).collect();
         let fin = if fa > 0.0 || troch { wall.into_iter().map(|l| orient(l, dw)).collect() } else { Vec::new() };
-        jobs.push(Job { rough, fin, region });
+        jobs.push(Job { rough, fin, region, ci });
     }
     let refp = op.start_pt.unwrap_or(em.pos.xy());
     let jobs = order_nearest(jobs, refp, |j| {
@@ -1161,8 +1198,14 @@ fn op_contour(em: &mut Em, p: &Project, op: &Operation, tool: &Tool, warn: &mut 
         let mut tab_pts: Vec<P> = Vec::new();
         for l in wall_loops {
             let w = LoopWalker::new(l);
-            let t = make_tabs(op, tool, &w, z_bottom, &[], 0.0);
-            tab_pts.extend(t.centers.iter().map(|&c| w.at(c)));
+            // von Hand gesetzte Stege dieser Kontur, sonst gleichmäßig verteilt
+            let c = &p.contours[job.ci];
+            let hand: Vec<P> = if op.tabs { op.tab_at.iter().copied().filter(|q| auf_kontur(c, *q)).collect() } else { Vec::new() };
+            let t = make_tabs(op, tool, &w, z_bottom, &hand, 4.0 * r + op.allowance.abs() + 1.0);
+            for q in t.centers.iter().map(|&c| w.at(c)) {
+                em.stege.push(Steg { op: em.oi, contour: job.ci, p: naechster(c, q), q, z: z_bottom + op.tab_height });
+                tab_pts.push(q);
+            }
         }
         let maxd = 2.0 * (fa + rho) + 0.5;
         for l in &rough {
@@ -1316,6 +1359,22 @@ fn op_pocket(em: &mut Em, p: &Project, op: &Operation, tool: &Tool, warn: &mut V
             };
             plan(seq, &cx)
         };
+        // Schlichtbahn an Wand und Inseln in voller Tiefe
+        let schlichten = |em: &mut Em, region: &Vec<Vec<P>>| {
+            if fa > 0.0 {
+                let fin = offset_region(region, r + op.allowance, tol);
+                fin_speed(em, tool, true);
+                let ft = fin_tool(tool);
+                for l in order_nearest(fin.into_iter().map(dir).collect(), em.pos.xy(), |l| l[0]) {
+                    let l = rotate_to_nearest(&l, op.start_pt.unwrap_or(em.pos.xy()));
+                    let l = if op.corners { dogbone(&l, region, r + op.allowance, op.corner_style) } else { l };
+                    em.comment("Schlichtbahn".into());
+                    finish_loop(em, &l, &fin_zs, op.z_top, &ft, &Tabs::none(), if op.corners { 0.0 } else { op.lead }, fa, if op.climb { 1.0 } else { -1.0 });
+                    em.retract_safe();
+                }
+                fin_speed(em, tool, false);
+            }
+        };
         let mut seq: Vec<Cut> = Vec::new();
         let mut cur = em.pos.xy();
         // Restmaterial: nur dort fräsen, wo ein größeres Werkzeug nicht hinkam
@@ -1445,6 +1504,16 @@ fn op_pocket(em: &mut Em, p: &Project, op: &Operation, tool: &Tool, warn: &mut V
                 }
                 let ae = (tool.diameter * op.adapt_pct.clamp(3.0, 60.0) / 100.0).max(0.02);
                 let rh = op.helix_pct.clamp(10.0, 95.0) / 100.0 * r;
+                // runde Tasche ohne Insel: eine einzige Spirale von der Mitte bis zur Wand, am Schluss ein voller Kreis
+                if let Some((m, rad)) = c.circle.filter(|k| islands.is_empty() && drill.map_or(true, |q| q.dist(k.0) < 0.05) && k.1 - d0 > rh + 0.01) {
+                    seq.push(Cut::Line(schaelspirale(m, if helix_on || drill.is_some() { rh } else { 0.0 }, rad - d0, ae, op.climb)));
+                    let zs_used = if op.stepdown <= 0.0 { layers(op.z_top, op.depth, tool.flute_len_eff().min(1.5 * tool.diameter).max(0.1)) } else { zs.clone() };
+                    let steps = mk(None, seq, op.depth / zs_used.len() as f64);
+                    run_plan(em, op, tool, &steps, &zs_used, &safe_link, p.settings.rapid_feed);
+                    em.retract_safe();
+                    schlichten(em, &region);
+                    continue;
+                }
                 // etwas Luft zur Wand für die Sehnen der Bahn, die Wandbahn am Schluss nimmt den Rest mit
                 let inside = |q: P| idx.inside(q) && idx.clear_of(q, d0 + 0.01);
                 let room = |q: P, m: f64| idx.inside(q) && idx.clear_of(q, d0 + m);
@@ -1561,21 +1630,31 @@ fn op_pocket(em: &mut Em, p: &Project, op: &Operation, tool: &Tool, warn: &mut V
         let steps = mk(None, seq, op.depth / zs_used.len() as f64);
         run_plan(em, op, tool, &steps, &zs_used, &safe_link, p.settings.rapid_feed);
         em.retract_safe();
-        // Schlichtbahn an Wand und Inseln in voller Tiefe
-        if fa > 0.0 {
-            let fin = offset_region(&region, r + op.allowance, tol);
-            fin_speed(em, tool, true);
-            let ft = fin_tool(tool);
-            for l in order_nearest(fin.into_iter().map(dir).collect(), em.pos.xy(), |l| l[0]) {
-                let l = rotate_to_nearest(&l, op.start_pt.unwrap_or(em.pos.xy()));
-                let l = if op.corners { dogbone(&l, &region, r + op.allowance, op.corner_style) } else { l };
-                em.comment("Schlichtbahn".into());
-                finish_loop(em, &l, &fin_zs, op.z_top, &ft, &Tabs::none(), if op.corners { 0.0 } else { op.lead }, fa, if op.climb { 1.0 } else { -1.0 });
-                em.retract_safe();
-            }
-            fin_speed(em, tool, false);
-        }
+        schlichten(em, &region);
     }
+}
+
+/// Schälen in einer runden Tasche: Spirale von `r0` bis `r1`, je Umdrehung um `ae` weiter, dann der ganze Kreis an der Wand
+fn schaelspirale(m: P, r0: f64, r1: f64, ae: f64, ccw: bool) -> Vec<P> {
+    let sgn = if ccw { 1.0 } else { -1.0 };
+    let mut l = vec![m];
+    let mut w = 0.0f64;
+    let mut rho = r0;
+    let schritt = |rho: f64| (2.0 * (1.0 - 0.002 / rho.max(0.05)).max(0.0).acos()).clamp(0.01, 0.25);
+    loop {
+        l.push(P::polar(m, rho, sgn * w));
+        if rho >= r1 - 1e-9 {
+            break;
+        }
+        let d = schritt(rho);
+        w += d;
+        rho = (rho + ae * d / (2.0 * PI)).min(r1);
+    }
+    // voller Kreis mit ein paar Grad Überlappung
+    let ganz = 2.0 * PI + 0.05;
+    let n = (ganz / schritt(r1)).ceil() as usize;
+    l.extend((1..=n).map(|k| P::polar(m, r1, sgn * (w + ganz * k as f64 / n as f64))));
+    l
 }
 
 /// Fase: Abstand Werkzeugmitte–Kante (zur Luftseite) und Tiefe der Spitze; None ohne Spitzenwinkel
@@ -1835,6 +1914,40 @@ fn op_thread(em: &mut Em, p: &Project, op: &Operation, tool: &Tool, warn: &mut V
 }
 
 /// Gesamtes Programm erzeugen
+/// Außenkontur: andere Teile näher als der Fräser breit ist? (Anzahl der Paare, kleinster Abstand)
+fn nachbar_zu_nah(p: &Project, op: &Operation, d: f64) -> Option<(usize, f64)> {
+    // nur die Umrisse, die nicht in einem anderen Teil liegen; grob genügt
+    let teile: Vec<(usize, Vec<P>, BBox)> = p.contours.iter().enumerate().filter(|(_, c)| c.closed && c.parent.is_none()).map(|(i, c)| (i, simplify(&c.pts, true, 0.02), c.bbox())).collect();
+    let mut n = 0;
+    let mut min = f64::INFINITY;
+    for &i in &op.contours {
+        let Some((_, a, ba)) = teile.iter().find(|t| t.0 == i) else { continue };
+        for (j, b, bb) in &teile {
+            // Paare nur einmal zählen
+            if *j == i || *j < i && op.contours.contains(j) || bb.min.x > ba.max.x + d || bb.max.x < ba.min.x - d || bb.min.y > ba.max.y + d || bb.max.y < ba.min.y - d {
+                continue;
+            }
+            // übereinander gezeichnet (z. B. erweiterte Taschen) ist kein Nachbar
+            if b.iter().any(|q| point_in_poly(*q, a)) || a.iter().any(|q| point_in_poly(*q, b)) {
+                continue;
+            }
+            let mut m = f64::INFINITY;
+            for (x, y) in [(a, b), (b, a)] {
+                for q in x.iter() {
+                    for k in 0..y.len() {
+                        m = m.min(dist_point_seg(*q, y[k], y[(k + 1) % y.len()]));
+                    }
+                }
+            }
+            if m > 0.01 && m < d - 0.05 {
+                n += 1;
+                min = min.min(m);
+            }
+        }
+    }
+    (n > 0).then_some((n, min))
+}
+
 pub fn generate(p: &Project) -> Program {
     let mut em = Em::new(p.settings.safe_z, p.settings.clearance);
     let mut warnings = Vec::new();
@@ -1857,6 +1970,11 @@ pub fn generate(p: &Project) -> Program {
         if op.contours.is_empty() {
             warnings.push(format!("{}: keine Konturen zugewiesen", op.name));
             continue;
+        }
+        if op.kind == OpKind::KonturAussen {
+            if let Some((n, d)) = nachbar_zu_nah(p, op, tool.diameter) {
+                warnings.push(format!("{}: Fräser Ø{} schneidet ins Nachbarteil – an {} {} sind es nur {} mm Abstand. Teile weiter auseinander legen oder kleineren Fräser nehmen.", op.name, fmt_num(tool.diameter), n, if n == 1 { "Stelle" } else { "Stellen" }, fmt_num((d * 100.0).round() / 100.0)));
+            }
         }
         if op.depth <= 0.0 && op.kind != OpKind::Fase {
             warnings.push(format!("{}: Tiefe ist 0", op.name));
@@ -1933,7 +2051,7 @@ pub fn generate(p: &Project) -> Program {
         em.mv.push(Mv::SpindleOff);
     }
     let _ = PI;
-    Program { moves: em.mv, warnings, errors }
+    Program { moves: em.mv, warnings, errors, stege: em.stege }
 }
 
 /// Grenzwerte des Werkzeugs anwenden (Schutz vor Tippfehlern): Arbeitskopien von Schritt und Werkzeug, mit Hinweisen

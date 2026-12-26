@@ -508,6 +508,79 @@ fn legen(leer: &Feld, formen: &[Vec<Form>], winkel: &[Vec<usize>], folge: &[usiz
     }
 }
 
+/// Jedes Teil einmal legen, Reihenfolge und Drehlage fest vorgegeben. Gibt Lagen und Kosten zurück:
+/// zuerst die Breite, bei gleicher Breite zählt, wie weit links die Teile im Mittel liegen (Lücken werden gefüllt).
+fn legen_fest(leer: &Feld, f: &mut Feld, tmp: &mut [Vec<u64>; 2], formen: &[Vec<Form>], gewicht: &[f64], folge: &[(usize, usize)], grenze: f64) -> Option<(Lauf, f64)> {
+    f.b.copy_from_slice(&leer.b);
+    let mut l = Lauf { lagen: Vec::with_capacity(folge.len()), rechts: 0 };
+    let mut mittel = 0.0;
+    for &(t, w) in folge {
+        let form = &formen[t][w];
+        let (x, y) = f.suche(form, 0, tmp)?;
+        f.setzen(form, x, y);
+        l.lagen.push((t, w, x, y));
+        l.rechts = l.rechts.max(x + form.spalten.len());
+        mittel += gewicht[t] * (x as f64 + form.spalten.len() as f64);
+        if l.rechts as f64 > grenze {
+            return None;
+        }
+    }
+    let k = l.rechts as f64 + 0.15 * mittel;
+    Some((l, k))
+}
+
+/// Anordnung verbessern: Teile tauschen, umreihen, drehen und behalten, was enger wird (anfangs auch leicht Schlechteres)
+fn verbessern(leer: &Feld, formen: &[Vec<Form>], gewicht: &[f64], start: &Lauf, saat: u64, ende: Instant) -> Option<(Lauf, f64)> {
+    let mut f = Feld { nx: leer.nx, ny: leer.ny, w: leer.w, b: leer.b.clone() };
+    let mut tmp = [vec![0u64; f.w], vec![0u64; f.w]];
+    let anfang = Instant::now();
+    let dauer = ende.saturating_duration_since(anfang).as_secs_f64().max(1e-3);
+    let mut z = saat.wrapping_mul(0x9E3779B97F4A7C15) | 1;
+    let mut r = move |m: usize| {
+        z ^= z << 13;
+        z ^= z >> 7;
+        z ^= z << 17;
+        ((z >> 11) % m as u64) as usize
+    };
+    let mut folge: Vec<(usize, usize)> = start.lagen.iter().map(|l| (l.0, l.1)).collect();
+    let n = folge.len();
+    let (mut best, mut jetzt) = {
+        let e = legen_fest(leer, &mut f, &mut tmp, formen, gewicht, &folge, f64::INFINITY)?;
+        let k = e.1;
+        (e, k)
+    };
+    loop {
+        let t = anfang.elapsed().as_secs_f64() / dauer;
+        if t >= 1.0 {
+            return Some(best);
+        }
+        let mut neu = folge.clone();
+        for _ in 0..1 + (r(4) == 0) as usize {
+            let (i, j) = (r(n), r(n));
+            match r(4) {
+                0 => neu.swap(i, j),
+                1 => {
+                    let x = neu.remove(i);
+                    neu.insert(j, x);
+                }
+                _ => neu[i].1 = r(formen[neu[i].0].len()),
+            }
+        }
+        // erlaubte Verschlechterung nimmt bis null ab
+        let warm = 0.05 * best.1 * (1.0 - t).powi(2);
+        let darf = jetzt + warm * (r(1000) as f64 / 1000.0).powi(2);
+        if let Some((l, k)) = legen_fest(leer, &mut f, &mut tmp, formen, gewicht, &neu, darf) {
+            if k <= darf {
+                folge = neu;
+                jetzt = k;
+                if k < best.1 {
+                    best = (l, k);
+                }
+            }
+        }
+    }
+}
+
 pub fn planen(a: &Auftrag) -> Plan {
     let bb = a.rohteil.bbox();
     let (bw, bh) = (bb.max.x - bb.min.x - 2.0 * a.rand, bb.max.y - bb.min.y - 2.0 * a.rand);
@@ -577,9 +650,13 @@ pub fn planen(a: &Auftrag) -> Plan {
     let mut formen: Vec<Vec<Form>> = a.teile.iter().zip(&winkel).map(|(t, w)| w.iter().enumerate().map(|(k, w)| rastern(t, ab / 2.0, *w, k, z)).collect()).collect();
     let flaeche: Vec<f64> = a.teile.iter().map(|t| t.iter().map(|l| area(l).abs()).sum()).collect();
     let nw = winkel[0].len();
+    let n = a.teile.len();
     // welche Drehlagen gemeinsam probiert werden
     let mut saetze: Vec<Vec<usize>> = vec![(0..nw).collect()];
-    let ende = Instant::now() + Duration::from_secs_f64(a.zeit.max(0.2));
+    let schluss = Instant::now() + Duration::from_secs_f64(a.zeit.max(0.2));
+    // beim Ausrichten geht der größte Teil der Zeit ins Verbessern
+    let feilen = n > 1 && !a.fuellen;
+    let ende = if feilen { Instant::now() + Duration::from_secs_f64(a.zeit.max(0.2) * 0.25) } else { schluss };
     let mut np = 0;
     if a.fuellen && a.teile.len() == 1 && a.hoechstens == 0 {
         let p = paare(&formen[0], ende);
@@ -608,7 +685,6 @@ pub fn planen(a: &Auftrag) -> Plan {
         saetze.extend((0..nw.min(2)).map(|k| vec![k]));
     }
     // Reihenfolgen: große zuerst, lange zuerst, danach zufällige Tausche
-    let n = a.teile.len();
     let mass = |t: usize| (formen[t][0].spalten.len().max(formen[t][0].hoehe)) as f64;
     let mut gross: Vec<usize> = (0..n).collect();
     gross.sort_by(|p, q| flaeche[*q].total_cmp(&flaeche[*p]));
@@ -671,6 +747,20 @@ pub fn planen(a: &Auftrag) -> Plan {
     alle.sort_by_key(|x| x.0);
     for (_, l) in alle {
         if besser(&l, &best) {
+            best = Some(l);
+        }
+    }
+    if let Some(b) = best.as_ref().filter(|b| feilen && b.lagen.len() == n) {
+        let summe: f64 = flaeche.iter().sum::<f64>().max(1e-9);
+        let gewicht: Vec<f64> = flaeche.iter().map(|f| f / summe).collect();
+        let neu: Vec<Option<(Lauf, f64)>> = std::thread::scope(|sc| {
+            let h: Vec<_> = (0..kerne).map(|k| sc.spawn({
+                let (leer, formen, gewicht) = (&leer, &formen, &gewicht);
+                move || verbessern(leer, formen, gewicht, b, k as u64 + 1, schluss)
+            })).collect();
+            h.into_iter().map(|h| h.join().ok().flatten()).collect()
+        });
+        if let Some((l, _)) = neu.into_iter().flatten().min_by(|p, q| p.1.total_cmp(&q.1)) {
             best = Some(l);
         }
     }

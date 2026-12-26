@@ -5,7 +5,7 @@ use crate::simkit::FERTIG3;
 use super::auto::{self, Loch, Wunsch};
 use super::geom::P;
 use super::model::{Rohteil, Settings, Tool};
-use crate::step::koerper::{dxf, Ablage, Hoehen, Koerper};
+use crate::step::koerper::{an_null, dxf, Ablage, Hoehen, Koerper, Teil};
 use crate::uikit::{komma, LINE, MUTED};
 use crate::view3d::{Cam3, BG3};
 use egui::{Color32, Pos2, Rect, RichText, Sense, Vec2};
@@ -27,6 +27,12 @@ pub struct Teil3d {
     tiefer: bool,
     lage: Option<Ablage>,
     cam: Cam3,
+    /// Linien, die in die Zeichnung kommen, an ihrem Platz im Teil
+    linien: Vec<Vec<[f64; 3]>>,
+    /// zur vorhandenen Zeichnung dazu statt sie zu ersetzen
+    pub dazu: bool,
+    /// so viele Dateien kommen danach noch
+    pub rest: usize,
     /// Kamerafahrt nach der Wahl: Beginn, Startwinkel
     fahrt: Option<(Instant, f64, f64)>,
     /// „G-Code automatisch“: Rohteil und Wünsche
@@ -116,7 +122,7 @@ impl Teil3d {
 
     fn auto_start(&mut self) {
         let (Some(a), Some(ab)) = (self.auto.as_mut(), self.lage) else { return };
-        let w = Wunsch { rohteil: a.rohteil.clone(), durch: a.durch, planen: a.planen, stege: a.stege, fasen: a.fasen, gewinde: a.loecher.iter().filter(|l| l.3).map(|l| l.0).collect() };
+        let w = Wunsch { rohteil: a.rohteil.clone(), durch: a.durch, planen: a.planen, stege: a.stege, fasen: a.fasen, gewinde: a.loecher.iter().filter(|l| l.3).map(|l| l.0).collect(), lage_fest: false, ohne_aussen: false };
         let (k, tools, set) = (self.k.clone(), a.tools.clone(), a.settings.clone());
         let (tx, rx) = channel();
         std::thread::spawn(move || {
@@ -247,7 +253,10 @@ impl Teil3d {
             maus: None,
             wahl: None,
             viertel: 0,
-            tiefer: false,
+            tiefer: true,
+            linien: Vec::new(),
+            dazu: false,
+            rest: 0,
             lage: None,
             cam: Cam3 { yaw: -0.6, elev: 0.65, ..Cam3::default() },
             fahrt: None,
@@ -278,6 +287,24 @@ impl Teil3d {
         }
         self.netz = Arc::new(m);
         self.maus = None;
+        self.linien_neu();
+    }
+
+    fn linien_neu(&mut self) {
+        self.linien.clear();
+        if self.auto.is_some() {
+            return;
+        }
+        let (Some(i), Some(ab)) = (self.wahl, self.lage.as_ref()) else { return };
+        for (t, z) in self.k.zeichnung_z(i, ab, self.tiefer) {
+            let kreis = |c: crate::geom::P, r: f64, a: f64, w: f64| (0..=48).map(|k| a + w * k as f64 / 48.0).map(|t| [c.x + r * t.cos(), c.y + r * t.sin(), z]).collect::<Vec<_>>();
+            self.linien.push(match t {
+                Teil::Linie(p, q) => vec![[p.x, p.y, z], [q.x, q.y, z]],
+                Teil::Kreis(c, r) => kreis(c, r, 0.0, std::f64::consts::TAU),
+                Teil::Bogen(c, r, a, b) => kreis(c, r, a, (b - a).rem_euclid(std::f64::consts::TAU)),
+                Teil::Zug(p) => p.iter().map(|p| [p.x, p.y, z]).collect(),
+            });
+        }
     }
 
     fn einpassen(&mut self, rect: Rect) {
@@ -331,7 +358,9 @@ impl Teil3d {
     }
 
     fn zeichnung(&self) -> Option<String> {
-        Some(dxf(&self.k.zeichnung(self.wahl?, self.lage.as_ref()?, self.tiefer)))
+        let mut t = self.k.zeichnung(self.wahl?, self.lage.as_ref()?, self.tiefer);
+        an_null(&mut t);
+        Some(dxf(&t))
     }
 
     pub fn zeigen(&mut self, ctx: &egui::Context) -> Ergebnis {
@@ -343,6 +372,8 @@ impl Teil3d {
                     self.baue();
                     if self.auto.is_some() {
                         self.auto_vorbereiten();
+                    } else if let Some(i) = self.k.beste_oberseite() {
+                        self.waehle(i); // Vorschlag, eine andere Fläche geht genauso
                     }
                     if let Some(i) = std::env::var("CHIPLY_FLAECHE").ok().and_then(|v| v.parse().ok()) {
                         self.waehle(i); // nur für Bildschirmfotos
@@ -366,9 +397,12 @@ impl Teil3d {
         let name = self.pfad.file_name().unwrap_or_default().to_string_lossy().to_string();
         let w = egui::Window::new(format!("{} – {name}", if self.auto.is_some() { "G-Code automatisch" } else { "3D-Teil in Zeichnung umwandeln" })).id(egui::Id::new("teil3d")).order(egui::Order::Foreground).open(&mut offen).collapsible(false).resizable(false).fixed_size(size).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO);
         w.show(ctx, |ui| {
-            let schritt = if self.wahl.is_some() { "2. So wird das Teil gefräst: Die blaue Fläche liegt oben. Andere Fläche anklicken geht auch." } else { "1. Klicke die ebene Fläche an, die beim Fräsen oben liegen soll." };
+            let schritt = if self.wahl.is_some() { "Die blaue Fläche liegt beim Fräsen oben. Passt das nicht, eine andere ebene Fläche anklicken." } else { "Klicke die ebene Fläche an, die beim Fräsen oben liegen soll." };
             let schritt = if self.auto.is_some() { "Die farbige Fläche liegt beim Fräsen oben. Passt das nicht, eine andere ebene Fläche anklicken." } else { schritt };
             ui.label(RichText::new(schritt.replace("blaue ", "farbige ")).size(14.5).strong());
+            if self.rest > 0 {
+                ui.label(RichText::new(format!("Danach {} noch {} {}.", if self.rest == 1 { "kommt" } else { "kommen" }, self.rest, if self.rest == 1 { "Datei" } else { "Dateien" })).size(12.5).color(MUTED));
+            }
             ui.add_space(4.0);
             if self.auto.is_some() {
                 ui.horizontal_top(|ui| {
@@ -399,9 +433,14 @@ impl Teil3d {
                     self.baue();
                     self.cam.fitted = false;
                 }
-                ui.add_enabled(da, egui::Checkbox::new(&mut self.tiefer, "Taschen und Absätze darunter mitnehmen")).on_hover_text("Nimmt auch die Ränder tiefer liegender, paralleler Flächen mit, zum Beispiel eine Bohrung im Taschenboden. Die Tiefe stellst du danach bei der Bearbeitung ein.");
+                if ui.add_enabled(da, egui::Checkbox::new(&mut self.tiefer, "Linien auf allen Ebenen")).on_hover_text("Nimmt auch die Linien mit, die höher oder tiefer liegen als die gewählte Fläche: Taschenböden, Absätze, Bohrungen im Taschenboden, Ränder von Fasen und Senkungen. Ausgeschaltet kommt nur der Umriss der gewählten Fläche mit. Die Tiefe stellst du danach bei der Bearbeitung ein.").changed() {
+                    self.linien_neu();
+                }
+                if da {
+                    ui.label(RichText::new("Orange Linien kommen in die Zeichnung").size(12.5).color(MUTED));
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let b = egui::Button::new(RichText::new("In Fräsen übernehmen").strong().color(crate::theme::ON_ACCENT)).fill(crate::theme::accent());
+                    let b = egui::Button::new(RichText::new(if self.dazu { "Zur Zeichnung dazu" } else { "In Fräsen übernehmen" }).strong().color(crate::theme::ON_ACCENT)).fill(crate::theme::accent());
                     if ui.add_enabled(da, b).clicked() {
                         if let Some(d) = self.zeichnung() {
                             erg = Ergebnis::Nehmen(d);
@@ -476,6 +515,11 @@ impl Teil3d {
         let mut ms = vec![self.netz.clone()];
         ms.extend(self.maus.iter().map(|m| m.1.clone()));
         crate::gl3d::paint(painter, rect, &self.cam, ms);
+        let mitte = rect.center() + self.cam.pan;
+        for l in &self.linien {
+            let pts: Vec<Pos2> = l.iter().map(|p| self.cam.view(*p)).map(|q| Pos2::new(mitte.x + (q[0] * self.cam.s) as f32, mitte.y - (q[1] * self.cam.s) as f32)).collect();
+            painter.with_clip_rect(rect).add(egui::Shape::line(pts, egui::Stroke::new(2.2f32, Color32::from_rgb(255, 140, 20))));
+        }
         if hit.is_some() && eben.is_none() {
             painter.text(rect.center_bottom() - Vec2::new(0.0, 30.0), egui::Align2::CENTER_BOTTOM, "Diese Fläche ist gekrümmt – bitte eine ebene Fläche wählen", egui::FontId::proportional(13.0), Color32::from_gray(200));
         }

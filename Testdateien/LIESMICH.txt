@@ -97,3 +97,11 @@ auto_platte.step / auto_stufen.step
     3D-Teile für den Fräsbereich → „G-Code automatisch“.
 welle.step / buchse.stp
     im Drehbereich laden → „G-Code automatisch“.
+test_auto_lagerplatte.step
+    Lagerplatte 120 x 90 x 16 für „Automatik“ im Fräsbereich.
+test_auffuellen_winkel.dxf
+    ein Winkel: Rohteil einzeichnen, Bearbeitungen anlegen, „Auf Platte“ → auffüllen.
+test_ausrichten_10_teile.dxf
+    zehn Teile zum Ausrichten; die Laschen passen ins U, wenn der Fräser klein genug ist.
+ebenen_fasen.step
+    Linien auf mehreren Ebenen zum Umwandeln in eine Zeichnung.

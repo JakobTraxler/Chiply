@@ -2417,7 +2417,7 @@ fn auto_program_matches_the_model() {
         let k = auto_teil(datei);
         let i = k.beste_oberseite().unwrap();
         let ab = k.ablage(i, 0).unwrap();
-        let w = Wunsch { rohteil: r, durch: 0.3, planen: planen_oben, stege: true, fasen: true, gewinde: vec![6.8] };
+        let w = Wunsch { rohteil: r, durch: 0.3, planen: planen_oben, stege: true, fasen: true, gewinde: vec![6.8], lage_fest: false, ohne_aussen: false };
         let mut tools = default_tools();
         tools.push(Tool { id: 11, name: "Fräser 12".into(), kind: ToolKind::Schaftfraeser, diameter: 12.0, feed: 1500.0, plunge: 300.0, stepdown: 3.0, flute_len: 26.0, ..Tool::default() });
         let t0 = std::time::Instant::now();
@@ -2436,4 +2436,135 @@ fn auto_program_matches_the_model() {
         assert!(!e.ops.is_empty());
         assert!(!e.hinweise.iter().any(|h| h.starts_with("Achtung") || h.starts_with("Fehler") || h.starts_with("Nicht fertig") || h.contains("ausgelassen")), "{datei}: {:?}", e.hinweise);
     }
+}
+
+/// Aus einer flachen Zeichnung mit eigenen Tiefen: gleiche Prüfung wie beim 3D-Teil, Teile bleiben liegen
+#[test]
+fn auto_from_a_drawing_with_depths() {
+    use crate::fraes::auto::*;
+    let kreis = |x: f64, y: f64, r: f64| Contour { pts: circle_points(P::new(x, y), r, 0.002), closed: true, circle: Some((P::new(x, y), r)), depth: 0, parent: None, from_sketch: false, group: 0 };
+    let recht = |x: f64, y: f64, w: f64, h: f64| Contour { pts: vec![P::new(x, y), P::new(x + w, y), P::new(x + w, y + h), P::new(x, y + h)], closed: true, circle: None, depth: 0, parent: None, from_sketch: false, group: 0 };
+    let mut cs = Vec::new();
+    let mut art = Vec::new();
+    for x in [10.0, 110.0] {
+        for (c, b) in [
+            (recht(x, 10.0, 80.0, 60.0), Boden::Steht),
+            (kreis(x + 10.0, 20.0, 3.3), Boden::Durch),
+            (kreis(x + 70.0, 60.0, 6.0), Boden::Tief(4.0)),
+            (kreis(x + 70.0, 60.0, 3.3), Boden::Durch),
+            (recht(x + 25.0, 20.0, 34.0, 30.0), Boden::Tief(5.0)),
+            (kreis(x + 42.0, 35.0, 5.0), Boden::Steht),
+        ] {
+            cs.push(c);
+            art.push(b);
+        }
+    }
+    let r = Rohteil { rund: false, c: P::new(100.0, 40.0), w: 200.0, h: 80.0, z: 10.0 };
+    let w = Wunsch { rohteil: r, durch: 0.3, planen: false, stege: true, fasen: false, gewinde: vec![], lage_fest: true, ohne_aussen: false };
+    let (l, lose) = aus_zeichnung(&cs, &art, 10.0, None);
+    assert_eq!(lose, 0);
+    let e = planen_liegend(&l, &default_tools(), &Settings::default(), &w).unwrap();
+    for o in &e.ops {
+        println!("   T{:<2} {:<28} {:?} Z {:.2} tief {:.2} Konturen {} Inseln {}", o.tool_id, o.name, o.kind, o.z_top, o.depth, o.contours.len(), o.islands.len());
+    }
+    println!("{:?}", e.hinweise);
+    assert!(!e.hinweise.iter().any(|h| h.starts_with("Achtung") || h.starts_with("Fehler") || h.starts_with("Nicht fertig") || h.contains("ausgelassen")), "{:?}", e.hinweise);
+    let a: Vec<&Operation> = e.ops.iter().filter(|o| o.kind == OpKind::KonturAussen).collect();
+    assert!(a.len() == 1 && a[0].contours.len() == 2, "beide Teile in einer Bearbeitung");
+    // liegt noch, wo es war
+    let b = e.contours[a[0].contours[0]].bbox();
+    assert!((b.min.y - 10.0).abs() < 1e-3 && ((b.min.x - 10.0).abs() < 1e-3 || (b.min.x - 110.0).abs() < 1e-3));
+    // 4 mm Abstand: der Ø6 passt nicht dazwischen, die Automatik nimmt den Ø3
+    let eng = vec![recht(10.0, 10.0, 40.0, 40.0), recht(54.0, 10.0, 40.0, 40.0)];
+    let (l, _) = aus_zeichnung(&eng, &[Boden::Steht, Boden::Steht], 4.0, None);
+    let r = Rohteil { rund: false, c: P::new(52.0, 30.0), w: 104.0, h: 60.0, z: 4.0 };
+    let e = planen_liegend(&l, &default_tools(), &Settings::default(), &Wunsch { rohteil: r, ..w.clone() }).unwrap();
+    assert!(e.ops.len() == 1 && e.ops[0].tool_id == 1 && !e.hinweise.iter().any(|h| h.contains("Nachbarteil")), "{:?}", e.hinweise);
+    // zu nah nebeneinander: Warnung
+    let mut p = Project { contours: vec![recht(0.0, 0.0, 40.0, 40.0), recht(45.0, 0.0, 40.0, 40.0)], tools: default_tools(), ..Default::default() };
+    let mut o = Operation::new(OpKind::KonturAussen, 2, vec![0, 1]);
+    o.depth = 3.0;
+    p.ops = vec![o];
+    analyze_nesting(&mut p.contours);
+    assert!(generate(&p).warnings.iter().any(|w| w.contains("Nachbarteil")), "Ø6 bei 5 mm Abstand");
+    p.contours[1] = recht(47.0, 0.0, 40.0, 40.0);
+    analyze_nesting(&mut p.contours);
+    assert!(!generate(&p).warnings.iter().any(|w| w.contains("Nachbarteil")), "Ø6 bei 7 mm Abstand");
+    // nur Löcher, kein Umriss: die Platte selbst ist das Teil
+    let r = Rohteil { rund: false, c: P::new(50.0, 40.0), w: 100.0, h: 80.0, z: 6.0 };
+    let cs = vec![kreis(20.0, 20.0, 4.0), kreis(60.0, 50.0, 10.0)];
+    let rand = vec![P::new(0.0, 0.0), P::new(100.0, 0.0), P::new(100.0, 80.0), P::new(0.0, 80.0)];
+    let (l, _) = aus_zeichnung(&cs, &[Boden::Durch, Boden::Tief(3.0)], 6.0, Some(rand));
+    let w = Wunsch { rohteil: r, durch: 0.3, planen: false, stege: true, fasen: false, gewinde: vec![], lage_fest: true, ohne_aussen: true };
+    let e = planen_liegend(&l, &default_tools(), &Settings::default(), &w).unwrap();
+    println!("{:?} {:?}", e.ops.iter().map(|o| o.name.clone()).collect::<Vec<_>>(), e.hinweise);
+    assert!(e.ops.len() == 2 && e.ops.iter().all(|o| o.kind != OpKind::KonturAussen) && e.hinweise.is_empty(), "{:?}", e.hinweise);
+}
+
+/// Schälen in einer runden Tasche: eine Spirale bis zum Vollkreis, kein Abheben zwischendurch, alles geräumt
+#[test]
+fn peeling_a_round_pocket_never_lifts() {
+    let c = P::new(50.0, 40.0);
+    for st in [PocketStrategy::Adaptiv, PocketStrategy::AdaptivSpeed] {
+        let mut p = Project { contours: vec![Contour { pts: circle_points(c, 35.0, 0.002), closed: true, circle: Some((c, 35.0)), depth: 0, parent: None, from_sketch: false, group: 0 }], tools: default_tools(), ..Default::default() };
+        let mut o = Operation::new(OpKind::Tasche, 2, vec![0]);
+        o.strategy = st;
+        o.entry = Entry::Helix;
+        o.depth = 4.0;
+        o.stepdown = 4.0;
+        p.ops = vec![o];
+        let prog = generate(&p);
+        assert!(prog.errors.is_empty() && prog.warnings.is_empty(), "{:?}", prog.warnings);
+        // Eilgänge unter der Oberfläche: keiner
+        let (segs, total) = timed(&prog.moves, P3::new(0.0, 0.0, 5.0), 3000.0);
+        let tief = segs.iter().filter(|s| s.rapid && s.a.z.min(s.b.z) < -1e-6 && s.a.xy().dist(s.b.xy()) > 1e-6).count();
+        let ab = segs.windows(2).filter(|w| w[0].a.z < -3.9 && w[1].b.z > w[0].b.z + 0.1).count();
+        println!("{:?}: {:.0} s, Eilgänge am Grund {tief}, Abheben {ab}", st, total);
+        assert!(tief == 0 && ab <= 1);
+        let mut hm = HeightMap::with_res(BBox { min: P::new(10.0, 0.0), max: P::new(90.0, 80.0) }, 0.0, -5.0, 800.0);
+        hm.advance(&segs, total + 1.0);
+        for (q, h) in hm_cells(&hm) {
+            let d = q.dist(c);
+            if d < 34.85 {
+                assert!(h < -3.99, "{q:?} steht noch ({h})");
+            } else if d > 35.15 {
+                assert!(h > -1e-6, "{q:?} zu weit");
+            }
+        }
+    }
+}
+
+/// Haltestege von Hand: sitzen, wo man sie hinschiebt, und wandern mit den Kopien
+#[test]
+fn hand_placed_tabs_stay_and_follow_copies() {
+    use crate::fraes::anordnen;
+    let recht = Contour { pts: vec![P::new(0.0, 0.0), P::new(60.0, 0.0), P::new(60.0, 40.0), P::new(0.0, 40.0)], closed: true, circle: None, depth: 0, parent: None, from_sketch: false, group: 0 };
+    let loch = |x: f64| Contour { pts: circle_points(P::new(x, 20.0), 4.0, 0.002), closed: true, circle: Some((P::new(x, 20.0), 4.0)), depth: 1, parent: Some(0), from_sketch: false, group: 0 };
+    let mut p = Project { contours: vec![recht, loch(12.0)], tools: default_tools(), ..Default::default() };
+    let mut o = Operation::new(OpKind::KonturAussen, 2, vec![0]);
+    o.depth = 5.0;
+    o.tabs = true;
+    let mut b = Operation::new(OpKind::Kreistasche, 2, vec![1]);
+    b.depth = 5.0;
+    p.ops = vec![b, o];
+    assert_eq!(generate(&p).stege.len(), 4, "gleichmäßig verteilt");
+    p.ops[1].tab_at = vec![P::new(20.0, 0.0), P::new(45.0, 40.0)];
+    let s = generate(&p).stege;
+    assert!(s.len() == 2 && s.iter().any(|s| s.p.dist(P::new(20.0, 0.0)) < 0.05) && s.iter().any(|s| s.p.dist(P::new(45.0, 40.0)) < 0.05), "{s:?}");
+    // Kopie, um 90° gedreht
+    let mut a = anordnen::Abb::drehen(90.0, P::new(0.0, 0.0));
+    a.t = P::new(200.0, 0.0);
+    let alle: std::collections::BTreeSet<usize> = [0, 1].into();
+    anordnen::kopieren(&mut p, &alle, &[a]);
+    let s = generate(&p).stege;
+    assert!(s.len() == 4 && s.iter().any(|s| s.p.dist(P::new(200.0, 20.0)) < 0.05), "{s:?}");
+    // nur die Zeichnung kopiert, Bearbeitungen danach übertragen
+    let mut q = p.clone();
+    q.ops.iter_mut().for_each(|o| o.contours.truncate(1));
+    analyze_nesting(&mut q.contours);
+    let teile = crate::fraes::platte::teile(&q, &(0..4).collect());
+    assert_eq!(teile.len(), 2);
+    let v = teile.iter().find(|t| t.contains(&0)).unwrap().clone();
+    assert_eq!(anordnen::uebertragen(&mut q, &v, &teile), (1, 2));
+    assert!(q.ops.iter().all(|o| o.contours.len() == 2));
 }

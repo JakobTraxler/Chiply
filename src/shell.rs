@@ -696,19 +696,17 @@ fn nav_item(ui: &mut egui::Ui, icon: Icon, label: &str, sub: Option<&str>, sel: 
     let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), h), Sense::click());
     let rr = theme::rounding() + 2.0;
     if sel {
-        ui.painter().rect_filled(r, rr, theme::accent_soft());
-        let bar = egui::Rect::from_min_size(r.left_top() + Vec2::new(0.0, 12.0), Vec2::new(3.0, h - 24.0));
-        ui.painter().rect_filled(bar, 2.0, acc);
+        ui.painter().rect_filled(r, rr, acc);
     } else if resp.hovered() {
         ui.painter().rect_filled(r, rr, Color32::from_rgb(32, 35, 42));
     }
-    let col = if sel { acc } else if resp.hovered() { TEXT } else { Color32::from_rgb(175, 181, 192) };
+    let col = if sel { theme::ON_ACCENT } else if resp.hovered() { TEXT } else { Color32::from_rgb(175, 181, 192) };
     let ir = egui::Rect::from_center_size(egui::pos2(r.center().x, r.top() + 21.0), Vec2::new(30.0, 23.0));
     icons::paint(ui.painter(), ir, icon, col);
-    ui.painter().text(egui::pos2(r.center().x, r.bottom() - 7.0), egui::Align2::CENTER_BOTTOM, label, egui::FontId::proportional(12.0), if sel { TEXT } else { col });
+    ui.painter().text(egui::pos2(r.center().x, r.bottom() - 7.0), egui::Align2::CENTER_BOTTOM, label, egui::FontId::proportional(12.0), col);
     if sub.is_some() {
         // offene Skizze
-        ui.painter().circle_filled(r.right_top() + Vec2::new(-12.0, 11.0), 4.0, acc);
+        ui.painter().circle_filled(r.right_top() + Vec2::new(-12.0, 11.0), 4.0, if sel { theme::ON_ACCENT } else { acc });
     }
     resp
 }
