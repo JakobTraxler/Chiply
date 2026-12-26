@@ -1,7 +1,7 @@
 //! Tabs: mehrere Fräsprojekte gleichzeitig offen.
 
 use super::*;
-use crate::uikit::{blatt_leiste, blatt_schliessen, BlattAkt};
+use crate::uikit::{neue_nummer, BlattInfo};
 
 /// was zu einem Projekt gehört
 struct Blatt {
@@ -16,12 +16,13 @@ struct Blatt {
 pub struct Blaetter {
     /// None = das sichtbare
     alle: Vec<Option<Blatt>>,
+    /// Nummern dazu, für die gemeinsame Tab-Leiste
+    nr: Vec<u64>,
     aktiv: usize,
-    zu: Option<usize>,
 }
 
 fn name(p: &Project) -> String {
-    if p.source_name.is_empty() { "Neues Projekt".into() } else { p.source_name.clone() }
+    if p.source_name.is_empty() { "Neues Frästeil".into() } else { p.source_name.clone() }
 }
 
 impl App {
@@ -39,7 +40,10 @@ impl App {
         self.auto_zeichnung = None;
         self.auto_bericht = None;
         self.prog_key.clear();
-        self.rechnet = None;
+        if let Some(r) = self.rechnet.take() {
+            r.3.abbrechen();
+        }
+        self.original = None;
         self.sim_dann = false;
         self.prog = None;
         self.preview_hm = None;
@@ -85,12 +89,11 @@ impl App {
     }
 
     /// leeres Projekt in einem neuen Tab
-    pub(super) fn blatt_neu(&mut self) {
-        if self.blaetter.alle.is_empty() {
-            self.blaetter.alle.push(None);
-        }
+    pub fn blatt_neu(&mut self) {
+        self.blatt_anfang();
         let p = Project { tools: self.project.tools.clone(), settings: self.project.settings.clone(), ..Default::default() };
         self.blaetter.alle.push(Some(Blatt { project: p, undo: Vec::new(), redo: Vec::new(), committed: String::new(), modell: None }));
+        self.blaetter.nr.push(neue_nummer());
         self.blatt_wechsel(self.blaetter.alle.len() - 1);
     }
 
@@ -105,40 +108,56 @@ impl App {
             self.blatt_wechsel(if i > 0 { i - 1 } else { 1 });
         }
         self.blaetter.alle.remove(i);
+        self.blaetter.nr.remove(i);
         if self.blaetter.aktiv > i {
             self.blaetter.aktiv -= 1;
         }
     }
 
-    pub(super) fn blaetter_leiste(&mut self, ctx: &egui::Context) {
+    fn blatt_anfang(&mut self) {
         if self.blaetter.alle.is_empty() {
             self.blaetter.alle.push(None);
+            self.blaetter.nr.push(neue_nummer());
         }
-        let namen: Vec<String> = self.blaetter.alle.iter().map(|b| name(b.as_ref().map_or(&self.project, |b| &b.project))).collect();
-        match blatt_leiste(ctx, "blaetter_m", &namen, self.blaetter.aktiv) {
-            Some(BlattAkt::Wahl(i)) => self.blatt_wechsel(i),
-            Some(BlattAkt::Neu) => self.blatt_neu(),
-            Some(BlattAkt::Zu(i)) => {
-                let leer = self.blaetter.alle[i].as_ref().map_or(&self.project, |b| &b.project).contours.is_empty();
-                if leer {
-                    self.blatt_zu(i);
-                } else {
-                    self.blaetter.zu = Some(i);
-                }
-            }
-            None => {}
+    }
+
+    /// alle offenen Projekte für die gemeinsame Tab-Leiste
+    pub fn blatt_liste(&mut self) -> Vec<BlattInfo> {
+        self.blatt_anfang();
+        let b = &self.blaetter;
+        b.alle.iter().zip(&b.nr).enumerate().map(|(i, (b, nr))| {
+            let p = b.as_ref().map_or(&self.project, |b| &b.project);
+            BlattInfo { nr: *nr, name: name(p), leer: p.contours.is_empty(), aktiv: i == self.blaetter.aktiv }
+        }).collect()
+    }
+
+    /// Projekt zeigen; false, wenn das gerade nicht geht
+    pub fn blatt_zeigen(&mut self, nr: u64) -> bool {
+        let Some(i) = self.blaetter.nr.iter().position(|n| *n == nr) else { return false };
+        if i != self.blaetter.aktiv && !self.blatt_frei() {
+            return false;
         }
-        if let Some(i) = self.blaetter.zu {
-            match blatt_schliessen(ctx, "blatt_zu_m", namen.get(i).map_or("", |n| n)) {
-                Some(true) => {
-                    self.blaetter.zu = None;
-                    if i < self.blaetter.alle.len() {
-                        self.blatt_zu(i);
-                    }
-                }
-                Some(false) => self.blaetter.zu = None,
-                None => {}
-            }
+        self.blatt_wechsel(i);
+        true
+    }
+
+    /// Darf das sichtbare Projekt verlassen werden? Mit verbundener Maschine nicht.
+    pub fn blatt_frei(&mut self) -> bool {
+        if self.mode == Mode::Maschine && self.machine_connected() {
+            self.status = "Erst die Verbindung zur Maschine trennen, dann das Projekt wechseln.".into();
+            return false;
         }
+        self.mode = Mode::Cam;
+        true
+    }
+
+    pub fn blatt_schliessen(&mut self, nr: u64) -> bool {
+        let Some(i) = self.blaetter.nr.iter().position(|n| *n == nr) else { return true };
+        if i == self.blaetter.aktiv && self.mode == Mode::Maschine && self.machine_connected() {
+            self.status = "Erst die Verbindung zur Maschine trennen, dann das Projekt schließen.".into();
+            return false;
+        }
+        self.blatt_zu(i);
+        true
     }
 }

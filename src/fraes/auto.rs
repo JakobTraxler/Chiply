@@ -447,7 +447,7 @@ struct Flaechen {
 }
 
 pub fn planen_liegend(l: &Liegend, tools: &[Tool], settings: &Settings, w: &Wunsch) -> Result<Ergebnis, String> {
-    let (e, rest) = planen_mit(l, tools, settings, w, &[])?;
+    let (e, rest) = super::stand::abschnitt(0.0, 0.3, || planen_mit(l, tools, settings, w, &[]))?;
     if !w.flaechen || rest.is_empty() {
         return Ok(e);
     }
@@ -469,7 +469,7 @@ pub fn planen_liegend(l: &Liegend, tools: &[Tool], settings: &Settings, w: &Wuns
     if fl.is_empty() {
         return Ok(e);
     }
-    planen_mit(l, tools, settings, w, &fl).map(|x| x.0)
+    super::stand::abschnitt(0.3, 1.0, || planen_mit(l, tools, settings, w, &fl)).map(|x| x.0)
 }
 
 /// Zweiter Wert: Stellen (in Teil-Lage, mit Fläche), an denen zu viel stehen bleibt
@@ -477,6 +477,7 @@ fn planen_mit(l: &Liegend, tools: &[Tool], settings: &Settings, w: &Wunsch, flae
     if l.tris.is_empty() || l.dicke < 0.05 {
         return Err("Das 3D-Teil hat keine brauchbaren Flächen.".into());
     }
+    super::stand::text(|| (if flaechen.is_empty() { "Teil wird ausgewertet" } else { "3D-Flächen werden eingeplant" }).into());
     let h = Hoehen::neu(l);
     let mut b = Bau { tools, contours: Vec::new(), hinweise: Vec::new(), frei: Vec::new() };
     let r = &w.rohteil;
@@ -912,7 +913,8 @@ fn planen_mit(l: &Liegend, tools: &[Tool], settings: &Settings, w: &Wunsch, flae
     }
     let mut ops = zusammenfassen(ops);
     // ---- 3D-Flächen
-    let netz = if krumm.is_empty() { None } else { Some(super::relief::merken(&l.tris)) };
+    // (auch ohne krumme Flächen: die 3D-Ansicht zeigt damit das Original)
+    let netz = if krumm.is_empty() && w.lage_fest { None } else { Some(super::relief::merken(&l.tris)) };
     let relief = |grenze: bool| netz.map(|netz| super::relief::Relief { netz, lage: super::anordnen::Abb::schieben(P::new(0.0, 0.0)), z0, grenze });
     let mut zu3d: Vec<usize> = Vec::new();
     for (nr, f) in flaechen.iter().enumerate() {
@@ -987,7 +989,8 @@ fn planen_mit(l: &Liegend, tools: &[Tool], settings: &Settings, w: &Wunsch, flae
     };
     analyze_nesting(&mut p.contours);
     p.ops = ordnen(&p);
-    let prog = cam::generate(&p);
+    let prog = super::stand::abschnitt(0.4, 0.9, || cam::generate(&p));
+    super::stand::text(|| "Ergebnis wird mit dem Teil verglichen".into());
     b.hinweise.extend(prog.errors.iter().map(|e| format!("Fehler: {e}")));
     b.hinweise.extend(prog.warnings.iter().filter(|w| w.contains("Nachbarteil")).map(|w| format!("Achtung: {w}")));
     let (zeit, mut fehlt, rest) = vergleichen(&p, &prog, &h, l, z0, w, &lage);

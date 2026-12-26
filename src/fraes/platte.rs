@@ -510,6 +510,8 @@ struct Lauf {
 
 /// Teile der Reihe nach legen; `winkel` = erlaubte Drehlagen (Index)
 fn legen(leer: &Feld, formen: &[Vec<Form>], winkel: &[Vec<usize>], folge: &[usize], fuellen: bool, hoechstens: usize, ende: Instant) -> Lauf {
+    // Beim Ausrichten sollen alle Teile auf die Platte: eine angefangene Lage auf langsamen Rechnern noch fertig machen
+    let ende = if fuellen { ende } else { ende + Duration::from_secs(8) };
     let mut f = Feld { nx: leer.nx, ny: leer.ny, w: leer.w, b: leer.b.clone() };
     let mut tmp = [vec![0u64; f.w], vec![0u64; f.w]];
     // je Teil und Drehlage die zuletzt gefundene Stelle (weiter links wird nie mehr frei)

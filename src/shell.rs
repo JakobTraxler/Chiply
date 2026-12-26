@@ -48,7 +48,19 @@ pub const CARD_LINE: Color32 = Color32::from_rgb(48, 53, 63);
 pub const TEXT: Color32 = Color32::from_rgb(232, 235, 240);
 pub const MUTED: Color32 = Color32::from_rgb(140, 147, 160);
 
+/// Tab in der gemeinsamen Leiste
+struct Tab {
+    dreh: bool,
+    nr: u64,
+    /// mit „+“ angelegt: bleibt auch leer stehen
+    fest: bool,
+    /// Skizze war offen, als der Tab verlassen wurde (beim Fräsen mit Inhalt)
+    skizze: Option<Option<crate::sketch::Sketch>>,
+}
+
 pub struct Shell {
+    tabs: Vec<Tab>,
+    tab_zu: Option<(bool, u64)>,
     page: Page,
     tool_tab: ToolTab,
     set_tab: SetTab,
@@ -118,7 +130,7 @@ impl Shell {
             .and_then(|(_, p)| std::fs::read_to_string(p.join("sicherung.txt")).ok())
             .and_then(|s| s.lines().find_map(|l| l.strip_prefix("projektordner=").map(|v| PathBuf::from(v.trim()))))
             .filter(|p| !p.as_os_str().is_empty());
-        Shell { page, tool_tab, set_tab, dreh, fraes, was_sketch: false, bk_dir, bk_msg: None, bk_inspect: None, bk_to_orig: false, bk_restart: false, frames: 0, ui_ms: 0.0, logo: None, gfx_restart: false }
+        Shell { tabs: Vec::new(), tab_zu: None, page, tool_tab, set_tab, dreh, fraes, was_sketch: false, bk_dir, bk_msg: None, bk_inspect: None, bk_to_orig: false, bk_restart: false, frames: 0, ui_ms: 0.0, logo: None, gfx_restart: false }
     }
 
     fn save_bk_dir(&self) {
@@ -133,6 +145,15 @@ impl Shell {
         if p == self.page {
             return;
         }
+        // liegt im sichtbaren Projekt dieses Bereichs noch eine offene Skizze, geht es dort weiter
+        if let Page::Drehen | Page::Fraesen = p {
+            let dreh = p == Page::Drehen;
+            let nr = if dreh { self.dreh.blatt_liste() } else { self.fraes.blatt_liste() }.into_iter().find(|b| b.aktiv).map(|b| b.nr);
+            if let Some(i) = self.tabs.iter().position(|t| t.dreh == dreh && Some(t.nr) == nr && t.skizze.is_some()) {
+                self.tab_zeigen(i);
+                return;
+            }
+        }
         if self.dreh.in_sketch() && p != Page::Skizze {
             self.dreh.finish_any_sketch();
             if self.dreh.in_sketch() {
@@ -146,6 +167,157 @@ impl Shell {
             }
         }
         self.page = p;
+    }
+
+    // -------------------------------------------------------------- Tabs
+
+    /// Welcher Tab ist gerade zu sehen?
+    fn tab_jetzt(&mut self) -> Option<(bool, u64)> {
+        let dreh = match self.page {
+            Page::Drehen => true,
+            Page::Fraesen => false,
+            Page::Skizze if self.dreh.in_sketch() => !self.dreh.ist_fraes_skizze(),
+            _ => return None,
+        };
+        let l = if dreh { self.dreh.blatt_liste() } else { self.fraes.blatt_liste() };
+        l.into_iter().find(|b| b.aktiv).map(|b| (dreh, b.nr))
+    }
+
+    /// Offene Skizze beim Tab ablegen; false, wenn sie sich nicht verlassen lässt
+    fn skizze_weg(&mut self) -> bool {
+        if !self.dreh.in_sketch() {
+            return true;
+        }
+        let werkzeug = self.dreh.ist_werkzeug_skizze();
+        let jetzt = self.tab_jetzt();
+        let Ok(sk) = self.dreh.skizze_parken() else { return false };
+        self.was_sketch = false;
+        if !werkzeug {
+            if let Some(t) = jetzt.and_then(|j| self.tabs.iter_mut().find(|t| (t.dreh, t.nr) == j)) {
+                t.skizze = Some(sk);
+            }
+        }
+        true
+    }
+
+    fn tab_zeigen(&mut self, i: usize) {
+        let Some((dreh, nr)) = self.tabs.get(i).map(|t| (t.dreh, t.nr)) else { return };
+        if self.tab_jetzt() == Some((dreh, nr)) || !self.skizze_weg() {
+            return;
+        }
+        self.page = if dreh { Page::Drehen } else { Page::Fraesen };
+        if !(if dreh { self.dreh.blatt_zeigen(nr) } else { self.fraes.blatt_zeigen(nr) }) {
+            return;
+        }
+        // war dort eine Skizze offen, geht es mit ihr weiter
+        if let Some(sk) = self.tabs.iter_mut().find(|t| (t.dreh, t.nr) == (dreh, nr)).and_then(|t| t.skizze.take()) {
+            if !dreh {
+                self.dreh.begin_mill_sketch(sk);
+            } else {
+                self.dreh.edit_lathe_sketch();
+            }
+        }
+    }
+
+    fn tab_neu(&mut self, art: u8) {
+        if !self.skizze_weg() {
+            return;
+        }
+        let dreh = art % 2 == 1;
+        self.page = if dreh { Page::Drehen } else { Page::Fraesen };
+        // ein leeres Projekt, das noch keinen Tab hat, zuerst nehmen
+        let l = if dreh { self.dreh.blatt_liste() } else { self.fraes.blatt_liste() };
+        let frei = l.iter().find(|b| b.leer && !self.tabs.iter().any(|t| (t.dreh, t.nr) == (dreh, b.nr))).map(|b| b.nr);
+        let ok = match (frei, dreh) {
+            (Some(nr), true) => self.dreh.blatt_zeigen(nr),
+            (Some(nr), false) => self.fraes.blatt_zeigen(nr),
+            // aus der Maschinenansicht kommt man nur getrennt heraus
+            (None, true) => self.dreh.blatt_frei() && { self.dreh.blatt_neu(); true },
+            (None, false) => self.fraes.blatt_frei() && { self.fraes.blatt_neu(); true },
+        };
+        if !ok {
+            return;
+        }
+        if let Some((d, nr)) = self.tab_jetzt() {
+            self.tabs.push(Tab { dreh: d, nr, fest: true, skizze: None });
+        }
+        match art {
+            2 => self.dreh.begin_mill_sketch(None),
+            3 => self.dreh.new_lathe_sketch(),
+            _ => {}
+        }
+    }
+
+    fn tab_schliessen(&mut self, dreh: bool, nr: u64) {
+        let jetzt = self.tab_jetzt() == Some((dreh, nr));
+        if jetzt && !self.skizze_weg() {
+            return;
+        }
+        if !(if dreh { self.dreh.blatt_schliessen(nr) } else { self.fraes.blatt_schliessen(nr) }) {
+            return;
+        }
+        let i = self.tabs.iter().position(|t| (t.dreh, t.nr) == (dreh, nr));
+        if let Some(i) = i {
+            self.tabs.remove(i);
+            if jetzt && !self.tabs.is_empty() {
+                // der Nachbar rückt nach, egal welcher Art
+                self.page = Page::Einstellungen;
+                self.tab_zeigen(i.saturating_sub(1).min(self.tabs.len() - 1));
+            }
+        }
+    }
+
+    /// Eine Leiste für alles: Frästeile, Drehteile und Skizzen
+    fn tab_leiste(&mut self, ctx: &egui::Context) {
+        let jetzt = self.tab_jetzt();
+        let (d, f) = (self.dreh.blatt_liste(), self.fraes.blatt_liste());
+        let alle: Vec<(bool, &crate::uikit::BlattInfo)> = d.iter().map(|b| (true, b)).chain(f.iter().map(|b| (false, b))).collect();
+        // geschlossene und verlassene leere weg, neu geöffnete dazu
+        self.tabs.retain(|t| alle.iter().any(|(dr, b)| (*dr, b.nr) == (t.dreh, t.nr) && (!b.leer || t.fest || t.skizze.is_some() || jetzt == Some((t.dreh, t.nr)))));
+        for (dr, b) in &alle {
+            if (!b.leer || jetzt == Some((*dr, b.nr))) && !self.tabs.iter().any(|t| (t.dreh, t.nr) == (*dr, b.nr)) {
+                self.tabs.push(Tab { dreh: *dr, nr: b.nr, fest: false, skizze: None });
+            }
+        }
+        let offen = self.dreh.in_sketch() && !self.dreh.ist_werkzeug_skizze();
+        let zeilen: Vec<(Icon, &'static str, String)> = self.tabs.iter().map(|t| {
+            let n = alle.iter().find(|(dr, b)| (*dr, b.nr) == (t.dreh, t.nr)).map(|x| x.1);
+            let skizze = t.skizze.is_some() || offen && jetzt == Some((t.dreh, t.nr));
+            let name = n.map_or(String::new(), |n| if skizze && (n.leer || n.name == "Drehteil") { "Skizze".into() } else { n.name.clone() });
+            match (skizze, t.dreh) {
+                (true, true) => (Icon::Sketch, "Skizze für ein Drehteil", name),
+                (true, false) => (Icon::Sketch, "Skizze für ein Frästeil", name),
+                (false, true) => (Icon::Rough, "Drehteil", name),
+                (false, false) => (Icon::Pocket, "Frästeil", name),
+            }
+        }).collect();
+        let aktiv = jetzt.and_then(|j| self.tabs.iter().position(|t| (t.dreh, t.nr) == j));
+        let leer: Vec<bool> = self.tabs.iter().map(|t| t.skizze.is_none() && !(offen && jetzt == Some((t.dreh, t.nr))) && alle.iter().any(|(dr, b)| (*dr, b.nr) == (t.dreh, t.nr) && b.leer)).collect();
+        use crate::uikit::{blatt_leiste, blatt_schliessen, BlattAkt};
+        match blatt_leiste(ctx, &zeilen, aktiv) {
+            Some(BlattAkt::Wahl(i)) => self.tab_zeigen(i),
+            Some(BlattAkt::Neu(a)) => self.tab_neu(a),
+            Some(BlattAkt::Zu(i)) => {
+                let t = (self.tabs[i].dreh, self.tabs[i].nr);
+                if leer[i] {
+                    self.tab_schliessen(t.0, t.1);
+                } else {
+                    self.tab_zu = Some(t);
+                }
+            }
+            None => {}
+        }
+        if let Some((dreh, nr)) = self.tab_zu {
+            let n = self.tabs.iter().position(|t| (t.dreh, t.nr) == (dreh, nr)).and_then(|i| zeilen.get(i)).map_or(String::new(), |z| z.2.clone());
+            match blatt_schliessen(ctx, "tab_zu", &n) {
+                Some(true) => {
+                    self.tab_zu = None;
+                    self.tab_schliessen(dreh, nr);
+                }
+                Some(false) => self.tab_zu = None,
+                None => {}
+            }
+        }
     }
 
     // -------------------------------------------------------------- linke Leiste
@@ -222,7 +394,7 @@ impl Shell {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(14.0, 14.0);
                     if big_card(ui, Icon::Sketch, "Neue Drehteil-Skizze", "Halbprofil über der Drehachse zeichnen", acc, true).clicked() {
-                        self.dreh.new_lathe_sketch();
+                        self.tab_neu(3);
                     }
                     if big_card(ui, Icon::Rough, "Drehprofil bearbeiten", if has { "Aktuelles Teil als Skizze öffnen" } else { "Noch kein Drehteil geladen" }, acc, has).clicked() {
                         self.dreh.edit_lathe_sketch();
@@ -617,6 +789,12 @@ impl eframe::App for Shell {
 
         ctx.style_mut(|s| s.visuals.panel_fill = PAGE_BG);
         self.nav(ctx);
+        self.tab_leiste(ctx);
+        let sk = self.dreh.in_sketch();
+        if sk {
+            self.page = Page::Skizze;
+        }
+        self.was_sketch = sk;
         match self.page {
             Page::Skizze if sk => eframe::App::update(&mut self.dreh, ctx, frame),
             Page::Skizze => self.sketch_home(ctx),

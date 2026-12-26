@@ -2,6 +2,21 @@
 
 Der Abschnitt zur aktuellen Version erscheint auf GitHub und in Chiply unter „Was ist neu?“.
 
+## 0.16.0 (27.12.2026)
+
+- **Wichtig, behoben: zu tiefe Zustellung.** Bei großen Taschen mit zackigem Umriss und beim 3D-Schruppen konnte auf einer Ebene ein ganzes Stück fehlen. Die nächste Ebene ging dort zwei- bis dreimal so tief ins Volle. Programme aus älteren Versionen mit 3D-Schruppen bitte neu erzeugen.
+- **Gemeinsame Tabs:** Eine Leiste ganz oben für alles. Jeder Tab ist ein Frästeil, ein Drehteil oder eine Skizze. Offene Skizzen bleiben beim Wechseln liegen, wie sie sind.
+- **3D-Ansicht zeigt das Original:** Bei Teilen aus STEP oder STL steht zuerst das echte Teil da. Oben zwischen „Original“ und „Gefräst“ umschalten.
+- **Fortschritt beim Rechnen:** Prozent, welche Bearbeitung gerade läuft, und „Abbrechen“.
+- **Inseln automatisch erkennen** bei der Tasche: Alle Konturen darin bleiben stehen, Kreise nicht (Bohrungen). Bei 3D-Teilen zählt, was im Modell wirklich stehen bleibt. Gilt eingeschaltet auch für jede neue Tasche.
+- **Genauigkeit beim 3D-Schlichten:** grob, mittel, fein, sehr fein oder Bahnabstand in mm. Darunter steht, wie hoch die Rillen werden.
+- **3D-Schlichten:** Zwischen den Bahnen hebt der Fräser nur noch so weit ab wie nötig. An einem großen Freiformfeld sind die Leerwege von 69 auf 29 m gesunken.
+- **Gewicht:** Unter den Werkzeugen stehen Rohteil, Teil, Späne und Verschnitt, passend zum Material. Beim Fräsen und beim Drehen.
+- **Simulation:** Mit „Bahnen“ lassen sich die Fräsbahnen ausblenden.
+- **Große 3D-Teile:** Das Programm bleibt beim Öffnen und Ansehen bedienbar. Vorher stand es mehrere Sekunden still und ruckelte danach.
+- **Drehen:** Ausspannung und Längen bis 20 m, vorher war bei 2 m Schluss.
+- Sehr große STL-Dateien (über 80 MB) sind weiterhin langsam, Chiply weist beim Laden darauf hin. Die STEP vom selben Teil geht viel schneller.
+
 ## 0.15.0 (26.12.2026)
 
 - **3D-Flächen fräsen:** Rundungen, Schrägen und Freiformen aus STEP oder STL. „3D Schruppen“ räumt Ebene für Ebene aus, „3D Schlichten“ fährt die Fläche mit dem Kugelfräser glatt ab, flache Bereiche in Zeilen, steile in Höhenlinien. Mit „Nur Reste“ holt ein kleinerer Fräser die engen Stellen.

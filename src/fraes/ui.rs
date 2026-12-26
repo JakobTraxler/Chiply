@@ -81,6 +81,9 @@ pub(super) struct MillUi {
     pub act: &'static str,
     /// Haltesteg wird gezogen: Bearbeitung, Kontur, Nummer in `tab_at`
     pub steg: Option<(usize, usize, usize)>,
+    /// neue Taschen bekommen ihre Inseln von selbst
+    pub insel_auto: bool,
+    pub volumen: Option<(String, f64)>,
     /// Haltesteg unter dem Rechtsklick
     pub menu_steg: Option<usize>,
     arr: Arr,
@@ -126,7 +129,7 @@ fn vorlagen_file() -> Option<PathBuf> {
 
 impl Default for MillUi {
     fn default() -> Self {
-        MillUi { fly: None, pick: None, clip: None, kclip: Default::default(), ziel_kontur: false, menu_pos: None, menu_wert: [45.0, 200.0], platte: Default::default(), roh: false, roh_rund: false, griff: None, griff_alt: None, neu: None, neu_thr: None, last: Vec::new(), act_tool: None, table_open: true, tool_win: false, adv: false, msg_open: false, tools_dirty: false, cursor: None, way: None, text: None, font_find: String::new(), arrange: false, grab: None, act: "", steg: None, menu_steg: None, arr: Arr::default(), vorl: None }
+        MillUi { fly: None, pick: None, clip: None, kclip: Default::default(), ziel_kontur: false, menu_pos: None, menu_wert: [45.0, 200.0], platte: Default::default(), roh: false, roh_rund: false, griff: None, griff_alt: None, neu: None, neu_thr: None, last: Vec::new(), act_tool: None, table_open: true, tool_win: false, adv: false, msg_open: false, tools_dirty: false, cursor: None, way: None, text: None, font_find: String::new(), arrange: false, grab: None, act: "", insel_auto: false, volumen: None, steg: None, menu_steg: None, arr: Arr::default(), vorl: None }
     }
 }
 
@@ -391,6 +394,17 @@ impl App {
         o
     }
 
+    /// „Inseln automatisch erkennen“ ist an: auch für diese Tasche
+    fn inseln_auto(&mut self, oi: Option<usize>) {
+        if !self.mu.insel_auto {
+            return;
+        }
+        if let Some(mut op) = oi.and_then(|i| self.project.ops.get(i)).filter(|o| o.kind == OpKind::Tasche && !o.contours.is_empty()).cloned() {
+            self.status = inseln_setzen(&self.project, &mut op);
+            self.project.ops[oi.unwrap()] = op;
+        }
+    }
+
     /// Konturen zur aktiven Funktion dazunehmen (sind alle schon dabei: wegnehmen)
     pub(super) fn pick_contours(&mut self, ids: &[usize]) {
         let Some(pk) = self.mu.pick else { return };
@@ -423,6 +437,7 @@ impl App {
                 self.sel = ids.into_iter().collect();
                 self.add_op(pk.kind);
                 self.mu.pick = Some(Pick { kind: pk.kind, op: self.sel_op, insel: false, frisch: true });
+                self.inseln_auto(self.sel_op);
             }
             Some(oi) => {
                 let op = &mut self.project.ops[oi];
@@ -437,6 +452,7 @@ impl App {
                 }
                 self.sel = op.contours.iter().copied().collect();
                 self.sel_op = Some(oi);
+                self.inseln_auto(Some(oi));
             }
         }
     }
@@ -593,6 +609,7 @@ impl App {
                         }
                     });
                 });
+                self.gewichte(ui);
             });
         });
         self.mu.tools_dirty |= dirty;
@@ -623,6 +640,58 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Volumen der 3D-Teile in der Zeichnung (je Lage einmal gerechnet)
+    fn teile_volumen(&mut self) -> f64 {
+        let t = self.teile_3d();
+        if t.is_empty() {
+            return 0.0;
+        }
+        let key = t.iter().map(|r| format!("{}{:?}", r.netz, r.lage.m)).collect::<String>();
+        if self.mu.volumen.as_ref().map_or(true, |v| v.0 != key) {
+            self.mu.volumen = Some((key, t.iter().map(super::super::gewicht::netz_volumen).sum()));
+        }
+        self.mu.volumen.as_ref().map_or(0.0, |v| v.1)
+    }
+
+    /// Gewicht von Rohteil, Teil und Spänen, sobald ein Material gewählt ist
+    fn gewichte(&mut self, ui: &mut Ui) {
+        use super::super::{gewicht, material};
+        let Some(d) = self.project.tools.first().and_then(|t| material::dichte(&t.material)) else { return };
+        let zeile = |ui: &mut Ui, t: String| {
+            ui.label(RichText::new(t).size(12.0).color(MUTED));
+        };
+        let Some(s) = self.project.stock.clone().filter(|s| s.z > 0.0) else {
+            let teil: f64 = self.teile_volumen();
+            zeile(ui, if teil > 0.0 { format!("Teil {} · für Rohteil und Späne ein Rohteil mit Dicke angeben", gewicht::text(teil, d)) } else { "Gewicht: dafür Rohteil mit Dicke angeben".into() });
+            return;
+        };
+        if self.rechnet.is_some() {
+            zeile(ui, "Gewicht: wird nach den Fräsbahnen gerechnet …".into());
+            return;
+        }
+        let Some((segs, total)) = self.prog.as_ref().map(|p| (p.segs.clone(), p.total)) else { return };
+        let key = format!("{:?}|{}", s, self.prog_key);
+        let teile = self.teile_3d();
+        let pr = &self.project;
+        let v = self.gewicht.holen(&key, || {
+            let ausschnitt = |o: &&Operation| o.enabled && o.kind == OpKind::KonturAussen && o.depth - o.z_top >= s.z - 0.05;
+            let aussen = pr.ops.iter().filter(ausschnitt).flat_map(|o| o.contours.iter()).filter_map(|&c| pr.contours.get(c)).filter(|c| c.closed).map(|c| c.pts.clone()).collect();
+            let fein = pr.ops.iter().filter(|o| o.enabled).filter_map(|o| pr.tool(o.tool_id)).map(|t| t.diameter).fold(6.0, f64::min);
+            (s.clone(), segs, total, aussen, teile, fein)
+        });
+        let Some(v) = v else {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(150));
+            zeile(ui, "Gewicht wird gerechnet …".into());
+            return;
+        };
+        let g = |x: f64| gewicht::text(x, d);
+        let mut t = format!("Rohteil {} · Teil {} · Späne {}", g(v.roh), g(v.teil), g(v.spaene));
+        if v.rest > 0.01 * v.roh {
+            t += &format!(" · Verschnitt {}", g(v.rest));
+        }
+        ui.label(RichText::new(t).size(12.5).color(TXT)).on_hover_text(format!("Gerechnet mit {} g/cm³ für {}. Holz und Kunststoff schwanken je nach Sorte deutlich. Teil = {}. Verschnitt sind die Stücke, die beim Ausschneiden ganz übrig bleiben.", komma(d, 2), material::name(&self.project.tools[0].material), if self.project.contours.iter().any(|c| c.relief.is_some()) { "Volumen aus dem 3D-Modell" } else { "was nach allen Bearbeitungen stehen bleibt" }));
     }
 
     /// Material unter der Werkzeugtabelle: stellt alle Werkzeuge um, eigene Werte bleiben je Material gespeichert
@@ -1025,6 +1094,27 @@ impl App {
                     }
                 }
             });
+            if op.kind == OpKind::Tasche {
+                let an = self.mu.insel_auto;
+                if ui.add(egui::Button::new(RichText::new("Inseln automatisch erkennen").size(12.5).color(if an { theme::ON_ACCENT } else { TXT })).fill(if an { theme::accent() } else { BTN }).stroke(Stroke::new(1.0f32, if an { theme::accent() } else { LINE }))).on_hover_text("Alle Konturen, die direkt in der Tasche liegen, bleiben stehen. Kreise nicht, das sind meist Bohrungen. Bei einem Teil aus einer STEP oder STL wird im 3D-Teil nachgesehen, was wirklich stehen bleibt. Anklicken nimmt eine Insel weg oder holt sie dazu. Bleibt eingeschaltet und gilt dann auch für jede neue Tasche.").clicked() {
+                    self.mu.insel_auto = !an;
+                    if an {
+                        op.insel = Some(false);
+                        op.islands.clear();
+                        if let Some(p) = self.mu.pick.as_mut() {
+                            p.insel = false;
+                        }
+                    } else {
+                        self.status = inseln_setzen(&self.project, &mut op);
+                        // gleich weiterklicken: ein Klick auf eine Insel nimmt sie wieder weg
+                        if idx.is_some() && op.insel == Some(true) {
+                            let frisch = self.mu.pick.map_or(false, |p| p.frisch);
+                            self.mu.pick = Some(Pick { kind: op.kind, op: idx, insel: true, frisch });
+                            self.view.d3 = false;
+                        }
+                    }
+                }
+            }
         }
         let mut split = false;
         ui.horizontal(|ui| {
@@ -1242,10 +1332,31 @@ impl App {
                             ui.selectable_value(&mut op.bahn3d, b, b.label()).on_hover_text(b.help());
                         }
                     }).response.on_hover_text(op.bahn3d.help());
-                    lab(ui, "Bahnabstand", "");
-                    fld(ui, dvk(&mut op.stepover_pct).speed(0.1).range(1.0..=50.0).max_decimals(1).suffix(" % Ø"), true, "Kleiner = glatter, dauert aber länger. 5–10 % sind üblich.");
-                    ui.end_row();
                     surf(ui, &mut op);
+                    ui.end_row();
+                    // Genauigkeit: Stufen nach der Rillenhöhe, sonst freier Abstand
+                    let stufen: Vec<(&str, f64, String)> = match &tool {
+                        Some(t) => [("grob", 0.05, 20.0), ("mittel", 0.02, 10.0), ("fein", 0.008, 6.0), ("sehr fein", 0.003, 3.0)].into_iter().map(|(n, h, pct)| match super::super::relief::abstand_fuer(t, h) {
+                            Some(a) => (n, a / t.diameter * 100.0, format!("Rillen höchstens {} mm, Abstand {} mm", komma(h, 3), komma(a, 2))),
+                            None => (n, pct, format!("Abstand {} mm", komma(t.diameter * pct / 100.0, 2))),
+                        }).collect(),
+                        None => Vec::new(),
+                    };
+                    lab(ui, "Genauigkeit", "");
+                    let jetzt = stufen.iter().find(|s| (s.1 - op.stepover_pct).abs() < 0.05).map_or("eigene", |s| s.0);
+                    egui::ComboBox::from_id_salt("m3fein").selected_text(jetzt).width(combo).show_ui(ui, |ui| {
+                        for (n, pct, tip) in &stufen {
+                            if ui.selectable_label(jetzt == *n, *n).on_hover_text(tip).clicked() {
+                                op.stepover_pct = *pct;
+                            }
+                        }
+                    }).response.on_hover_text("Wie glatt die Fläche wird. Feiner heißt engere Bahnen: halber Abstand dauert doppelt so lang, die Rillen werden aber nur ein Viertel so hoch.");
+                    lab(ui, "Bahnabstand", "");
+                    let mut mm = op.stepover_pct * d / 100.0;
+                    if fld(ui, dvk(&mut mm).speed(0.01).range(0.02..=(d * 0.5).max(0.03)).max_decimals(3).suffix(" mm"), true, "Abstand der Bahnen nebeneinander. Kleiner = glatter, dauert aber länger.").changed() {
+                        op.stepover_pct = (mm / d.max(0.01) * 100.0).clamp(0.2, 50.0);
+                    }
+                    ui.end_row();
                     lab(ui, "Winkel", "der Zeilen");
                     fld(ui, dvk(&mut op.line_angle).speed(0.5).range(-180.0..=180.0).max_decimals(1).suffix("°"), false, "0° = Zeilen entlang X. Bei Holz am besten mit der Faser.");
                     ui.end_row();
@@ -1269,7 +1380,7 @@ impl App {
                     if let Some(t) = &tool {
                         let a = t.diameter * op.stepover_pct / 100.0;
                         info = match super::super::relief::rille(t, a) {
-                            Some(r) => format!("Abstand {} mm · Rillen etwa {} mm hoch", komma(a, 2), komma(r, 3)),
+                            Some(r) => format!("Rillen etwa {} mm hoch bei {} mm Abstand", komma(r, 3), komma(a, 2)),
                             None => "Mit einem Kugelfräser wird die Fläche glatt, ein Schaftfräser lässt Stufen".into(),
                         };
                     }
@@ -2136,4 +2247,20 @@ impl App {
             self.mu.tool_win = open;
         }
     }
+}
+
+/// Inseln einer Tasche suchen und eintragen; zurück kommt die Meldung dazu
+fn inseln_setzen(p: &Project, op: &mut Operation) -> String {
+    let boden = op.z_top - op.depth;
+    let mut v: Vec<usize> = op.contours.iter().filter(|&&c| !op.contours.iter().any(|&o| is_inside(p, c, o))).flat_map(|&c| super::super::relief::inseln(p, c, boden)).filter(|i| !op.contours.contains(i)).collect();
+    v.sort_unstable();
+    v.dedup();
+    let t = match v.len() {
+        0 => "Keine Inseln gefunden: In dieser Tasche bleibt nichts stehen. Kreise zählen als Bohrungen, „Inseln wählen“ nimmt sie dazu.".into(),
+        1 => "1 Insel erkannt, sie bleibt stehen (grün). Anklicken nimmt sie wieder weg.".into(),
+        n => format!("{n} Inseln erkannt, sie bleiben stehen (grün). Anklicken nimmt eine Insel wieder weg."),
+    };
+    op.insel = Some(!v.is_empty());
+    op.islands = v;
+    t
 }

@@ -506,6 +506,14 @@ impl App {
                         }
                     });
                 });
+                let teil = crate::lathe::umlauf_volumen(&self.p.base.loops);
+                if teil > 0.0 {
+                    let s = &self.p.stock;
+                    let roh = std::f64::consts::PI / 4.0 * (s.diameter * s.diameter - s.bore * s.bore) * self.p.stock_len();
+                    let d = crate::lathe::material_dichte(&mat);
+                    let g = |v: f64| crate::fraes::gewicht::text(v, d);
+                    ui.label(RichText::new(format!("{}: Rohteil {} · Teil {} · Späne {}", mat, g(roh), g(teil), g((roh - teil).max(0.0)))).size(12.5).color(TXT)).on_hover_text(format!("Gerechnet mit {} g/cm³. Rohteil in der eingestellten Länge ({} mm), was davon abgestochen übrig bleibt, zählt hier zu den Spänen.", komma(d, 2), komma(self.p.stock_len(), 1)));
+                }
             });
         });
         if let Some((ti, w, v)) = set {
@@ -876,7 +884,7 @@ impl App {
                         lab(ui, "Länge", "");
                         let sg = if th.z_b < th.z_a { -1.0 } else { 1.0 };
                         let mut l = (th.z_b - th.z_a).abs();
-                        if fld(ui, dv(&mut l).speed(0.1).range(0.5..=2000.0).max_decimals(2).suffix(" mm"), false, "Gewindelänge ab dem Anfang").changed() {
+                        if fld(ui, dv(&mut l).speed(0.1).range(0.5..=20000.0).max_decimals(2).suffix(" mm"), false, "Gewindelänge ab dem Anfang").changed() {
                             th.z_b = th.z_a + sg * l;
                         }
                         ui.end_row();
@@ -1040,14 +1048,14 @@ impl App {
         let slen = self.p.stock_len();
         egui::Grid::new("pquick").num_columns(4).spacing([10.0, 6.0]).min_col_width(74.0).show(ui, |ui| {
             lab(ui, "Rohteil Ø", "");
-            fld(ui, dv(&mut self.p.stock.diameter).speed(0.5).range(1.0..=1000.0).suffix(" mm"), true, "Durchmesser des Rundmaterials");
+            fld(ui, dv(&mut self.p.stock.diameter).speed(0.5).range(1.0..=5000.0).suffix(" mm"), true, "Durchmesser des Rundmaterials");
             lab(ui, "Länge", "");
             fld(ui, dv0(&mut self.p.stock.length, "auto", " mm").speed(0.5).range(0.0..=10000.0), false, &format!("Gesägte Länge. „auto“ = Teil + Aufmaße + Platz zum Spannen, jetzt {} mm. 0 = auto.", fmtn((slen * 10.0).round() / 10.0)));
             ui.end_row();
             lab(ui, "Ausspannung", "");
-            fld(ui, dv0(&mut self.p.stickout[si], "auto", " mm").speed(0.5).range(0.0..=2000.0), true, &format!("Planfläche bis Backen in Aufspannung {}, jetzt {} mm. Auch direkt am Teil ziehbar. 0 = automatisch.", self.setup, fmtn((eff * 10.0).round() / 10.0)));
+            fld(ui, dv0(&mut self.p.stickout[si], "auto", " mm").speed(0.5).range(0.0..=20000.0), true, &format!("Planfläche bis Backen in Aufspannung {}, jetzt {} mm. Auch direkt am Teil ziehbar. 0 = automatisch.", self.setup, fmtn((eff * 10.0).round() / 10.0)));
             lab(ui, "Innen-Ø", "Rohr");
-            fld(ui, dv0(&mut self.p.stock.bore, "voll", " mm").speed(0.5).range(0.0..=1000.0), false, "Bei Rohr der Innendurchmesser. 0 = Vollmaterial.");
+            fld(ui, dv0(&mut self.p.stock.bore, "voll", " mm").speed(0.5).range(0.0..=5000.0), false, "Bei Rohr der Innendurchmesser. 0 = Vollmaterial.");
             ui.end_row();
             lab(ui, "Aufmaß Stirn", "");
             let f = if self.setup == 1 { &mut self.p.stock.face1 } else { &mut self.p.stock.face2 };
@@ -1417,7 +1425,7 @@ impl App {
             vis.widgets.inactive.bg_stroke = Stroke::new(1.0f32, col);
             vis.widgets.hovered.weak_bg_fill = HOVER;
         }
-        let r = child.add_sized(br.size(), dv(&mut v).prefix("Ausspannung ").suffix(if auto { " mm (auto)" } else { " mm" }).speed(0.0).range(1.0..=2000.0).min_decimals(0).max_decimals(2).update_while_editing(false));
+        let r = child.add_sized(br.size(), dv(&mut v).prefix("Ausspannung ").suffix(if auto { " mm (auto)" } else { " mm" }).speed(0.0).range(1.0..=20000.0).min_decimals(0).max_decimals(2).update_while_editing(false));
         if r.changed() && (v - stick).abs() > 0.006 {
             let new = v.clamp(1.0, max.max(5.0));
             self.p.stickout[si] = new;
@@ -1858,7 +1866,7 @@ pub(super) fn thread_sketch(ui: &mut Ui, t: &mut ThreadOp, internal: bool, m: &m
     arrow(Pos2::new(ga, yl), Pos2::new(gb, yl));
     let mut l2 = len;
     let lx = ((ga + gb) / 2.0).clamp(rect.left() + 66.0, rect.right() - 66.0);
-    if field(ui, "len", Pos2::new(lx, yl), 112.0, dv(&mut l2).prefix("Länge ").suffix(" mm").speed(0.1).range(0.5..=2000.0).max_decimals(2), "Gewindelänge ab dem Anfang") {
+    if field(ui, "len", Pos2::new(lx, yl), 112.0, dv(&mut l2).prefix("Länge ").suffix(" mm").speed(0.1).range(0.5..=20000.0).max_decimals(2), "Gewindelänge ab dem Anfang") {
         m.1 = m.0 + sgn * l2;
     }
     let fy = rect.bottom() - 20.0;

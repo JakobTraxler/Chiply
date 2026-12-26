@@ -41,6 +41,23 @@ pub fn name(key: &str) -> &'static str {
     von(key).map_or("eigene Werte", |m| m.name)
 }
 
+/// Dichte in g/cm³ (Mittelwerte)
+pub fn dichte(key: &str) -> Option<f64> {
+    Some(match key {
+        "weichholz" => 0.47,
+        "hartholz" => 0.70,
+        "sperrholz" => 0.65,
+        "mdf" => 0.75,
+        "acryl" => 1.19,
+        "kunststoff" => 1.25,
+        "gfk" => 1.85,
+        "alu" => 2.70,
+        "messing" => 8.45,
+        "stahl" => 7.85,
+        _ => return None,
+    })
+}
+
 /// Startwerte für ein Werkzeug
 pub fn vorschlag(t: &Tool, m: &Material, a: &WorkArea) -> Schnitt {
     let rund = |v: f64, s: f64| (v / s).round().max(1.0) * s;

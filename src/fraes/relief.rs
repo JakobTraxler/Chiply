@@ -8,6 +8,7 @@ use super::anordnen::Abb;
 use super::cam::{self, Em, P3};
 use super::geom::*;
 use super::model::*;
+use super::stand::abschnitt;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -45,7 +46,7 @@ pub struct NetzDatei {
 static NETZE: Mutex<Option<HashMap<u64, Arc<Netz3>>>> = Mutex::new(None);
 
 pub fn holen(id: u64) -> Option<Arc<Netz3>> {
-    NETZE.lock().unwrap().as_ref()?.get(&id).cloned()
+    NETZE.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(&id).cloned()
 }
 
 pub fn merken(tris: &[[A3; 3]]) -> u64 {
@@ -58,7 +59,7 @@ pub fn merken(tris: &[[A3; 3]]) -> u64 {
     }
     // 53 Bit: überlebt auch Programme, die Zahlen als Gleitkomma lesen
     let id = h.finish() >> 11;
-    NETZE.lock().unwrap().get_or_insert_with(HashMap::new).entry(id).or_insert_with(|| Arc::new(Netz3 { tris: t }));
+    NETZE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).entry(id).or_insert_with(|| Arc::new(Netz3 { tris: t }));
     id
 }
 
@@ -137,7 +138,7 @@ pub fn projekt_text(p: &Project) -> Result<String, String> {
 pub fn netze_laden(p: &mut Project) -> usize {
     for n in std::mem::take(&mut p.netze) {
         if let Some(m) = n.lesen() {
-            NETZE.lock().unwrap().get_or_insert_with(HashMap::new).insert(n.id, Arc::new(m));
+            NETZE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(n.id, Arc::new(m));
         }
     }
     let mut fehlt = 0;
@@ -279,7 +280,7 @@ impl Flaeche3 {
         Some(f)
     }
     pub fn fuehler(&self, s: Schneide) -> Fuehler<'_> {
-        Fuehler { f: self, s, gesehen: vec![0; self.tris.len()], nr: 0 }
+        Fuehler { f: self, s, gesehen: vec![0; self.tris.len()], nr: 0, letztes: 0 }
     }
     /// Höhen der größeren waagrechten Flächen in diesem Bereich
     fn ebenen(&self, drin: &dyn Fn(P) -> bool) -> Vec<f64> {
@@ -305,6 +306,8 @@ pub struct Fuehler<'a> {
     s: Schneide,
     gesehen: Vec<u32>,
     nr: u32,
+    /// zuletzt berührtes Dreieck: ist meist auch das nächste, damit fällt fast alles andere sofort weg
+    letztes: usize,
 }
 
 impl Fuehler<'_> {
@@ -330,6 +333,9 @@ impl Fuehler<'_> {
         let mut b = Tast { z: f64::NEG_INFINITY, nz: 1.0, eben: false, p: [x, y, 0.0] };
         // Mitte zuerst: dann fallen am Rand die meisten Dreiecke gleich weg, weil die Schneide dort schon höher liegt
         let (mi, mj) = ((((x - f.o[0]) / f.zelle).max(0.0) as usize).clamp(i0, i1), (((y - f.o[1]) / f.zelle).max(0.0) as usize).clamp(j0, j1));
+        dreieck(&f.tris[self.letztes], s, x, y, &mut b);
+        self.gesehen[self.letztes] = self.nr;
+        let mut letztes = self.letztes;
         let weg = |lo: f64, hi: f64, v: f64| (lo - v).max(v - hi).max(0.0);
         let mut zelle = |i: usize, j: usize, b: &mut Tast| {
             let (zx, zy) = (f.o[0] + i as f64 * f.zelle, f.o[1] + j as f64 * f.zelle);
@@ -348,7 +354,11 @@ impl Fuehler<'_> {
                     continue;
                 }
                 if std::mem::replace(&mut self.gesehen[k as usize], self.nr) != self.nr {
+                    let z = b.z;
                     dreieck(t, s, x, y, b);
+                    if b.z > z {
+                        letztes = k as usize;
+                    }
                 }
             }
         };
@@ -371,6 +381,7 @@ impl Fuehler<'_> {
                 }
             }
         }
+        self.letztes = letztes;
         (b.z > f64::NEG_INFINITY).then_some(b)
     }
 }
@@ -495,6 +506,66 @@ pub fn tiefe(p: &Project, ci: usize) -> Option<f64> {
     Some(-(z + r.z0))
 }
 
+/// Konturen in der Tasche `ci`, auf denen laut 3D-Teil Material höher als der Taschenboden stehen bleibt. Ohne 3D-Teil alle
+/// Konturen, die direkt in der Tasche liegen, außer Kreisen (Bohrungen).
+pub fn inseln(p: &Project, ci: usize, boden: f64) -> Vec<usize> {
+    let innen = |i: usize, a: usize| {
+        let (k, g) = (&p.contours[i], &p.contours[a]);
+        i != a && k.closed && area(&k.pts).abs() < area(&g.pts).abs() * 0.999 && k.pts.iter().step_by((k.pts.len() / 16).max(1)).all(|q| point_in_poly(*q, &g.pts))
+    };
+    if p.contours.get(ci).map_or(true, |c| !c.closed) {
+        return Vec::new();
+    }
+    let mut kand: Vec<usize> = (0..p.contours.len()).filter(|&i| innen(i, ci)).collect();
+    if let Some(f) = relief_von(p, ci).and_then(|r| Flaeche3::neu(r.0)) {
+        // feine Nadel als Taster: Höhe knapp innerhalb der Kontur
+        let mut n = f.fuehler(Schneide { r: 0.02, rf: 0.02, cr: 0.0 });
+        kand.retain(|&i| {
+            let c = &p.contours[i].pts;
+            let c = if area(c) > 0.0 { c.clone() } else { c.iter().rev().copied().collect() };
+            let (mut hoch, mut alle) = (0, 0);
+            for k in (0..c.len()).step_by((c.len() / 24).max(1)) {
+                let (a, b) = (c[k], c[(k + 1) % c.len()]);
+                if a.dist(b) < 1e-9 {
+                    continue;
+                }
+                let q = a.lerp(b, 0.5).add(b.sub(a).norm().left().mul(0.15));
+                if !point_in_poly(q, &c) {
+                    continue;
+                }
+                alle += 1;
+                hoch += n.bei(q.x, q.y).map_or(false, |t| t.z > boden + 0.05) as usize;
+            }
+            alle > 0 && hoch * 10 >= alle * 9
+        });
+    } else {
+        // in einer Zeichnung sind Kreise meist Bohrungen; was darin liegt, gehört dann auch nicht dazu
+        let direkt: Vec<usize> = kand.iter().copied().filter(|&i| !kand.iter().any(|&a| innen(i, a))).collect();
+        kand = direkt.into_iter().filter(|&i| p.contours[i].circle.is_none()).collect();
+    }
+    // nur die äußersten, und gleiche Umrisse nur einmal
+    let aussen: Vec<usize> = kand.iter().copied().filter(|&i| !kand.iter().any(|&a| innen(i, a))).collect();
+    let mut out: Vec<usize> = Vec::new();
+    for i in aussen {
+        let (b, a) = (p.contours[i].bbox(), area(&p.contours[i].pts).abs());
+        if !out.iter().any(|&o| { let x = p.contours[o].bbox(); x.min.dist(b.min) < 0.02 && x.max.dist(b.max) < 0.02 && (area(&p.contours[o].pts).abs() - a).abs() < a * 0.002 }) {
+            out.push(i);
+        }
+    }
+    out
+}
+
+/// Bahnabstand, bei dem die Rillen höchstens `h` hoch werden (None = Schaftfräser, da gibt es keine)
+pub fn abstand_fuer(t: &Tool, h: f64) -> Option<f64> {
+    rille(t, t.diameter * 0.1)?;
+    let (mut a, mut b) = (0.0, t.diameter * 0.5);
+    for _ in 0..40 {
+        let m = (a + b) / 2.0;
+        if rille(t, m).map_or(true, |r| r > h) { b = m } else { a = m }
+    }
+    Some(a.max(0.02))
+}
+
 fn bereich(p: &Project, op: &Operation, ci: usize, weit: f64, warn: &mut Vec<String>) -> Option<Bereich> {
     let c = &p.contours[ci];
     let Some((rel, grenze)) = relief_von(p, ci) else {
@@ -523,6 +594,7 @@ fn bereich(p: &Project, op: &Operation, ci: usize, weit: f64, warn: &mut Vec<Str
 pub(crate) fn verteilt<T: Send, S>(n: usize, neu: impl Fn() -> S + Sync, f: impl Fn(&mut S, usize) -> T + Sync) -> Vec<T> {
     let kerne = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 16).min(n.max(1));
     let naechste = std::sync::atomic::AtomicUsize::new(0);
+    let stand = super::stand::jetzt();
     let mut alle: Vec<(usize, T)> = std::thread::scope(|sc| {
         let h: Vec<_> = (0..kerne)
             .map(|_| {
@@ -534,12 +606,15 @@ pub(crate) fn verteilt<T: Send, S>(n: usize, neu: impl Fn() -> S + Sync, f: impl
                         if i >= n {
                             return v;
                         }
+                        if let Some(t) = &stand {
+                            t.schritt(i, n);
+                        }
                         v.push((i, f(&mut s, i)));
                     }
                 })
             })
             .collect();
-        h.into_iter().flat_map(|h| h.join().unwrap()).collect()
+        h.into_iter().flat_map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).collect()
     });
     alle.sort_by_key(|a| a.0);
     alle.into_iter().map(|a| a.1).collect()
@@ -686,7 +761,7 @@ pub(super) fn schruppen(em: &mut Em, p: &Project, op: &Operation, tool: &Tool, w
         let Some(b) = bereich(p, op, ci, s.r + auf + 0.2, warn) else { continue };
         let sa = s.mit_aufmass(auf);
         let g = {
-            let mut g = Raster::neu(&b, sa, (tool.diameter / 14.0).clamp(0.08, 0.6));
+            let mut g = abschnitt(0.0, 0.4, || Raster::neu(&b, sa, (tool.diameter / 14.0).clamp(0.08, 0.6)));
             // die größere Schneide liegt um das Aufmaß tiefer als der Fräser
             g.z.iter_mut().for_each(|z| *z += auf);
             g
@@ -694,10 +769,11 @@ pub(super) fn schruppen(em: &mut Em, p: &Project, op: &Operation, tool: &Tool, w
         let eben: Vec<f64> = b.f.ebenen(&|q| b.drin(q)).into_iter().map(|z| z + auf).collect();
         // am Boden des Bereichs bleibt kein Aufmaß, wenn dort gar kein Teil mehr ist
         let zs = stufen(op.z_top, b.boden, zustellung, &eben);
-        let gebiete = verteilt(zs.len(), || b.f.fuehler(sa), |f, k| raender(&b, &g, f, zs[k]).into_iter().map(|l| simplify(&l.iter().map(|r| r.p).collect::<Vec<_>>(), true, 0.004)).filter(|l| l.len() > 2 && area(l).abs() > 0.02).collect::<Vec<_>>());
+        let gebiete = abschnitt(0.4, 0.5, || verteilt(zs.len(), || b.f.fuehler(sa), |f, k| raender(&b, &g, f, zs[k]).into_iter().map(|l| simplify(&l.iter().map(|r| r.p).collect::<Vec<_>>(), true, 0.004)).filter(|l| l.len() > 2 && area(l).abs() > 0.02).collect::<Vec<_>>()));
         let mut oben = op.z_top;
         let mut etwas = false;
-        for (z, loops) in zs.iter().zip(gebiete) {
+        for (nr, (z, loops)) in zs.iter().zip(gebiete).enumerate() {
+            super::stand::schritt(zs.len() + nr, 2 * zs.len());
             let mut q = Project { settings: p.settings.clone(), tools: p.tools.clone(), ..Default::default() };
             q.contours = loops.into_iter().map(|pts| Contour { pts, closed: true, circle: None, depth: 0, parent: None, from_sketch: false, group: 0, relief: None }).collect();
             let aussen: Vec<bool> = q.contours.iter().map(|c| area(&c.pts) > 0.0).collect();
@@ -775,6 +851,20 @@ impl Folge<'_, '_> {
         let m = P3::new(m.x, m.y, z);
         self.teilen(a, m, out, n - 1);
         self.teilen(m, c, out, n - 1);
+    }
+    /// höchste Stelle der Fläche und des Materials, das der Schruppfräser `grob` stehen lassen musste, auf dem geraden Weg; None, wenn er den Bereich verlässt (dort können Spannmittel sitzen)
+    fn hopser(&mut self, a: P3, c: P3, grob: &mut Fuehler) -> Option<f64> {
+        let d = a.xy().dist(c.xy());
+        let n = (d / (self.f.s.r / 3.0).clamp(0.1, 1.0)).ceil().max(1.0) as usize;
+        let mut z = a.z.max(c.z);
+        for i in 0..=n {
+            let q = a.xy().lerp(c.xy(), i as f64 / n as f64);
+            if i > 0 && i < n && !self.b.drin(q) {
+                return None;
+            }
+            z = z.max(self.z(q).0).max(grob.bei(q.x, q.y).map_or(f64::NEG_INFINITY, |t| t.z));
+        }
+        Some(z)
     }
     /// am Material entlang verbinden; None, wenn der Weg den Bereich verlässt
     fn verbinden(&mut self, a: P3, c: P3) -> Option<Vec<P3>> {
@@ -899,13 +989,13 @@ fn zeilen(b: &Bereich, s: Schneide, op: &Operation, abstand: f64, nur_flach: boo
 }
 
 fn hoehenlinien(b: &Bereich, s: Schneide, op: &Operation, abstand: f64, nur_steil: bool, rest: Option<Schneide>) -> Vec<Weg> {
-    let g = Raster::neu(b, s, (s.r / 10.0).clamp(0.08, 0.4));
+    let g = abschnitt(0.0, 0.6, || Raster::neu(b, s, (s.r / 10.0).clamp(0.08, 0.4)));
     let oben = g.z.iter().copied().filter(|z| z.is_finite()).fold(f64::NEG_INFINITY, f64::max).min(op.z_top);
     if oben <= b.boden {
         return Vec::new();
     }
     let n = ((oben - b.boden) / abstand).ceil().max(1.0) as usize;
-    let alle = verteilt(n, || (b.f.fuehler(s), rest.map(|g| b.f.fuehler(g))), |(f, gf), k| {
+    let alle = abschnitt(0.6, 1.0, || verteilt(n, || (b.f.fuehler(s), rest.map(|g| b.f.fuehler(g))), |(f, gf), k| {
         let z = oben + (b.boden - oben) * (k + 1) as f64 / n as f64;
         let mut out = Vec::new();
         for l in raender(b, &g, f, z) {
@@ -940,7 +1030,7 @@ fn hoehenlinien(b: &Bereich, s: Schneide, op: &Operation, abstand: f64, nur_stei
             }
         }
         out
-    });
+    }));
     alle.into_iter().flatten().collect()
 }
 
@@ -951,7 +1041,8 @@ fn vorschub(tool: &Tool, a: P3, c: P3) -> f64 {
     if s > 0.5 { tool.feed.min(tool.plunge.max(0.35 * tool.feed) / s) } else { tool.feed }
 }
 
-fn wege_fahren(em: &mut Em, b: &Bereich, s: Schneide, tool: &Tool, mut wege: Vec<Weg>, abstand: f64, luft: f64, umdrehen: bool) {
+fn wege_fahren(em: &mut Em, b: &Bereich, s: Schneide, tool: &Tool, mut wege: Vec<Weg>, abstand: f64, luft: f64, umdrehen: bool, grob: Option<Schneide>) {
+    let mut gf = grob.map(|g| b.f.fuehler(g));
     let mut f = b.f.fuehler(s);
     let mut folge = Folge { b, f: &mut f };
     let mut am_werk = false;
@@ -1000,8 +1091,23 @@ fn wege_fahren(em: &mut Em, b: &Bereich, s: Schneide, tool: &Tool, mut wege: Vec
                 }
             }
             None => {
-                em.retract_safe();
-                em.go_above_z(a.xy(), a.z + luft);
+                // im Bereich nur so hoch wie nötig über die Fläche hinweg, sonst ganz heraus
+                let hoch = gf.as_mut().filter(|_| am_werk).and_then(|g| folge.hopser(pos, a, g));
+                // auch unten kann noch Material stehen, wo der Schruppfräser nicht hineinkam
+                let az = gf.as_mut().and_then(|g| g.bei(a.x, a.y)).map_or(a.z, |t| t.z.max(a.z)) + luft;
+                match hoch.map(|z| z + luft).filter(|z| *z < em.safe_z - 0.5) {
+                    Some(z) => {
+                        em.rapid(P3::new(pos.x, pos.y, z));
+                        em.rapid(P3::new(a.x, a.y, z));
+                        if az < z - 1e-6 {
+                            em.rapid(P3::new(a.x, a.y, az));
+                        }
+                    }
+                    None => {
+                        em.retract_safe();
+                        em.go_above_z(a.xy(), az);
+                    }
+                }
                 em.feed(a, tool.plunge);
             }
         }
@@ -1016,10 +1122,11 @@ fn wege_fahren(em: &mut Em, b: &Bereich, s: Schneide, tool: &Tool, mut wege: Vec
 pub(super) fn schlichten(em: &mut Em, p: &Project, op: &Operation, tool: &Tool, warn: &mut Vec<String>) {
     let s = Schneide::von(tool).mit_aufmass(op.allowance.max(0.0));
     let auf = op.allowance.max(0.0);
-    let abstand = (tool.diameter * op.stepover_pct.clamp(1.0, 95.0) / 100.0).max(0.02);
+    let abstand = (tool.diameter * op.stepover_pct.clamp(0.2, 95.0) / 100.0).max(0.02);
     // was nach dem Schruppen höchstens noch über der Fläche steht
     let vorher = p.ops.iter().take(em.oi).filter(|o| o.enabled && o.kind == OpKind::Schruppen3d && op.contours.iter().all(|c| o.contours.contains(c)));
     let rest = vorher.filter_map(|o| p.tool(o.tool_id).map(|t| o.allowance.max(0.0) + if o.stepdown > 0.0 { o.stepdown } else { t.stepdown })).min_by(f64::total_cmp);
+    let grob = p.ops.iter().take(em.oi).filter(|o| o.enabled && o.kind == OpKind::Schruppen3d && op.contours.iter().all(|c| o.contours.contains(c))).filter_map(|o| p.tool(o.tool_id)).min_by(|a, b| a.diameter.total_cmp(&b.diameter)).map(Schneide::von);
     // nur das, was ein größerer Fräser nicht erreicht hat
     let gross = match op.rest_tool {
         0 => None,
@@ -1050,15 +1157,15 @@ pub(super) fn schlichten(em: &mut Em, p: &Project, op: &Operation, tool: &Tool, 
                 Some(r) => r + em.clearance,
                 None => (op.z_top - b.boden).max(0.0) + em.clearance,
             };
-            wege_fahren(em, &b, s, &ft, w, abstand, luft, um);
+            wege_fahren(em, &b, s, &ft, w, abstand, luft + auf, um, grob);
         };
         if art != Bahn3d::Zeilen {
-            let w = hoehenlinien(&b, s, op, abstand * 0.8, art == Bahn3d::Beides, gross);
+            let w = abschnitt(0.0, 0.5, || hoehenlinien(&b, s, op, abstand * 0.8, art == Bahn3d::Beides, gross));
             etwas |= !w.is_empty();
             fahren(em, w, false);
         }
         if art != Bahn3d::Hoehenlinien {
-            wege.extend(zeilen(&b, s, op, abstand, art == Bahn3d::Beides, gross));
+            wege.extend(abschnitt(0.55, 0.9, || zeilen(&b, s, op, abstand, art == Bahn3d::Beides, gross)));
             etwas |= !wege.is_empty();
             fahren(em, wege, true);
         }
@@ -1155,7 +1262,7 @@ pub(super) fn fahren(em: &mut Em, p: &Project, op: &Operation, tool: &Tool, warn
     serde_json::to_string(&(op, tool, &p.settings, alle, rel, vorher, gross)).unwrap_or_default().hash(&mut h);
     let key = h.finish();
     em.retract_safe();
-    let da = FERTIG.lock().unwrap().iter().find(|x| x.0 == key).map(|x| x.1.clone());
+    let da = FERTIG.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|x| x.0 == key).map(|x| x.1.clone());
     let r = da.unwrap_or_else(|| {
         let mut e = Em::new(p.settings.safe_z, p.settings.clearance);
         e.oi = em.oi;
@@ -1165,7 +1272,7 @@ pub(super) fn fahren(em: &mut Em, p: &Project, op: &Operation, tool: &Tool, warn
             _ => schlichten(&mut e, p, op, tool, &mut w),
         }
         let r = Arc::new((e.mv, w));
-        let mut f = FERTIG.lock().unwrap();
+        let mut f = FERTIG.lock().unwrap_or_else(|e| e.into_inner());
         f.push((key, r.clone()));
         if f.len() > 12 {
             f.remove(0);
@@ -1180,4 +1287,81 @@ pub(super) fn fahren(em: &mut Em, p: &Project, op: &Operation, tool: &Tool, warn
         em.pos = q;
     }
     warn.extend(r.1.iter().cloned());
+}
+
+// ------------------------------------------------------------------ Anzeige
+
+/// Das Teil selbst als Bild für die 3D-Ansicht: runde Flächen weich, Kanten als Linien
+pub fn bild(r: &Relief, farbe: [f32; 4]) -> crate::gl3d::MeshData {
+    let mut m = crate::gl3d::MeshData::default();
+    let Some(n) = holen(r.netz) else { return m };
+    let ort = |p: &[f32; 3]| {
+        let q = r.lage.p(P::new(p[0] as f64, p[1] as f64));
+        [q.x, q.y, p[2] as f64 + r.z0]
+    };
+    let gespiegelt = r.lage.m[0] * r.lage.m[3] - r.lage.m[1] * r.lage.m[2] < 0.0;
+    let mut nr: HashMap<[u32; 3], u32> = HashMap::with_capacity(n.tris.len() / 2);
+    let (mut ecken, mut tri) = (Vec::new(), Vec::with_capacity(n.tris.len()));
+    for t in &n.tris {
+        let mut e = [0u32; 3];
+        for k in 0..3 {
+            e[k] = *nr.entry(t[k].map(|v| (v + 0.0).to_bits())).or_insert_with(|| {
+                ecken.push(ort(&t[k]));
+                ecken.len() as u32 - 1
+            });
+        }
+        if gespiegelt {
+            e.swap(1, 2);
+        }
+        let p = e.map(|i| ecken[i as usize]);
+        let (a, b) = ([0, 1, 2].map(|k| p[1][k] - p[0][k]), [0, 1, 2].map(|k| p[2][k] - p[0][k]));
+        let c = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+        let l = (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt();
+        if l > 1e-12 {
+            tri.push((e, c.map(|v| v / l), l));
+        }
+    }
+    // Dreiecke an jeder Ecke
+    let mut ab = vec![0u32; ecken.len() + 1];
+    tri.iter().flat_map(|t| t.0).for_each(|i| ab[i as usize + 1] += 1);
+    for i in 1..ab.len() {
+        ab[i] += ab[i - 1];
+    }
+    let mut frei = ab.clone();
+    let mut an = vec![0u32; tri.len() * 3];
+    for (k, t) in tri.iter().enumerate() {
+        for i in t.0 {
+            an[frei[i as usize] as usize] = k as u32;
+            frei[i as usize] += 1;
+        }
+    }
+    let um = |i: u32| &an[ab[i as usize] as usize..ab[i as usize + 1] as usize];
+    let dot = |a: &A3, b: &A3| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    m.v.reserve(tri.len() * 30);
+    for (k, t) in tri.iter().enumerate() {
+        let v = t.0.map(|i| {
+            // Mittel über die Nachbarn, die fast gleich liegen
+            let mut s = [0.0; 3];
+            for q in um(i).iter().map(|q| &tri[*q as usize]).filter(|q| dot(&q.1, &t.1) > 0.9) {
+                (0..3).for_each(|x| s[x] += q.1[x] * q.2);
+            }
+            let l = dot(&s, &s).sqrt().max(1e-12);
+            m.vertex(ecken[i as usize], s.map(|x| x / l), farbe)
+        });
+        m.tri(v[0], v[1], v[2]);
+        for e in 0..3 {
+            let (a, b) = (t.0[e], t.0[(e + 1) % 3]);
+            let (mut nachbar, mut knick) = (false, false);
+            for q in um(a).iter().map(|q| *q as usize).filter(|q| *q != k && tri[*q].0.contains(&b)) {
+                nachbar = true;
+                knick |= dot(&tri[q].1, &t.1) < 0.9;
+            }
+            // Kante ohne passenden Nachbarn (Flächen verschieden fein geteilt): zählt, wenn an ihren Enden ein Knick ist
+            let lose = !nachbar && [a, b].iter().all(|i| um(*i).iter().any(|q| dot(&tri[*q as usize].1, &t.1) < 0.9));
+            if a < b && knick || lose {
+                m.edge(ecken[a as usize], ecken[b as usize], farbe);
+            }
+        }
+    }
+    m
 }

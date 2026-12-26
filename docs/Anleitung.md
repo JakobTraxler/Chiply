@@ -8,7 +8,7 @@ CAM-Programm für die eigene CNC-Drehmaschine (grblHAL) und Fräse (grblHAL oder
 
 1. 3D-Teil laden. Hat es oben keine ebene Fläche (Relief, Kuppel), die Unterseite wählen und „liegt unten“ anhaken.
 2. Links **3D → Schruppen**, Schaftfräser wählen, Umriss anklicken. Tiefe und Aufmaß sind vorgeschlagen.
-3. Links **3D → Schlichten**, Kugelfräser wählen, denselben Umriss anklicken. Bahnabstand 5–10 % vom Durchmesser ist üblich, darunter steht, wie hoch die Rillen werden.
+3. Links **3D → Schlichten**, Kugelfräser wählen, denselben Umriss anklicken. **Genauigkeit** wählen (grob bis sehr fein) oder den Bahnabstand in mm eintragen, darunter steht, wie hoch die Rillen werden.
 4. Für enge Stellen ein zweites Schlichten mit kleinerem Kugelfräser und „Nur Reste nach T…“.
 
 Jeder Schritt hat sein eigenes Werkzeug. Taschen, Bohrungen und Außenkontur bleiben normale Bearbeitungen im selben Programm. Eine eigene Kontur innerhalb des Teils begrenzt den Bereich. Gefräst wird von oben, Hinterschnitte gehen nicht.
@@ -25,7 +25,7 @@ Jeder Schritt hat sein eigenes Werkzeug. Taschen, Bohrungen und Außenkontur ble
 ## Neu in Version 0.13 (26.12.2026)
 
 * **Oberfläche aufgeräumt, beim Fräsen und Drehen gleich:** Links steht, was man macht, in der Reihenfolge, in der man arbeitet. Rechts steht, was gewählt ist, mit allen Aktionen dazu. Unten nur der Ablauf, oben das ganze Projekt. Die schwebende Leiste unten ist weg, der Rechtsklick ist nur noch eine Abkürzung.
-* **Tabs:** mehrere Projekte gleichzeitig offen, im Fräsen und im Drehen.
+* **Tabs:** mehrere Projekte gleichzeitig offen, in einer Leiste ganz oben. Jeder Tab ist ein Frästeil, ein Drehteil oder eine Skizze, „+“ legt einen neuen an.
 * **Dateien dazuladen:** mehrere DXF, SVG, STEP und STL auf einmal auswählen oder hineinziehen. Ist schon etwas da, fragt Chiply: dazuladen, neuer Tab oder ersetzen.
 * **G-Code automatisch ohne 3D-Teil:** geht jetzt auch mit einer Zeichnung. Für jedes Loch und jede Tasche gibst du die Tiefe an, den Rest macht die Automatik. Der Knopf „Automatik“ steht links.
 * **3D-Teil in Zeichnung umwandeln:** Linien auf allen Ebenen kommen mit, auch Ränder von Fasen, Senkungen und Rundungen. Orange Linien zeigen vorher, was übernommen wird.
@@ -94,6 +94,7 @@ Fräsen: Ablauf wie in Estlcam.
 * **Anderes Werkzeug wählen:** Direkt nach dem Anlegen beginnt damit die nächste Bearbeitung. Ist eine Bearbeitung angeklickt, bekommt sie das neue Werkzeug.
 * **Inseln nur, wenn du sie willst:** Eine Tasche räumt alles innerhalb der Kontur aus. Mit **„Insel“** bleiben die Konturen stehen, die du danach anklickst (grün), und alle inneren Konturen, die eine Bearbeitung „Außen“ haben. „Tasche“ und „Insel“ lassen sich wie in Estlcam auch bei „Innen“ einschalten.
 * **Starttiefe** (früher „Oberfläche Z“): Ebene, auf der eine Bearbeitung beginnt. 0 = Oberkante Werkstück, 5 = Grund einer 5 mm tiefen Tasche. Die Tiefe zählt ab dort. Wird an der Stelle vorher keine Tasche so tief geräumt, kommt ein Hinweis.
+* **Inseln automatisch erkennen:** Alle Konturen direkt in der Tasche bleiben stehen, Kreise nicht (meist Bohrungen). Bei Teilen aus STEP oder STL sieht Chiply im 3D-Teil nach. Anklicken nimmt eine Insel weg oder holt sie dazu. Eingeschaltet gilt es auch für neue Taschen.
 * Projekte aus älteren Versionen behalten ihre Inseln.
 
 ## Neu in Version 0.6 (24.12.2026)

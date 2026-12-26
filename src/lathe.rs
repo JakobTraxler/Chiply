@@ -1876,6 +1876,18 @@ pub fn material_kc(m: &Material) -> f64 {
     table.iter().find(|(k, _)| n.contains(k)).map(|t| t.1).unwrap_or(2000.0)
 }
 
+/// Dichte in g/cm³ nach dem Namen des Werkstoffs (Richtwerte)
+pub fn material_dichte(name: &str) -> f64 {
+    let n = name.to_lowercase();
+    let table: [(&str, f64); 9] = [("edel", 7.9), ("guss", 7.2), ("alu", 2.7), ("messing", 8.45), ("bronze", 8.8), ("kupfer", 8.94), ("titan", 4.5), ("kunst", 1.25), ("pom", 1.41)];
+    table.iter().find(|(k, _)| n.contains(k)).map_or(7.85, |t| t.1)
+}
+
+/// Volumen (mm³) des Drehteils, das beim Umlauf dieser geschlossenen Schleifen um die Achse entsteht
+pub fn umlauf_volumen(loops: &[Vec<P>]) -> f64 {
+    loops.iter().map(|l| (0..l.len()).map(|i| (l[i], l[(i + 1) % l.len()])).map(|(a, b)| (b.x - a.x) * (a.y * a.y + a.y * b.y + b.y * b.y)).sum::<f64>()).sum::<f64>().abs() * std::f64::consts::PI / 3.0
+}
+
 /// Schnittleistung Drehen in kW: Pc = vc·ap·f·kc / 60 000
 pub fn turn_power_kw(kc: f64, vc: f64, ap: f64, f: f64) -> f64 {
     (vc * ap * f * kc / 60000.0).max(0.0)

@@ -29,7 +29,7 @@ pub struct AutoZ {
     stege: bool,
     offen: usize,
     maus: Option<usize>,
-    lauf: Option<Receiver<Result<auto::Ergebnis, String>>>,
+    lauf: Option<(Receiver<Result<auto::Ergebnis, String>>, std::sync::Arc<super::super::stand::Stand>, std::time::Instant)>,
     fehler: Option<String>,
 }
 
@@ -115,8 +115,10 @@ impl App {
         let w = Wunsch { rohteil: r.clone(), durch: a.durch, planen: false, stege: a.stege, fasen: false, gewinde: a.zeilen.iter().filter(|z| z.schneiden).filter_map(|z| z.gewinde.map(|g| g.1)).collect(), lage_fest: true, ohne_aussen: !umriss, flaechen: true };
         let (cs, tools, set) = (self.project.contours.clone(), self.project.tools.clone(), self.project.settings.clone());
         let (tx, rx) = channel();
+        let stand = std::sync::Arc::new(super::super::stand::Stand::default());
+        let st = stand.clone();
         std::thread::spawn(move || {
-            let e = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let e = super::super::stand::mit(&st, || {
                 let (l, lose) = auto::aus_zeichnung(&cs, &boden, r.z, platte);
                 if l.eben.is_empty() {
                     return Err("Es ist nichts zu fräsen: Alle Konturen stehen auf „nicht fräsen“.".to_string());
@@ -126,11 +128,11 @@ impl App {
                     e.hinweise.insert(0, format!("{} Konturen liegen außerhalb der Umrisse und wurden ausgelassen.", lose));
                 }
                 Ok(e)
-            })).unwrap_or_else(|_| Err("Diese Zeichnung ließ sich nicht automatisch auswerten.".into()));
+            }).unwrap_or_else(|| Err(if st.abgebrochen() { "Abgebrochen." } else { "Diese Zeichnung ließ sich nicht automatisch auswerten." }.into()));
             let _ = tx.send(e);
         });
         a.fehler = None;
-        a.lauf = Some(rx);
+        a.lauf = Some((rx, stand, std::time::Instant::now()));
     }
 
     /// Ergebnis übernehmen: vorhandene Konturen bleiben, neue (erweiterte Taschen) kommen dazu
@@ -179,7 +181,7 @@ impl App {
     }
 
     pub(super) fn auto_zeichnung_fenster(&mut self, ctx: &egui::Context, rect: Rect) {
-        let fertig = self.auto_zeichnung.as_ref().and_then(|a| a.lauf.as_ref()).and_then(|r| match r.try_recv() {
+        let fertig = self.auto_zeichnung.as_ref().and_then(|a| a.lauf.as_ref()).and_then(|r| match r.0.try_recv() {
             Ok(e) => Some(e),
             Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err("Die Berechnung ist abgebrochen.".into())),
             _ => None,
@@ -293,11 +295,16 @@ impl App {
                     los = ui.add_enabled(!laeuft && !a.zeilen.is_empty(), egui::Button::new(RichText::new("G-Code erzeugen").strong().color(crate::theme::ON_ACCENT)).fill(crate::theme::accent())).clicked();
                     if laeuft {
                         ui.spinner();
-                        ui.label("rechnet …");
                     } else if ersetzt {
                         ui.label(RichText::new("ersetzt die jetzigen Bearbeitungen (Strg+Z)").size(12.0).color(MUTED));
                     }
                 });
+                if let Some((_, st, t0)) = &a.lauf {
+                    ui.add_space(4.0);
+                    if super::super::stand::anzeige(ui, st, ui.available_width().min(420.0), t0.elapsed().as_secs_f64()) {
+                        st.abbrechen();
+                    }
+                }
                 if let Some(f) = &a.fehler {
                     ui.colored_label(Color32::from_rgb(255, 140, 120), f);
                 }

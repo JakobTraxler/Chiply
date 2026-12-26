@@ -175,36 +175,79 @@ pub fn trenner(ui: &mut Ui, w: f32) {
 pub enum BlattAkt {
     Wahl(usize),
     Zu(usize),
-    Neu,
+    /// 0 Frästeil, 1 Drehteil, 2 Skizze zum Fräsen, 3 Skizze zum Drehen
+    Neu(u8),
 }
 
-pub fn blatt_leiste(ctx: &egui::Context, id: &str, namen: &[String], aktiv: usize) -> Option<BlattAkt> {
+/// ein offenes Projekt aus einem der Bereiche
+pub struct BlattInfo {
+    pub nr: u64,
+    pub name: String,
+    pub leer: bool,
+    /// in seinem Bereich das sichtbare
+    pub aktiv: bool,
+}
+
+pub fn neue_nummer() -> u64 {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Tabs mit Symbol für die Art; `aktiv` = keiner, wenn gerade eine andere Seite offen ist
+pub fn blatt_leiste(ctx: &egui::Context, tabs: &[(crate::icons::Icon, &'static str, String)], aktiv: Option<usize>) -> Option<BlattAkt> {
+    use crate::icons::{self, Icon};
     let mut akt = None;
-    egui::TopBottomPanel::top(id.to_string()).frame(egui::Frame::new().fill(Color32::from_rgb(27, 30, 36)).inner_margin(egui::Margin::symmetric(8, 3))).show(ctx, |ui| {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            for (i, n) in namen.iter().enumerate() {
-                let an = i == aktiv;
-                let col = if an { theme::ON_ACCENT } else { TXT };
-                let kurz: String = if n.chars().count() > 28 { n.chars().take(27).chain(['…']).collect() } else { n.clone() };
-                let g = ui.painter().layout_no_wrap(kurz, FontId::proportional(13.0), col);
-                let (r, resp) = ui.allocate_exact_size(Vec2::new(g.size().x + 40.0, 24.0), Sense::click());
-                let p = ui.painter();
-                p.rect(r, theme::rounding(), if an { theme::accent() } else if resp.hovered() { HOVER } else { BTN }, Stroke::new(1.0f32, if an { theme::accent() } else { LINE }), egui::StrokeKind::Inside);
-                p.galley(Pos2::new(r.left() + 10.0, r.center().y - g.size().y / 2.0), g, col);
-                let x = Rect::from_center_size(Pos2::new(r.right() - 13.0, r.center().y), Vec2::splat(18.0));
-                let auf_x = ui.input(|i| i.pointer.hover_pos()).map_or(false, |q| x.contains(q));
-                ui.painter().text(x.center(), Align2::CENTER_CENTER, "×", FontId::proportional(if auf_x { 18.0 } else { 15.0 }), col);
-                if resp.middle_clicked() || resp.clicked() && auf_x {
-                    akt = Some(BlattAkt::Zu(i));
-                } else if resp.clicked() && !an {
-                    akt = Some(BlattAkt::Wahl(i));
+    egui::TopBottomPanel::top("tabs_gemeinsam").frame(egui::Frame::new().fill(Color32::from_rgb(22, 24, 30)).inner_margin(egui::Margin { left: 8, right: 8, top: 5, bottom: 4 })).show(ctx, |ui| {
+        egui::ScrollArea::horizontal().scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for (i, (icon, art, n)) in tabs.iter().enumerate() {
+                    let an = Some(i) == aktiv;
+                    let col = if an { theme::ON_ACCENT } else { TXT };
+                    let kurz: String = if n.chars().count() > 26 { n.chars().take(25).chain(['…']).collect() } else { n.clone() };
+                    let g = ui.painter().layout_no_wrap(kurz, FontId::proportional(13.0), col);
+                    let (r, resp) = ui.allocate_exact_size(Vec2::new(g.size().x + 66.0, 27.0), Sense::click());
+                    let p = ui.painter();
+                    p.rect(r, theme::rounding(), if an { theme::accent() } else if resp.hovered() { HOVER } else { BTN }, Stroke::new(1.0f32, if an { theme::accent() } else { LINE }), egui::StrokeKind::Inside);
+                    icons::paint(p, Rect::from_center_size(Pos2::new(r.left() + 19.0, r.center().y), Vec2::new(20.0, 16.0)), *icon, col);
+                    p.galley(Pos2::new(r.left() + 35.0, r.center().y - g.size().y / 2.0), g, col);
+                    let x = Rect::from_center_size(Pos2::new(r.right() - 14.0, r.center().y), Vec2::splat(19.0));
+                    let auf_x = resp.hovered() && ui.input(|i| i.pointer.hover_pos()).map_or(false, |q| x.contains(q));
+                    p.text(x.center(), Align2::CENTER_CENTER, "×", FontId::proportional(if auf_x { 18.0 } else { 15.0 }), col);
+                    if resp.middle_clicked() || resp.clicked() && auf_x {
+                        akt = Some(BlattAkt::Zu(i));
+                    } else if resp.clicked() && !an {
+                        akt = Some(BlattAkt::Wahl(i));
+                    }
+                    if an && ui.input(|i| i.pointer.any_released()) {
+                        ui.scroll_to_rect(r, None);
+                    }
+                    resp.on_hover_text(format!("{art}: {n}"));
                 }
-                resp.on_hover_text(n);
-            }
-            if ui.add(egui::Button::new(RichText::new("+").size(15.0).color(TXT)).fill(BTN).stroke(Stroke::new(1.0f32, LINE)).min_size(Vec2::new(26.0, 24.0))).on_hover_text("Neuer Tab mit leerem Projekt").clicked() {
-                akt = Some(BlattAkt::Neu);
-            }
+                ui.scope(|ui| {
+                    let v = ui.visuals_mut();
+                    v.widgets.inactive.weak_bg_fill = BTN;
+                    v.widgets.hovered.weak_bg_fill = HOVER;
+                    ui.menu_button(RichText::new(" + ").size(15.0).color(TXT), |ui| {
+                        ui.set_min_width(190.0);
+                        for (k, (icon, t)) in [(Icon::Pocket, "Neues Frästeil"), (Icon::Rough, "Neues Drehteil"), (Icon::Sketch, "Skizze für ein Frästeil"), (Icon::Sketch, "Skizze für ein Drehteil")].into_iter().enumerate() {
+                            if k == 2 {
+                                ui.separator();
+                            }
+                            let (r, resp) = ui.allocate_exact_size(Vec2::new(190.0, 28.0), Sense::click());
+                            if resp.hovered() {
+                                ui.painter().rect_filled(r, theme::rounding(), HOVER);
+                            }
+                            icons::paint(ui.painter(), Rect::from_center_size(Pos2::new(r.left() + 18.0, r.center().y), Vec2::new(20.0, 16.0)), icon, TXT);
+                            ui.painter().text(Pos2::new(r.left() + 36.0, r.center().y), Align2::LEFT_CENTER, t, FontId::proportional(13.5), TXT);
+                            if resp.clicked() {
+                                akt = Some(BlattAkt::Neu(k as u8));
+                                ui.close();
+                            }
+                        }
+                    }).response.on_hover_text("Neuer Tab: Frästeil, Drehteil oder Skizze");
+                });
+            });
         });
     });
     akt

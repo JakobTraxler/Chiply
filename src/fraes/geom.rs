@@ -479,14 +479,14 @@ pub fn offset_region(loops: &[Vec<P>], d: f64, tol: f64) -> Vec<Vec<P>> {
             lost = v;
         }
     }
-    if d.abs() < 1e-9 || versatz_stimmt(loops, &best, d) {
+    if d.abs() < 1e-9 || versatz_stimmt(loops, &best, d, tol) {
         return best;
     }
     // Umrisse aus 3D-Netzen haben winzige Zacken, daran kann der schnelle Weg scheitern: mit geglätteter Kante, …
     for k in [0.1, 0.5] {
         let glatt: Vec<Vec<P>> = loops.iter().map(|l| simplify(l, true, k * tol)).filter(|l| l.len() > 2).collect();
         let l = offset_try(&glatt, d, tol).0;
-        if versatz_stimmt(loops, &l, d) {
+        if versatz_stimmt(loops, &l, d, tol) {
             return l;
         }
     }
@@ -496,12 +496,41 @@ pub fn offset_region(loops: &[Vec<P>], d: f64, tol: f64) -> Vec<Vec<P>> {
 
 /// Grobe Probe: Beim Schrumpfen darf kein Punkt des alten Randes mehr im neuen Bereich liegen, beim Wachsen müssen es alle.
 /// Fehlt im Ergebnis eine Wand oder eine Insel, fällt das hier auf.
-fn versatz_stimmt(alt: &[Vec<P>], neu: &[Vec<P>], d: f64) -> bool {
+fn versatz_stimmt(alt: &[Vec<P>], neu: &[Vec<P>], d: f64, tol: f64) -> bool {
     let bb: Vec<BBox> = neu.iter().map(|l| BBox::of(l)).collect();
     let drin = |q: P| neu.iter().zip(&bb).filter(|(l, b)| q.x >= b.min.x && q.x <= b.max.x && q.y >= b.min.y && q.y <= b.max.y && point_in_poly(q, l)).count() % 2 == 1;
-    alt.iter().filter(|l| l.len() > 2).all(|l| {
+    let rand = alt.iter().filter(|l| l.len() > 2).all(|l| {
         let st = (l.len() / 24).max(1);
         l.iter().step_by(st).all(|q| drin(*q) == (d < 0.0))
+    });
+    if !rand || d < 0.0 {
+        return rand;
+    }
+    // Umgekehrt darf beim Schrumpfen kein Stück fehlen: Wo knapp hinter dem Abstand zu allen Wänden Platz ist, muss der
+    // neue Bereich sein. Fehlte hier etwas, bliebe beim Räumen Material stehen und die nächste Ebene ginge zu tief hinein.
+    let alt = orient_region(alt);
+    let idx = EdgeIndex::new(&alt, d.max(1.0));
+    let ges: f64 = alt.iter().map(|l| perimeter(l, true)).sum();
+    let schritt = (ges / 600.0).max(d * 0.3).max(0.05);
+    let luft = (3.0 * tol).max(0.01);
+    alt.iter().all(|l| {
+        let mut bis = 0.0;
+        let mut weg = 0.0;
+        (0..l.len()).all(|i| {
+            let (a, b) = (l[i], l[(i + 1) % l.len()]);
+            let len = a.dist(b);
+            let n = b.sub(a).norm().left();
+            let mut gut = true;
+            while gut && len > 1e-9 && bis < weg + len {
+                let q = a.lerp(b, (bis - weg) / len).add(n.mul(d + luft));
+                if idx.clear_of(q, d + luft * 0.7) && idx.inside(q) {
+                    gut = drin(q);
+                }
+                bis += schritt;
+            }
+            weg += len;
+            gut
+        })
     })
 }
 

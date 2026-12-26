@@ -1238,6 +1238,41 @@ impl App {
         self.status = "Fräs-Skizze: Linien, Bögen, Kreise, Rechtecke zeichnen und bemaßen. Der Nullpunkt ist der Werkstücknullpunkt (X/Y).".into();
     }
 
+    /// Offene Skizze beiseitelegen, weil ein anderer Tab gezeigt wird. Bei einer Fräs-Skizze kommt sie als Wert zurück,
+    /// eine Dreh-Skizze bleibt im Projekt liegen. Err = lässt sich nicht verlassen (Werkzeugform nicht geschlossen).
+    pub fn skizze_parken(&mut self) -> Result<Option<Sketch>, ()> {
+        if !self.sk_mode {
+            return Ok(None);
+        }
+        if self.sk_tool_target.is_some() {
+            self.finish_any_sketch();
+            return if self.sk_mode { Err(()) } else { Ok(None) };
+        }
+        let raus = if self.sk_mill {
+            let sk = self.p.sketch.clone();
+            self.leave_mill_sketch(false);
+            self.mill_result = None;
+            sk
+        } else {
+            self.sk_mode = false;
+            None
+        };
+        self.sk_popup = None;
+        self.sk_last = None;
+        self.sk_first = None;
+        self.sk_sel = SkSel::Nichts;
+        self.sk_multi.clear();
+        Ok(raus)
+    }
+
+    pub fn ist_fraes_skizze(&self) -> bool {
+        self.sk_mode && self.sk_mill
+    }
+
+    pub fn ist_werkzeug_skizze(&self) -> bool {
+        self.sk_mode && self.sk_tool_target.is_some()
+    }
+
     pub fn finish_mill_sketch(&mut self) {
         self.leave_mill_sketch(true);
     }
@@ -4252,7 +4287,7 @@ impl App {
         let dmax = self.p.base.bbox().max.y * 2.0;
         ui.label(RichText::new("Rohteil").strong().size(15.0));
         egui::Grid::new("st").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
-            numh(ui, "Durchmesser", "Durchmesser des Rundmaterials", &mut self.p.stock.diameter, 0.5, 1.0..=1000.0, " mm");
+            numh(ui, "Durchmesser", "Durchmesser des Rundmaterials", &mut self.p.stock.diameter, 0.5, 1.0..=5000.0, " mm");
             numh(ui, "Aufmaß Stirn A1", "So viel steht das Rohteil in Aufspannung 1 über die fertige Stirnfläche – wird plangedreht", &mut self.p.stock.face1, 0.1, 0.0..=50.0, " mm");
             numh(ui, "Aufmaß Stirn A2", "Aufmaß der zweiten Stirnfläche (nach dem Abstechen)", &mut self.p.stock.face2, 0.1, 0.0..=500.0, " mm");
             ui.label("Werkstoff").on_hover_text("Passt Drehzahl und Vorschub aller Werkzeuge an (Werkzeugwerte gelten für Baustahl)");
@@ -4292,7 +4327,7 @@ impl App {
                 }
             });
             ui.end_row();
-            numh(ui, "Innen-Ø (Rohr)", "Bei Rohr: Innendurchmesser. 0 = Vollmaterial", &mut self.p.stock.bore, 0.5, 0.0..=1000.0, " mm");
+            numh(ui, "Innen-Ø (Rohr)", "Bei Rohr: Innendurchmesser. 0 = Vollmaterial", &mut self.p.stock.bore, 0.5, 0.0..=5000.0, " mm");
         });
         ui.label(RichText::new(format!("Vorschlag Stange Ø{} · Sägelänge ≥ {} mm + Einspannung", fmtn(suggest_bar(dmax)), fmtn(l + self.p.stock.face1 + self.p.stock.face2 + 3.0))).small().color(Color32::GRAY));
         ui.separator();
@@ -4329,7 +4364,7 @@ impl App {
                     if auto {
                         ui.label(RichText::new(format!("{} mm", fmtn((self.p.stickout_eff(su) * 10.0).round() / 10.0))).color(Color32::GRAY));
                     } else {
-                        ui.add(dv(&mut self.p.stickout[i]).speed(1.0).range(1.0..=2000.0).suffix(" mm"));
+                        ui.add(dv(&mut self.p.stickout[i]).speed(1.0).range(1.0..=20000.0).suffix(" mm"));
                     }
                 });
                 ui.end_row();
@@ -4338,7 +4373,7 @@ impl App {
         });
         egui::CollapsingHeader::new("Futtermaße").default_open(self.futter_open).show(ui, |ui| {
             egui::Grid::new("futm").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
-                numh(ui, "Futter-Ø", "Außendurchmesser des Futterkörpers", &mut self.p.chuck.diameter, 1.0, 20.0..=1000.0, " mm");
+                numh(ui, "Futter-Ø", "Außendurchmesser des Futterkörpers", &mut self.p.chuck.diameter, 1.0, 20.0..=5000.0, " mm");
                 numh(ui, "Backenhöhe", "Wie weit die Backen radial über das Werkstück ragen", &mut self.p.chuck.jaw_h, 0.5, 1.0..=200.0, " mm");
                 numh(ui, "Backenbreite", "Spannlänge der Backen in Z", &mut self.p.chuck.jaw_w, 0.5, 1.0..=200.0, " mm");
                 numh(ui, "Körperlänge", "Länge des Futterkörpers (nur Darstellung)", &mut self.p.chuck.body_len, 1.0, 1.0..=500.0, " mm");
@@ -4906,7 +4941,7 @@ impl App {
         if self.p.zero.mode == LZeroMode::Frei {
             ui.horizontal(|ui| {
                 ui.label("  Abstand ab Stirnfläche");
-                ui.add(dv(&mut self.p.zero.shift).speed(0.1).range(-2000.0..=2000.0).suffix(" mm"));
+                ui.add(dv(&mut self.p.zero.shift).speed(0.1).range(-20000.0..=20000.0).suffix(" mm"));
             });
         }
         let txt = (1u8..=2)
@@ -4963,7 +4998,7 @@ impl App {
                 ui.label(RichText::new("Arbeitsraum").strong());
                 ui.end_row();
                 numh(ui, "Umlauf-Ø", "Größter Durchmesser, der sich drehen lässt (über Bett bzw. Schlitten). Größere Rohteile ergeben einen Fehler", &mut m.max_d, 1.0, 1.0..=2000.0, " mm");
-                numh(ui, "Drehlänge", "Größte bearbeitbare Länge (Z-Weg). Längere Teile ergeben einen Hinweis", &mut m.max_len, 1.0, 1.0..=5000.0, " mm");
+                numh(ui, "Drehlänge", "Größte bearbeitbare Länge (Z-Weg). Längere Teile ergeben einen Hinweis", &mut m.max_len, 1.0, 1.0..=20000.0, " mm");
                 numh(ui, "X-Verfahrweg", "Weg des Querschlittens (Radius) – nur Hinweis", &mut m.x_travel, 1.0, 1.0..=2000.0, " mm");
                 ui.label(RichText::new("Vorschübe").strong());
                 ui.end_row();
@@ -6993,9 +7028,6 @@ impl eframe::App for App {
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
             ui.label(RichText::new(&self.status).small());
         });
-        if self.mode == Mode::Cam && !self.sk_mode {
-            self.blaetter_leiste(ctx);
-        }
         match self.mode {
             Mode::Cam if !self.sk_mode => {
                 egui::TopBottomPanel::bottom("sequence").frame(egui::Frame::new().fill(Color32::from_rgb(27, 30, 36)).inner_margin(egui::Margin::symmetric(12, 5))).show(ctx, |ui| self.sequence_bar(ui));

@@ -14,9 +14,34 @@ use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
 use std::time::Instant;
 
+/// Was zu einer Lage des Teils gerechnet wird (im Hintergrund, bei großen Teilen dauert das)
+#[derive(Default)]
+struct Ansicht {
+    netz: MeshData,
+    linien: Vec<Vec<[f64; 3]>>,
+    /// Rahmen in dieser Lage
+    lo: [f64; 3],
+    hi: [f64; 3],
+    /// je Fläche Mitte und Radius, zum schnellen Suchen unter der Maus
+    kugeln: Vec<([f64; 3], f64)>,
+    /// für die Automatik: Größe und Löcher
+    auto: Option<([f64; 3], Vec<(f64, usize, Option<&'static str>)>)>,
+}
+
+/// geladenes Teil mit der vorgeschlagenen Lage
+type Geladen = Result<(Koerper, Option<(usize, bool)>), String>;
+
 pub struct Teil3d {
     pub pfad: PathBuf,
-    rx: Option<Receiver<Result<Koerper, String>>>,
+    rx: Option<Receiver<Geladen>>,
+    vorschlag: Option<(usize, bool)>,
+    /// STL mit weit über einer Million Dreiecken
+    gross: bool,
+    /// läuft gerade für die jetzige Lage
+    arbeit: Option<Receiver<Ansicht>>,
+    ansicht: Ansicht,
+    /// zuletzt gesuchte Mausstelle mit Kamera und dem Ergebnis
+    gesucht: Option<([f64; 8], Option<usize>)>,
     k: Arc<Koerper>,
     pub fehler: Option<String>,
     netz: Arc<MeshData>,
@@ -29,8 +54,6 @@ pub struct Teil3d {
     tiefer: bool,
     lage: Option<Ablage>,
     cam: Cam3,
-    /// Linien, die in die Zeichnung kommen, an ihrem Platz im Teil
-    linien: Vec<Vec<[f64; 3]>>,
     /// zur vorhandenen Zeichnung dazu statt sie zu ersetzen
     pub dazu: bool,
     /// so viele Dateien kommen danach noch
@@ -70,7 +93,7 @@ struct AutoUi {
     groesse: [f64; 3],
     tools: Vec<Tool>,
     settings: Settings,
-    lauf: Option<Receiver<Result<auto::Ergebnis, String>>>,
+    lauf: Option<(Receiver<Result<auto::Ergebnis, String>>, Arc<super::stand::Stand>, Instant)>,
     fehler: Option<String>,
     /// die vorhandene Zeichnung wird ersetzt
     ersetzt: bool,
@@ -93,7 +116,7 @@ impl Teil3d {
     /// Oberseite vorschlagen, Löcher suchen, Rohteil vorausfüllen
     fn auto_vorbereiten(&mut self) {
         if self.wahl.is_none() {
-            match self.k.beste_lage() {
+            match self.vorschlag {
                 Some((i, u)) => {
                     self.unten = u;
                     self.tiefer = !u; // ohne ebene Oberseite genügt der Umriss
@@ -102,23 +125,14 @@ impl Teil3d {
                 None => return,
             }
         }
-        self.auto_lage();
     }
 
+    /// Größe und Löcher der neuen Lage in die Eingabefelder übernehmen
     fn auto_lage(&mut self) {
-        let (Some(a), Some(ab)) = (self.auto.as_mut(), self.lage.as_ref()) else { return };
-        let l = self.k.liegend(ab);
-        let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
-        for p in l.tris.iter().flatten() {
-            for k in 0..2 {
-                lo[k] = lo[k].min(p[k]);
-                hi[k] = hi[k].max(p[k]);
-            }
-        }
-        a.groesse = [hi[0] - lo[0], hi[1] - lo[1], l.dicke];
-        let loch: Vec<Loch> = auto::loecher(&l, &Hoehen::neu(&l));
+        let (Some(a), Some((groesse, loecher))) = (self.auto.as_mut(), self.ansicht.auto.as_ref()) else { return };
+        a.groesse = *groesse;
         let alt = std::mem::take(&mut a.loecher);
-        a.loecher = auto::gewinde_vorschlaege(&loch).into_iter().map(|(d, n, g)| (d, n, g, alt.iter().any(|x| x.3 && (x.0 - d).abs() < 0.03))).collect();
+        a.loecher = loecher.iter().map(|&(d, n, g)| (d, n, g, alt.iter().any(|x| x.3 && (x.0 - d).abs() < 0.03))).collect();
         if !a.fest {
             let rund = |v: f64| ((v + 26.0) / 5.0).ceil() * 5.0;
             let (w, h) = (rund(a.groesse[0]), rund(a.groesse[1]));
@@ -133,16 +147,18 @@ impl Teil3d {
         let w = Wunsch { rohteil: a.rohteil.clone(), durch: a.durch, planen: a.planen, stege: a.stege, fasen: a.fasen, gewinde: a.loecher.iter().filter(|l| l.3).map(|l| l.0).collect(), lage_fest: false, ohne_aussen: false, flaechen: a.flaechen };
         let (k, tools, set) = (self.k.clone(), a.tools.clone(), a.settings.clone());
         let (tx, rx) = channel();
+        let stand = Arc::new(super::stand::Stand::default());
+        let st = stand.clone();
         std::thread::spawn(move || {
-            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| auto::planen(&k, &ab, &tools, &set, &w))).unwrap_or_else(|_| Err("Dieses Teil ließ sich nicht automatisch auswerten.".into()));
+            let r = super::stand::mit(&st, || auto::planen(&k, &ab, &tools, &set, &w)).unwrap_or_else(|| Err(if st.abgebrochen() { "Abgebrochen." } else { "Dieses Teil ließ sich nicht automatisch auswerten." }.into()));
             let _ = tx.send(r);
         });
         a.fehler = None;
-        a.lauf = Some(rx);
+        a.lauf = Some((rx, stand, Instant::now()));
     }
 
     fn auto_spalte(&mut self, ui: &mut egui::Ui) -> Option<Ergebnis> {
-        let bereit = self.wahl.is_some() && self.rx.is_none();
+        let bereit = self.wahl.is_some() && self.rx.is_none() && self.arbeit.is_none() && self.ansicht.auto.is_some();
         let a = self.auto.as_mut()?;
         let mut erg = None;
         let mut start = false;
@@ -214,18 +230,23 @@ impl Teil3d {
             start = ui.add_enabled(bereit && !laeuft, b).clicked();
             if laeuft {
                 ui.spinner();
-                ui.label("rechnet …");
             } else if ui.button("Anderes Teil …").clicked() {
                 erg = Some(Ergebnis::Anderes);
             }
         });
+        if let Some((_, st, t0)) = &a.lauf {
+            ui.add_space(6.0);
+            if super::stand::anzeige(ui, st, ui.available_width().min(330.0), t0.elapsed().as_secs_f64()) {
+                st.abbrechen();
+            }
+        }
         if let Some(f) = &a.fehler {
             ui.label(RichText::new(f).color(Color32::from_rgb(255, 140, 120)));
         }
         ui.add_space(6.0);
         let t = if a.ersetzt { "Die jetzige Zeichnung und ihre Bearbeitungen werden ersetzt (Strg+Z holt sie zurück). " } else { "" };
         ui.label(RichText::new(format!("{t}Werkzeuge kommen aus deiner Werkzeugliste. Danach ist alles normal änderbar.")).size(12.0).color(MUTED));
-        if let Some(rx) = &a.lauf {
+        if let Some((rx, ..)) = &a.lauf {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(80));
             match rx.try_recv() {
                 Ok(r) => {
@@ -248,10 +269,15 @@ impl Teil3d {
         erg
     }
     pub fn neu(pfad: PathBuf) -> Self {
+        let gross = pfad.extension().map_or(false, |e| e.eq_ignore_ascii_case("stl")) && std::fs::metadata(&pfad).map_or(false, |m| m.len() > 80_000_000);
         let (tx, rx) = channel();
         let p = pfad.clone();
         std::thread::spawn(move || {
-            let r = std::panic::catch_unwind(|| Koerper::aus_datei(&p)).unwrap_or_else(|_| Err("Die Datei ließ sich nicht auswerten.".into()));
+            let r = std::panic::catch_unwind(|| {
+                let k = Koerper::aus_datei(&p)?;
+                let l = k.beste_lage();
+                Ok((k, l))
+            }).unwrap_or_else(|_| Err("Die Datei ließ sich nicht auswerten.".into()));
             let _ = tx.send(r);
         });
         Teil3d {
@@ -265,7 +291,11 @@ impl Teil3d {
             viertel: 0,
             unten: false,
             tiefer: true,
-            linien: Vec::new(),
+            vorschlag: None,
+            gross,
+            arbeit: None,
+            ansicht: Ansicht::default(),
+            gesucht: None,
             dazu: false,
             rest: 0,
             lage: None,
@@ -279,54 +309,108 @@ impl Teil3d {
         self.lage.map_or(p, |l| l.punkt(p))
     }
 
-    fn flaeche(&self, m: &mut MeshData, i: usize, c: Color32) {
-        let f = &self.k.flaechen[i];
+    fn flaeche(k: &Koerper, lage: Option<&Ablage>, m: &mut MeshData, i: usize, c: Color32) {
+        let f = &k.flaechen[i];
         let col = rgba(c);
+        let ort = |p: [f64; 3]| lage.map_or(p, |l| l.punkt(p));
         for (p, n) in &f.tris {
-            let v = [0, 1, 2].map(|k| m.vertex(self.ort(p[k]), self.lage.map_or(n[k], |l| l.richtung(n[k])), col));
+            let v = [0, 1, 2].map(|k| m.vertex(ort(p[k]), lage.map_or(n[k], |l| l.richtung(n[k])), col));
             m.tri(v[0], v[1], v[2]);
         }
         for w in f.kanten.iter().flat_map(|k| k.windows(2)) {
-            m.edge(self.ort(w[0]), self.ort(w[1]), col);
+            m.edge(ort(w[0]), ort(w[1]), col);
         }
     }
 
+    /// Netz, Linien und Maße zur gewählten Lage rechnen lassen; bis dahin bleibt das alte Bild
     fn baue(&mut self) {
-        let mut m = MeshData::default();
-        for i in 0..self.k.flaechen.len() {
-            self.flaeche(&mut m, i, if self.wahl == Some(i) { crate::theme::accent() } else { FERTIG3 });
-        }
-        self.netz = Arc::new(m);
+        let (k, wahl, lage, tiefer, auto) = (self.k.clone(), self.wahl, self.lage, self.tiefer, self.auto.is_some());
+        let farbe = crate::theme::accent();
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let ort = |p: [f64; 3]| lage.map_or(p, |l| l.punkt(p));
+            let mut a = Ansicht { lo: [f64::INFINITY; 3], hi: [f64::NEG_INFINITY; 3], ..Default::default() };
+            for (i, f) in k.flaechen.iter().enumerate() {
+                Self::flaeche(&k, lage.as_ref(), &mut a.netz, i, if wahl == Some(i) { farbe } else { FERTIG3 });
+                let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+                for p in f.tris.iter().flat_map(|t| t.0.iter()).chain(f.kanten.iter().flatten()) {
+                    let p = ort(*p);
+                    for n in 0..3 {
+                        lo[n] = lo[n].min(p[n]);
+                        hi[n] = hi[n].max(p[n]);
+                    }
+                }
+                let d = [0, 1, 2].map(|n| hi[n] - lo[n]);
+                a.kugeln.push(([0, 1, 2].map(|n| (lo[n] + hi[n]) / 2.0), (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt() / 2.0));
+                for n in 0..3 {
+                    a.lo[n] = a.lo[n].min(lo[n]);
+                    a.hi[n] = a.hi[n].max(hi[n]);
+                }
+            }
+            if let (Some(i), Some(ab)) = (wahl, lage.as_ref()) {
+                if auto {
+                    let l = k.liegend(ab);
+                    let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+                    for p in l.tris.iter().flatten() {
+                        for n in 0..2 {
+                            lo[n] = lo[n].min(p[n]);
+                            hi[n] = hi[n].max(p[n]);
+                        }
+                    }
+                    let loch: Vec<Loch> = auto::loecher(&l, &Hoehen::neu(&l));
+                    a.auto = Some(([hi[0] - lo[0], hi[1] - lo[1], l.dicke], auto::gewinde_vorschlaege(&loch)));
+                } else {
+                    a.linien = Self::linien(&k, i, ab, tiefer);
+                }
+            }
+            let _ = tx.send(a);
+        });
+        self.arbeit = Some(rx);
         self.maus = None;
-        self.linien_neu();
+        self.gesucht = None;
     }
 
-    fn linien_neu(&mut self) {
-        self.linien.clear();
-        if self.auto.is_some() {
-            return;
-        }
-        let (Some(i), Some(ab)) = (self.wahl, self.lage.as_ref()) else { return };
-        for (t, z) in self.k.zeichnung_z(i, ab, self.tiefer) {
-            let kreis = |c: crate::geom::P, r: f64, a: f64, w: f64| (0..=48).map(|k| a + w * k as f64 / 48.0).map(|t| [c.x + r * t.cos(), c.y + r * t.sin(), z]).collect::<Vec<_>>();
-            self.linien.push(match t {
-                Teil::Linie(p, q) => vec![[p.x, p.y, z], [q.x, q.y, z]],
-                Teil::Kreis(c, r) => kreis(c, r, 0.0, std::f64::consts::TAU),
-                Teil::Bogen(c, r, a, b) => kreis(c, r, a, (b - a).rem_euclid(std::f64::consts::TAU)),
-                Teil::Zug(p) => p.iter().map(|p| [p.x, p.y, z]).collect(),
-            });
+    /// Linien, die in die Zeichnung kommen, an ihrem Platz im Teil
+    fn linien(k: &Koerper, i: usize, ab: &Ablage, tiefer: bool) -> Vec<Vec<[f64; 3]>> {
+        k.zeichnung_z(i, ab, tiefer)
+            .into_iter()
+            .map(|(t, z)| {
+                let kreis = |c: crate::geom::P, r: f64, a: f64, w: f64| (0..=48).map(|k| a + w * k as f64 / 48.0).map(|t| [c.x + r * t.cos(), c.y + r * t.sin(), z]).collect::<Vec<_>>();
+                match t {
+                    Teil::Linie(p, q) => vec![[p.x, p.y, z], [q.x, q.y, z]],
+                    Teil::Kreis(c, r) => kreis(c, r, 0.0, std::f64::consts::TAU),
+                    Teil::Bogen(c, r, a, b) => kreis(c, r, a, (b - a).rem_euclid(std::f64::consts::TAU)),
+                    Teil::Zug(p) => p.iter().map(|p| [p.x, p.y, z]).collect(),
+                }
+            })
+            .collect()
+    }
+
+    /// fertige Ansicht übernehmen
+    fn abholen(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.arbeit else { return };
+        match rx.try_recv() {
+            Ok(mut a) => {
+                self.netz = Arc::new(std::mem::take(&mut a.netz));
+                self.ansicht = a;
+                self.arbeit = None;
+                self.maus = None;
+                self.gesucht = None;
+                self.cam.fitted = false;
+                self.auto_lage();
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.arbeit = None;
+                self.fehler = Some("Das Teil ließ sich nicht anzeigen.".into());
+            }
+            _ => ctx.request_repaint_after(std::time::Duration::from_millis(50)),
         }
     }
 
     fn einpassen(&mut self, rect: Rect) {
-        let (a, b) = self.k.grenzen();
-        let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
-        for i in 0..8 {
-            let p = self.ort([0, 1, 2].map(|k| if i >> k & 1 == 0 { a[k] } else { b[k] }));
-            for k in 0..3 {
-                lo[k] = lo[k].min(p[k]);
-                hi[k] = hi[k].max(p[k]);
-            }
+        let (lo, hi) = (self.ansicht.lo, self.ansicht.hi);
+        if !lo[0].is_finite() {
+            return;
         }
         self.cam.fit(lo, hi, rect);
     }
@@ -337,6 +421,13 @@ impl Teil3d {
         let cen = rect.center() + self.cam.pan;
         let q = [(m.x - cen.x) as f64 / self.cam.s, -(m.y - cen.y) as f64 / self.cam.s];
         for (i, f) in self.k.flaechen.iter().enumerate() {
+            // Flächen, deren Umkugel die Maus nicht trifft oder die ganz dahinter liegen, gleich auslassen
+            if let Some((c, r)) = self.ansicht.kugeln.get(i) {
+                let c = self.cam.view(*c);
+                if (c[0] - q[0]).hypot(c[1] - q[1]) > r + 1e-6 || best.map_or(false, |b| c[2] - r > b.0) {
+                    continue;
+                }
+            }
             for (p, _) in &f.tris {
                 let [a, b, c] = p.map(|p| self.cam.view(self.ort(p)));
                 let kr = |p: [f64; 3], r: [f64; 3]| (r[0] - p[0]) * (q[1] - p[1]) - (r[1] - p[1]) * (q[0] - p[0]);
@@ -361,7 +452,6 @@ impl Teil3d {
         self.wahl = Some(i);
         self.lage = self.k.ablage_seite(i, self.viertel, self.unten);
         self.baue();
-        self.auto_lage();
         self.cam.yaw = -0.5;
         self.cam.elev = 0.8;
         self.cam.fitted = false;
@@ -378,12 +468,12 @@ impl Teil3d {
         if let Some(r) = self.rx.as_ref().and_then(|r| r.try_recv().ok()) {
             self.rx = None;
             match r {
-                Ok(k) => {
+                Ok((k, lage)) => {
                     self.k = Arc::new(k);
-                    self.baue();
+                    self.vorschlag = lage;
                     if self.auto.is_some() {
                         self.auto_vorbereiten();
-                    } else if let Some((i, u)) = self.k.beste_lage() {
+                    } else if let Some((i, u)) = self.vorschlag {
                         self.unten = u;
                     self.tiefer = !u; // ohne ebene Oberseite genügt der Umriss
                         self.waehle(i); // Vorschlag, eine andere Fläche geht genauso
@@ -398,6 +488,7 @@ impl Teil3d {
         if self.rx.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
+        self.abholen(ctx);
         let mut erg = Ergebnis::Offen;
         let mut offen = true;
         let voll = ctx.screen_rect();
@@ -461,7 +552,7 @@ impl Teil3d {
                     self.cam.fitted = false;
                 }
                 if ui.add_enabled(da, egui::Checkbox::new(&mut self.tiefer, "Linien auf allen Ebenen")).on_hover_text("Nimmt auch die Linien mit, die höher oder tiefer liegen als die gewählte Fläche: Taschenböden, Absätze, Bohrungen im Taschenboden, Ränder von Fasen und Senkungen. Ausgeschaltet kommt nur der Umriss der gewählten Fläche mit. Die Tiefe stellst du danach bei der Bearbeitung ein.").changed() {
-                    self.linien_neu();
+                    self.baue();
                 }
                 if da {
                     ui.label(RichText::new("Orange Linien kommen in die Zeichnung").size(12.5).color(MUTED));
@@ -507,8 +598,11 @@ impl Teil3d {
             text(e, Color32::from_rgb(255, 140, 120));
             return;
         }
-        if self.rx.is_some() {
+        if self.rx.is_some() || self.netz.is_empty() && self.arbeit.is_some() {
             text("Teil wird geladen …", Color32::from_gray(190));
+            if self.rx.is_some() && self.gross {
+                painter.text(rect.center() + Vec2::new(0.0, 26.0), egui::Align2::CENTER_CENTER, "Sehr große STL-Datei. Als STEP gespeichert geht dasselbe Teil viel schneller auf.", egui::FontId::proportional(13.0), MUTED);
+            }
             return;
         }
         if !self.cam.fitted {
@@ -529,7 +623,22 @@ impl Teil3d {
             ui.ctx().request_repaint();
         }
         self.cam.input(ui, resp);
-        let hit = resp.hover_pos().filter(|_| !resp.dragged() && self.fahrt.is_none()).and_then(|m| self.treffer(rect, m));
+        // nur neu suchen, wenn sich Maus oder Blick bewegt haben
+        let hit = match resp.hover_pos().filter(|_| !resp.dragged() && self.fahrt.is_none() && self.arbeit.is_none()) {
+            Some(m) => {
+                let c = &self.cam;
+                let key = [m.x as f64, m.y as f64, c.yaw, c.elev, c.s, c.pan.x as f64, c.pan.y as f64, rect.width() as f64];
+                match self.gesucht {
+                    Some((k, h)) if k == key => h,
+                    _ => {
+                        let h = self.treffer(rect, m);
+                        self.gesucht = Some((key, h));
+                        h
+                    }
+                }
+            }
+            None => None,
+        };
         let eben = hit.filter(|&i| self.k.flaechen[i].ist_eben());
         let mark = eben.filter(|i| self.wahl != Some(*i));
         if self.maus.as_ref().map(|m| m.0) != mark {
@@ -537,7 +646,7 @@ impl Teil3d {
                 let a = crate::theme::accent();
                 let mix = |x: u8, y: u8| ((x as u16 + y as u16) / 2) as u8;
                 let mut m = MeshData::default();
-                self.flaeche(&mut m, i, Color32::from_rgb(mix(a.r(), FERTIG3.r()), mix(a.g(), FERTIG3.g()), mix(a.b(), FERTIG3.b())));
+                Self::flaeche(&self.k, self.lage.as_ref(), &mut m, i, Color32::from_rgb(mix(a.r(), FERTIG3.r()), mix(a.g(), FERTIG3.g()), mix(a.b(), FERTIG3.b())));
                 (i, Arc::new(m))
             });
         }
@@ -548,31 +657,22 @@ impl Teil3d {
         ms.extend(self.maus.iter().map(|m| m.1.clone()));
         crate::gl3d::paint(painter, rect, &self.cam, ms);
         let mitte = rect.center() + self.cam.pan;
-        for l in &self.linien {
+        for l in &self.ansicht.linien {
             let pts: Vec<Pos2> = l.iter().map(|p| self.cam.view(*p)).map(|q| Pos2::new(mitte.x + (q[0] * self.cam.s) as f32, mitte.y - (q[1] * self.cam.s) as f32)).collect();
             painter.with_clip_rect(rect).add(egui::Shape::line(pts, egui::Stroke::new(2.2f32, Color32::from_rgb(255, 140, 20))));
         }
         if hit.is_some() && eben.is_none() {
             painter.text(rect.center_bottom() - Vec2::new(0.0, 30.0), egui::Align2::CENTER_BOTTOM, "Diese Fläche ist gekrümmt – bitte eine ebene Fläche wählen", egui::FontId::proportional(13.0), Color32::from_gray(200));
         }
-        let (lo, hi) = self.k.grenzen();
+        let (a, b) = (self.ansicht.lo, self.ansicht.hi);
         let mut txt = crate::bedienung::hilfe();
-        if lo[0].is_finite() {
-            let (mut a, mut b) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
-            if self.wahl.is_some() {
-                for p in self.k.flaechen.iter().flat_map(|f| f.kanten.iter().flatten()) {
-                    let p = self.ort(*p);
-                    for k in 0..3 {
-                        a[k] = a[k].min(p[k]);
-                        b[k] = b[k].max(p[k]);
-                    }
-                }
-            } else {
-                (a, b) = (lo, hi);
-            }
+        if a[0].is_finite() {
             txt = format!("{} × {} × {} mm   ·   {}", komma(b[0] - a[0], 1), komma(b[1] - a[1], 1), komma(b[2] - a[2], 1), txt);
         }
         painter.text(rect.left_bottom() + Vec2::new(12.0, -10.0), egui::Align2::LEFT_BOTTOM, txt, egui::FontId::proportional(12.5), MUTED);
+        if self.arbeit.is_some() {
+            painter.text(rect.right_bottom() + Vec2::new(-12.0, -10.0), egui::Align2::RIGHT_BOTTOM, "rechnet …", egui::FontId::proportional(12.5), MUTED);
+        }
         painter.rect_stroke(rect, 6.0, egui::Stroke::new(1.0f32, LINE), egui::StrokeKind::Inside);
         if resp.clicked() {
             if let Some(i) = eben {

@@ -166,7 +166,7 @@ impl App {
                     ui.end_row();
                     if !a.stange {
                         ui.label("Länge");
-                        f(ui, &mut a.w.laenge, 5000.0);
+                        f(ui, &mut a.w.laenge, 20000.0);
                         ui.end_row();
                     }
                     ui.label("Bohrung im Rohteil Ø").on_hover_text("0 = volles Material, sonst Innendurchmesser vom Rohr");

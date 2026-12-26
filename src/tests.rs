@@ -2180,3 +2180,11 @@ fn step_revolved_arc_closes_the_profile() {
         assert!((v / k - 1.0).abs() < 0.004, "{d}: {v} gegen {k}");
     }
 }
+
+/// Gewicht beim Drehen: Rohr Ø40/Ø20 × 50
+#[test]
+fn lathe_volume_of_a_tube() {
+    let l = vec![P::new(0.0, 10.0), P::new(0.0, 20.0), P::new(-50.0, 20.0), P::new(-50.0, 10.0)];
+    let soll = std::f64::consts::PI * (400.0 - 100.0) * 50.0;
+    assert!((crate::lathe::umlauf_volumen(&[l]) - soll).abs() < 1e-6 * soll);
+}

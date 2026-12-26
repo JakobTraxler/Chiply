@@ -21,6 +21,8 @@ pub mod relief;
 pub mod material;
 pub mod schrift;
 pub mod sender;
+pub mod gewicht;
+pub mod stand;
 pub mod svg;
 pub mod thread;
 pub mod vcarve;

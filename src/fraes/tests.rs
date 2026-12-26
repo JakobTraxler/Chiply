@@ -2980,3 +2980,141 @@ fn material_switch_keeps_own_values() {
         assert_eq!((x.rpm, x.feed, x.plunge, x.stepdown), (y.rpm, y.feed, y.plunge, y.stepdown));
     }
 }
+
+/// Größte Tiefe, um die der Fräser irgendwo auf einmal ins volle Material geht, je Bearbeitung (mm): Höhenbild mit Zelle `h`
+#[cfg(test)]
+fn groesster_eingriff(p: &Project, moves: &[Mv], dicke: f64, h: f64) -> Vec<(f64, P3)> {
+    let bb = p.stock.as_ref().map(|s| s.bbox()).unwrap();
+    let (nx, ny) = (((bb.max.x - bb.min.x) / h) as usize + 1, ((bb.max.y - bb.min.y) / h) as usize + 1);
+    let mut z = vec![0f32; nx * ny];
+    let mut out = vec![(0.0f64, P3::new(0.0, 0.0, 0.0)); p.ops.len()];
+    let (segs, _, _) = crate::fraes::cam::preview(moves, P3::new(0.0, 0.0, p.settings.safe_z));
+    for s in &segs {
+        let Some(oi) = s.op else { continue };
+        let Some(t) = p.tool(p.ops[oi].tool_id) else { continue };
+        let r = t.diameter / 2.0;
+        let form = t.corner_r_eff();
+        let n = (s.a.dist(s.b) / (h * 0.7)).ceil().max(1.0) as usize;
+        for k in 0..=n {
+            let f = k as f64 / n as f64;
+            let q = P3::new(s.a.x + (s.b.x - s.a.x) * f, s.a.y + (s.b.y - s.a.y) * f, s.a.z + (s.b.z - s.a.z) * f);
+            if q.z > 0.0 {
+                continue;
+            }
+            let (i0, i1) = ((((q.x - r - bb.min.x) / h).ceil().max(0.0)) as usize, ((q.x + r - bb.min.x) / h).floor().min(nx as f64 - 1.0));
+            let (j0, j1) = ((((q.y - r - bb.min.y) / h).ceil().max(0.0)) as usize, ((q.y + r - bb.min.y) / h).floor().min(ny as f64 - 1.0));
+            if i1 < 0.0 || j1 < 0.0 {
+                continue;
+            }
+            let (mut zellen, mut tief) = (0, 0.0f64);
+            for j in j0..=j1 as usize {
+                for i in i0..=i1 as usize {
+                    let d = (bb.min.x + i as f64 * h - q.x).hypot(bb.min.y + j as f64 * h - q.y);
+                    if d > r {
+                        continue;
+                    }
+                    let e = (d - (r - form)).max(0.0);
+                    let unten = q.z + form - (form * form - e * e).max(0.0).sqrt();
+                    let c = &mut z[j * nx + i];
+                    let weg = *c as f64 - unten;
+                    if weg > 0.0 {
+                        if weg > out[oi].0 {
+                            zellen += 1;
+                            tief = tief.max(weg);
+                        }
+                        *c = unten as f32;
+                    }
+                }
+            }
+            // einzelne Zellen am Rand sind Rundung des Rasters
+            if zellen >= 3 {
+                out[oi] = (tief.min(dicke), q);
+            }
+        }
+    }
+    out
+}
+
+/// 3D-Schruppen und Räumen gehen nirgends tiefer auf einmal hinein, als eingestellt ist (auch bei zackigen Umrissen)
+#[test]
+fn roughing_never_exceeds_the_stepdown() {
+    use crate::fraes::{anordnen::Abb, cam, relief};
+    let k = crate::step::koerper::Koerper::aus_datei(std::path::Path::new("Testdateien/test_3d_relief.stl")).unwrap();
+    let (i, u) = k.beste_lage().unwrap();
+    let l = k.liegend(&k.ablage_seite(i, 0, u).unwrap());
+    let g = |a: usize| l.tris.iter().flatten().fold([f64::INFINITY, f64::NEG_INFINITY], |m, p| [m[0].min(p[a]), m[1].max(p[a])]);
+    let (x, y) = (g(0), g(1));
+    let (w, h) = (x[1] - x[0], y[1] - y[0]);
+    let mut p = Project { tools: default_tools(), stock: Some(Rohteil { rund: false, c: P::new(w / 2.0, h / 2.0), w: w + 20.0, h: h + 20.0, z: l.dicke }), ..Default::default() };
+    let netz = relief::merken(&l.tris);
+    p.contours.push(Contour { pts: vec![P::new(0.0, 0.0), P::new(w, 0.0), P::new(w, h), P::new(0.0, h)], closed: true, circle: None, depth: 0, parent: None, from_sketch: false, group: 0, relief: Some(relief::Relief { netz, lage: Abb::schieben(P::new(-x[0], -y[0])), z0: 0.0, grenze: false }) });
+    let mut a = Operation::new(OpKind::Schruppen3d, 2, vec![0]);
+    a.depth = relief::tiefe(&p, 0).unwrap();
+    let zu = p.tool(2).unwrap().stepdown;
+    for s in [PocketStrategy::Konturparallel, PocketStrategy::Spirale] {
+        a.strategy = s;
+        p.ops = vec![a.clone()];
+        let e = groesster_eingriff(&p, &cam::generate(&p).moves, l.dicke, 0.3);
+        assert!(e[0].0 > 0.2 && e[0].0 < zu + 0.1, "{s:?}: {e:?}, eingestellt {zu}");
+    }
+}
+
+/// Versatz nach innen: ein schmaler Hals zwischen zwei Kammern darf keine Kammer verschlucken
+#[test]
+fn offset_keeps_every_chamber() {
+    let mut seed = 7u64;
+    let mut z = || { seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (seed >> 40) as f64 / (1u64 << 24) as f64 - 0.5 };
+    // zackige Hantel: links und rechts eine Kammer, dazwischen 6 mm
+    let ecken = [(0.0, 0.0), (40.0, 0.0), (40.0, 17.0), (60.0, 17.0), (60.0, 0.0), (100.0, 0.0), (100.0, 40.0), (60.0, 40.0), (60.0, 23.0), (40.0, 23.0), (40.0, 40.0), (0.0, 40.0)];
+    let mut l = Vec::new();
+    for i in 0..ecken.len() {
+        let (a, b) = (P::new(ecken[i].0, ecken[i].1), P::new(ecken[(i + 1) % ecken.len()].0, ecken[(i + 1) % ecken.len()].1));
+        let n = (a.dist(b) / 0.4) as usize;
+        l.extend((0..n).map(|k| a.lerp(b, k as f64 / n as f64)).map(|q| P::new(q.x + z() * 0.01, q.y + z() * 0.01)));
+    }
+    for k in 1..19 {
+        let d = k as f64;
+        let r = offset_region(&vec![l.clone()], d, 0.01);
+        let drin = |q: P| r.iter().filter(|l| point_in_poly(q, l)).count() % 2 == 1;
+        assert!(drin(P::new(20.0, 20.3)) && drin(P::new(80.0, 20.3)), "Abstand {d}");
+    }
+}
+
+/// Inselerkennung: ohne 3D-Teil alles, was direkt in der Tasche liegt; mit 3D-Teil nur, was wirklich stehen bleibt
+#[test]
+fn islands_are_found() {
+    use crate::fraes::{anordnen::Abb, relief};
+    let r = |a: f64, b: f64, c: f64, d: f64| Contour { pts: vec![P::new(a, b), P::new(c, b), P::new(c, d), P::new(a, d)], closed: true, circle: None, depth: 0, parent: None, from_sketch: false, group: 0, relief: None };
+    // Tasche 0, Zapfen 1 mit Loch 2, Vertiefung 3
+    let mut p = Project { contours: vec![r(0.0, 0.0, 100.0, 60.0), r(10.0, 10.0, 40.0, 40.0), r(20.0, 20.0, 30.0, 30.0), r(60.0, 10.0, 80.0, 40.0)], tools: default_tools(), ..Default::default() };
+    analyze_nesting(&mut p.contours);
+    p.contours.push(Contour { pts: circle_points(P::new(90.0, 50.0), 3.0, 0.01), circle: Some((P::new(90.0, 50.0), 3.0)), ..r(0.0, 0.0, 1.0, 1.0) });
+    assert_eq!(relief::inseln(&p, 0, -5.0), vec![1, 3]);
+    let eben = |a: f64, b: f64, c: f64, d: f64, z: f64| [[[a, b, z], [c, b, z], [c, d, z]], [[a, b, z], [c, d, z], [a, d, z]]];
+    let mut t = Vec::new();
+    t.extend(eben(-10.0, -10.0, 110.0, 70.0, -5.0));
+    t.extend(eben(10.0, 10.0, 40.0, 40.0, 0.0));
+    p.contours[0].relief = Some(relief::Relief { netz: relief::merken(&t), lage: Abb::schieben(P::new(0.0, 0.0)), z0: 0.0, grenze: false });
+    assert_eq!(relief::inseln(&p, 0, -5.0), vec![1]);
+    assert!(relief::inseln(&p, 0, 0.0).is_empty());
+}
+
+/// Gewicht: ausgeschnittene Platte und Würfel als 3D-Teil
+#[test]
+fn weights_add_up() {
+    use crate::fraes::{cam, gewicht};
+    let q = |a: f64, b: f64| vec![P::new(a, a), P::new(b, a), P::new(b, b), P::new(a, b)];
+    let roh = Rohteil { rund: false, c: P::new(50.0, 50.0), w: 100.0, h: 100.0, z: 10.0 };
+    let mut p = Project { contours: vec![Contour { pts: q(20.0, 80.0), closed: true, circle: None, depth: 0, parent: None, from_sketch: false, group: 0, relief: None }], tools: default_tools(), stock: Some(roh.clone()), ..Default::default() };
+    let mut o = Operation::new(OpKind::KonturAussen, 2, vec![0]);
+    (o.depth, o.tabs) = (10.3, false);
+    p.ops = vec![o];
+    let g = cam::generate(&p);
+    let (segs, total) = cam::timed(&g.moves, P3::new(0.0, 0.0, 5.0), 3000.0);
+    let v = gewicht::rechnen(&roh, &segs, total, &[q(20.0, 80.0)], &[], 6.0);
+    // Nut 6 mm breit um 60 × 60
+    let nut = (72.0 * 72.0 - 3600.0 - (4.0 - std::f64::consts::PI) * 36.0) * 10.0;
+    assert!((v.roh - 1e5).abs() < 1.0 && (v.teil - 36000.0).abs() < 900.0 && (v.spaene - nut).abs() < 900.0, "{v:?} {nut}");
+    assert!((v.teil + v.spaene + v.rest - v.roh).abs() < 1.0);
+    assert_eq!((gewicht::text(1e6, 2.7), gewicht::text(1e5, 2.7), gewicht::text(1000.0, 0.5)), ("2,70 kg".into(), "270 g".into(), "0,5 g".into()));
+}

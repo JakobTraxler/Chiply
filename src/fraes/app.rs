@@ -227,6 +227,9 @@ pub struct App {
     path_mesh: Option<(String, std::sync::Arc<crate::gl3d::MeshData>)>,
     /// 3D: Fräsbahnen über dem Werkstück zeigen
     paths3d: bool,
+    gewicht: super::gewicht::Rechner,
+    /// Simulation: Bahnen zeigen
+    sim_bahnen: bool,
     /// Feinheit des Höhenfelds (Zellen über die längste Seite) für 3D und Simulation
     mesh_res: f64,
     path_at: Instant,
@@ -251,7 +254,12 @@ pub struct App {
     tab: RightTab,
     prog_key: String,
     /// 3D-Bahnen werden im Hintergrund gerechnet: Schlüssel, Ergebnis, Beginn
-    rechnet: Option<(String, std::sync::mpsc::Receiver<ProgCache>, Instant)>,
+    rechnet: Option<(String, std::sync::mpsc::Receiver<ProgCache>, Instant, std::sync::Arc<super::stand::Stand>)>,
+    /// 3D-Ansicht: das Teil aus der CAD-Datei statt des gefrästen Werkstücks (None = solange es keine Bearbeitungen gibt)
+    original: Option<bool>,
+    /// sein Netz (Schlüssel = Lage) und das gerade entstehende
+    orig_netz: Option<(String, std::sync::Arc<crate::gl3d::MeshData>)>,
+    orig_neu: Option<(String, std::sync::mpsc::Receiver<crate::gl3d::MeshData>)>,
     /// Simulation öffnen, sobald das Programm fertig gerechnet ist
     sim_dann: bool,
     prog: Option<ProgCache>,
@@ -374,6 +382,8 @@ impl App {
             bahn3: None,
             path_mesh: None,
             paths3d: true,
+            gewicht: Default::default(),
+            sim_bahnen: true,
             mesh_res: 600.0,
             path_at: Instant::now(),
             demo_zoom: None,
@@ -394,6 +404,9 @@ impl App {
             tab: RightTab::Bearbeitung,
             prog_key: String::new(),
             rechnet: None,
+            original: None,
+            orig_netz: None,
+            orig_neu: None,
             sim_dann: false,
             prog: None,
             dialog: None,
@@ -547,6 +560,7 @@ impl App {
         self.project.zero.rohteil = false;
         self.project.source_name = path.file_stem().unwrap_or_default().to_string_lossy().to_string();
         self.modell = None;
+        self.original = None;
         self.auto_bericht = None;
         self.sel.clear();
         self.sel_op = None;
@@ -593,6 +607,7 @@ impl App {
                     pr.zero.pos = ZeroPos::LinksVorne;
                 }
                 self.modell = Some(t);
+                self.original = None;
                 self.sel.clear();
                 self.sel_op = None;
                 self.mode = Mode::Cam;
@@ -774,7 +789,7 @@ impl App {
 
     fn refresh_program(&mut self) {
         // fertig gerechnetes Programm abholen
-        if let Some((key, rx, _)) = &self.rechnet {
+        if let Some((key, rx, _, st)) = &self.rechnet {
             match rx.try_recv() {
                 Ok(p) => {
                     if *key == self.prog_key {
@@ -787,8 +802,8 @@ impl App {
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.status = if st.abgebrochen() { "Berechnung abgebrochen. Sie startet neu, sobald du etwas an den Bearbeitungen änderst.".into() } else { "Fehler: Die 3D-Bahnen ließen sich nicht berechnen.".into() };
                     self.rechnet = None;
-                    self.status = "Fehler: Die 3D-Bahnen ließen sich nicht berechnen.".into();
                 }
             }
         }
@@ -814,8 +829,12 @@ impl App {
         // 3D-Bahnen dauern länger: im Hintergrund, bis dahin bleibt das alte Bild stehen
         let (tx, rx) = std::sync::mpsc::channel();
         let (p, a) = (self.project.clone(), self.area.clone());
+        let stand = std::sync::Arc::new(super::stand::Stand::default());
+        let st = stand.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(programm(&p, &a));
+            if let Some(r) = super::stand::mit(&st, || programm(&p, &a)) {
+                let _ = tx.send(r);
+            }
         });
         // schon einmal gerechnete Bahnen sind sofort da
         match rx.recv_timeout(std::time::Duration::from_millis(60)) {
@@ -824,25 +843,73 @@ impl App {
                 if !gleich {
                     self.prog = None;
                 }
-                self.rechnet = Some((key, rx, Instant::now()));
+                self.rechnet = Some((key, rx, Instant::now(), stand));
             }
         }
     }
 
     /// Hinweis im Bild, solange die 3D-Bahnen gerechnet werden
     fn rechnet_anzeige(&self, ctx: &egui::Context, rect: Rect) {
-        let Some((_, _, t0)) = &self.rechnet else { return };
-        if t0.elapsed().as_secs_f64() < 0.3 {
+        let Some((_, _, t0, stand)) = &self.rechnet else { return };
+        let sek = t0.elapsed().as_secs_f64();
+        if sek < 0.3 {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
             return;
         }
-        egui::Area::new(egui::Id::new("rechnet3d")).order(egui::Order::Foreground).pivot(egui::Align2::CENTER_TOP).fixed_pos(rect.center_top() + Vec2::new(0.0, 14.0)).interactable(false).show(ctx, |ui| {
-            egui::Frame::popup(ui.style()).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(RichText::new(format!("3D-Bahnen werden gerechnet … {:.0} s", t0.elapsed().as_secs_f64())).size(14.0));
-                });
+        egui::Area::new(egui::Id::new("rechnet3d")).order(egui::Order::Foreground).pivot(egui::Align2::CENTER_TOP).fixed_pos(rect.center_top() + Vec2::new(0.0, 14.0)).show(ctx, |ui| {
+            egui::Frame::popup(ui.style()).inner_margin(12).show(ui, |ui| {
+                if super::stand::anzeige(ui, stand, 340.0, sek) {
+                    stand.abbrechen();
+                }
             });
         });
+    }
+
+    /// Lagen des 3D-Teils in der Zeichnung (bei Kopien mehrere)
+    fn teile_3d(&self) -> Vec<super::relief::Relief> {
+        let mut v: Vec<super::relief::Relief> = Vec::new();
+        for r in self.project.contours.iter().filter_map(|c| c.relief.as_ref()) {
+            if !v.iter().any(|x| x.netz == r.netz && x.lage == r.lage) {
+                v.push(r.clone());
+            }
+        }
+        v
+    }
+
+    /// Zeigt die 3D-Ansicht gerade das Teil aus der CAD-Datei?
+    fn zeigt_original(&self) -> bool {
+        self.view.d3 && !self.sim_on && self.original.unwrap_or(!self.project.ops.iter().any(|o| o.enabled)) && self.project.contours.iter().any(|c| c.relief.is_some())
+    }
+
+    fn original_netz(&mut self, ctx: &egui::Context) -> Option<std::sync::Arc<crate::gl3d::MeshData>> {
+        let teile = self.teile_3d();
+        let key = teile.iter().map(|r| format!("{}{:?}{}|", r.netz, r.lage, r.z0)).collect::<String>();
+        if let Some((k, rx)) = &self.orig_neu {
+            match rx.try_recv() {
+                Ok(m) => {
+                    self.orig_netz = Some((k.clone(), std::sync::Arc::new(m)));
+                    self.orig_neu = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint_after(std::time::Duration::from_millis(50)),
+                Err(_) => {
+                    self.orig_netz = Some((k.clone(), Default::default()));
+                    self.orig_neu = None;
+                }
+            }
+        }
+        if self.orig_neu.is_none() && self.orig_netz.as_ref().map_or(true, |n| n.0 != key) {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let mut m = crate::gl3d::MeshData::default();
+                for r in &teile {
+                    m.append(&super::relief::bild(r, crate::gl3d::rgba(crate::simkit::FERTIG3)));
+                }
+                let _ = tx.send(m);
+            });
+            self.orig_neu = Some((key, rx));
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
+        self.orig_netz.as_ref().map(|n| n.1.clone())
     }
 
     fn gcode_files(&self, force_m6: bool) -> Option<Vec<(String, String)>> {
@@ -2021,6 +2088,8 @@ impl App {
                 if let Some((p, Some(t))) = self.sim_cursor().map(|(k, p)| (p, self.sim.as_ref().unwrap().segs[k].tool.clone())) {
                     meshes.push(std::sync::Arc::new(mill_tool_mesh(&t, p, true)));
                 }
+            } else if self.zeigt_original() {
+                meshes.extend(self.original_netz(ui.ctx()));
             } else if self.prog.is_some() {
                 // Vorschau: fertiges Werkstück nach allen Bearbeitungen
                 self.ensure_preview_hm();
@@ -2029,7 +2098,7 @@ impl App {
                     meshes.extend(self.hm_mesh.meshes());
                 }
             }
-            if self.paths3d {
+            if (if sim_active { self.sim_bahnen } else { self.paths3d }) && !(self.zeigt_original() && self.project.ops.is_empty()) {
                 // Bahnen und Konturen als Striche im Raum: hinter dem Werkstück sind sie verdeckt
                 let key = match self.sim.as_ref().filter(|_| sim_active) {
                     Some(s) => format!("sim|{}|{}|{}", s.t.to_bits(), s.playing, self.prog_key),
@@ -2114,7 +2183,7 @@ impl App {
         }
         if sim_active {
             let s = self.sim.as_ref().unwrap();
-            if let Some(p) = self.prog.as_ref().filter(|_| !v.d3) {
+            if let Some(p) = self.prog.as_ref().filter(|_| !v.d3 && self.sim_bahnen) {
                 let ops = &self.project.ops;
                 let st = |rapid: bool, op: Option<usize>| {
                     let c = if rapid { Color32::from_rgba_unmultiplied(200, 80, 80, 90) } else { op.and_then(|o| ops.get(o)).map_or(Color32::LIGHT_BLUE, |o| c32(o.kind.color())).gamma_multiply(if op.map_or(false, |o| self.ist_gravur(o)) { 0.12 } else { 0.75 }) };
@@ -3700,8 +3769,23 @@ impl eframe::App for App {
                     if !self.view.d3 && !self.sim_on && crate::uikit::tbtn(ui, crate::icons::Icon::Width, "Fräsbreite", self.show_width, true).on_hover_text("Fläche zeigen, die der Fräser abträgt. Rot = bleibt in der Tasche stehen, weil der Fräser nicht hinkommt.").clicked() {
                         self.show_width = !self.show_width;
                     }
-                    if self.view.d3 {
+                    if self.view.d3 && !self.sim_on && self.project.contours.iter().any(|c| c.relief.is_some()) {
+                        let o = self.zeigt_original();
+                        if crate::uikit::umschalter(ui, "Original", o).on_hover_text("Das Teil so, wie es in der CAD-Datei ist").clicked() {
+                            self.original = Some(true);
+                        }
+                        if crate::uikit::umschalter(ui, "Gefräst", !o).on_hover_text("Werkstück, wie es nach allen Bearbeitungen aussieht").clicked() {
+                            self.original = Some(false);
+                        }
+                        ui.separator();
+                    }
+                    if self.sim_on && self.mode == Mode::Cam && crate::uikit::tbtn(ui, crate::icons::Icon::Engrave, "Bahnen", self.sim_bahnen, true).on_hover_text("Fräsbahnen ein- und ausblenden. Ohne sie sieht man das Bauteil besser.").clicked() {
+                        self.sim_bahnen = !self.sim_bahnen;
+                    }
+                    if self.view.d3 && !self.sim_on {
                         ui.checkbox(&mut self.paths3d, "Bahnen").on_hover_text("Fräsbahnen über dem Werkstück zeigen");
+                    }
+                    if self.view.d3 {
                         let lbl = |r: f64| match r as i64 {
                             0..=350 => "grob",
                             351..=700 => "mittel",
@@ -3763,9 +3847,6 @@ impl eframe::App for App {
             ui.label(RichText::new(&self.status).small());
         });
 
-        if self.mode == Mode::Cam && !self.sim_on {
-            self.blaetter_leiste(ctx);
-        }
         match self.mode {
             Mode::Cam => {
                 if self.sim_on {

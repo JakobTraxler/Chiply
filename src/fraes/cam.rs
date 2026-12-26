@@ -2046,7 +2046,14 @@ pub fn generate(p: &Project) -> Program {
     let mut merged: Vec<usize> = Vec::new();
     let (plan, teile) = ablauf(p);
     let mut geprueft = vec![false; p.ops.len()];
-    for Stueck { oi, nur } in plan {
+    // 3D-Bahnen dauern viel länger als alles andere
+    let last: Vec<f64> = plan.iter().map(|s| if p.ops[s.oi].kind.ist_3d() { 40.0 } else { 1.0 }).collect();
+    let (ganz, zahl, mut getan) = (last.iter().sum::<f64>().max(1.0), plan.len(), 0.0);
+    for (nr, Stueck { oi, nur }) in plan.into_iter().enumerate() {
+        let (von, bis) = (getan / ganz, (getan + last[nr]) / ganz);
+        getan += last[nr];
+        super::stand::schritt((von * 1e6) as usize, 1_000_000);
+        super::stand::text(|| format!("{} von {}: {}", nr + 1, zahl, p.ops[oi].name));
         if merged.contains(&oi) {
             continue;
         }
@@ -2146,7 +2153,7 @@ pub fn generate(p: &Project) -> Program {
             OpKind::Kreistasche => op_circle_pocket(&mut em, p, op, tool, &mut warnings),
             OpKind::Fase => op_chamfer(&mut em, p, op, tool, &mut warnings),
             OpKind::VCarve => op_vcarve(&mut em, p, op, tool, &mut warnings),
-            OpKind::Schruppen3d | OpKind::Schlichten3d => super::relief::fahren(&mut em, p, op, tool, &mut warnings),
+            OpKind::Schruppen3d | OpKind::Schlichten3d => super::stand::abschnitt(von, bis, || super::relief::fahren(&mut em, p, op, tool, &mut warnings)),
         }
         em.retract_safe();
     }
