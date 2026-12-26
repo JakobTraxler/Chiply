@@ -145,6 +145,8 @@ pub struct Program {
     pub warnings: Vec<String>,
     pub errors: Vec<String>,
     pub stege: Vec<Steg>,
+    /// so viele Teile haben Bearbeitungen
+    pub teile: usize,
 }
 
 /// Tiefenstufen von z_top bis z_bottom
@@ -1948,6 +1950,92 @@ fn nachbar_zu_nah(p: &Project, op: &Operation, d: f64) -> Option<(usize, f64)> {
     (n > 0).then_some((n, min))
 }
 
+/// Ein Stück des Ablaufs: Bearbeitung, bei „Teil für Teil“ nur ihre Konturen an einem Teil
+struct Stueck {
+    oi: usize,
+    /// Konturen und Inseln dieses Teils, Nummer des Teils
+    nur: Option<(Vec<usize>, Vec<usize>, usize)>,
+}
+
+/// In welcher Folge gefräst wird. „Teil für Teil“ gilt immer für die Bearbeitungen, die nacheinander mit demselben
+/// Werkzeug laufen – so kommt kein einziger Werkzeugwechsel dazu.
+fn ablauf(p: &Project) -> (Vec<Stueck>, usize) {
+    let n = p.contours.len();
+    let an: Vec<usize> = (0..p.ops.len()).filter(|&i| p.ops[i].enabled).collect();
+    let mut plan: Vec<Stueck> = Vec::new();
+    let wurzel = |mut i: usize| {
+        for _ in 0..n {
+            match p.contours.get(i).and_then(|c| c.parent) {
+                Some(e) => i = e,
+                None => break,
+            }
+        }
+        i
+    };
+    let wurzeln: std::collections::BTreeSet<usize> = an.iter().flat_map(|&i| p.ops[i].contours.iter().copied()).filter(|&c| c < n).map(wurzel).filter(|&c| p.contours[c].closed).collect();
+    if !p.teilweise || wurzeln.len() < 2 {
+        plan.extend(an.into_iter().map(|oi| Stueck { oi, nur: None }));
+        return (plan, wurzeln.len());
+    }
+    let teile = super::platte::teile(p, &(0..n).collect());
+    let mut von = vec![usize::MAX; n];
+    let mut mitte = Vec::with_capacity(teile.len());
+    for (k, t) in teile.iter().enumerate() {
+        let mut b = BBox::empty();
+        for &c in t {
+            von[c] = k;
+            let x = p.contours[c].bbox();
+            b.add(x.min);
+            b.add(x.max);
+        }
+        mitte.push(b.center());
+    }
+    let mut pos = P::new(0.0, 0.0);
+    let mut i = 0;
+    while i < an.len() {
+        let mut j = i + 1;
+        while j < an.len() && p.ops[an[j]].tool_id == p.ops[an[i]].tool_id {
+            j += 1;
+        }
+        let lauf = &an[i..j];
+        i = j;
+        if lauf.len() < 2 {
+            plan.push(Stueck { oi: lauf[0], nur: None });
+            continue;
+        }
+        // Konturen jeder Bearbeitung nach Teilen
+        let mut je: std::collections::BTreeMap<usize, Vec<(usize, Vec<usize>, Vec<usize>)>> = Default::default();
+        for &oi in lauf {
+            for (insel, l) in [(false, &p.ops[oi].contours), (true, &p.ops[oi].islands)] {
+                for &c in l.iter().filter(|c| **c < n) {
+                    let v = je.entry(von[c]).or_default();
+                    if v.last().map_or(true, |x| x.0 != oi) {
+                        if insel {
+                            continue;
+                        }
+                        v.push((oi, Vec::new(), Vec::new()));
+                    }
+                    let x = v.last_mut().unwrap();
+                    if insel { x.2.push(c) } else { x.1.push(c) }
+                }
+            }
+        }
+        // leere Bearbeitungen trotzdem melden
+        plan.extend(lauf.iter().filter(|&&oi| p.ops[oi].contours.is_empty()).map(|&oi| Stueck { oi, nur: None }));
+        let k: Vec<usize> = je.keys().copied().collect();
+        let punkte: Vec<P> = k.iter().map(|&k| mitte.get(k).copied().unwrap_or(pos)).collect();
+        for (nr, x) in order_points(&punkte, pos).into_iter().enumerate() {
+            for (oi, c, l) in je.remove(&k[x]).unwrap_or_default() {
+                plan.push(Stueck { oi, nur: Some((c, l, nr + 1)) });
+            }
+            if nr + 1 == k.len() {
+                pos = punkte[x];
+            }
+        }
+    }
+    (plan, wurzeln.len())
+}
+
 pub fn generate(p: &Project) -> Program {
     let mut em = Em::new(p.settings.safe_z, p.settings.clearance);
     let mut warnings = Vec::new();
@@ -1956,10 +2044,22 @@ pub fn generate(p: &Project) -> Program {
     let mut cur_rpm: f64 = -1.0;
     // Bohr-Schritte, die schon mit einem früheren zusammen gebohrt wurden
     let mut merged: Vec<usize> = Vec::new();
-    for (oi, op) in p.ops.iter().enumerate() {
-        if !op.enabled || merged.contains(&oi) {
+    let (plan, teile) = ablauf(p);
+    let mut geprueft = vec![false; p.ops.len()];
+    for Stueck { oi, nur } in plan {
+        if merged.contains(&oi) {
             continue;
         }
+        let ganz = &p.ops[oi];
+        let teil = nur.as_ref().map(|n| n.2);
+        let stueck = nur.map(|(contours, islands, _)| {
+            let mut o = Operation { contours: Vec::new(), islands: Vec::new(), ..ganz.clone() };
+            o.contours = contours;
+            o.islands = islands;
+            o
+        });
+        let op = stueck.as_ref().unwrap_or(ganz);
+        let erst = !std::mem::replace(&mut geprueft[oi], true);
         if p.tools.iter().filter(|t| t.id == op.tool_id).count() > 1 && !warnings.iter().any(|w: &String| w.contains(&format!("T{} ist doppelt", op.tool_id))) {
             warnings.push(format!("Werkzeugnummer T{} ist doppelt vergeben – in der Werkzeugliste eine andere Nummer geben", op.tool_id));
         }
@@ -1971,8 +2071,8 @@ pub fn generate(p: &Project) -> Program {
             warnings.push(format!("{}: keine Konturen zugewiesen", op.name));
             continue;
         }
-        if op.kind == OpKind::KonturAussen {
-            if let Some((n, d)) = nachbar_zu_nah(p, op, tool.diameter) {
+        if erst && op.kind == OpKind::KonturAussen {
+            if let Some((n, d)) = nachbar_zu_nah(p, ganz, tool.diameter) {
                 warnings.push(format!("{}: Fräser Ø{} schneidet ins Nachbarteil – an {} {} sind es nur {} mm Abstand. Teile weiter auseinander legen oder kleineren Fräser nehmen.", op.name, fmt_num(tool.diameter), n, if n == 1 { "Stelle" } else { "Stellen" }, fmt_num((d * 100.0).round() / 100.0)));
             }
         }
@@ -1992,7 +2092,10 @@ pub fn generate(p: &Project) -> Program {
             cur_rpm = rpm;
         }
         em.mv.push(Mv::OpStart(oi));
-        em.comment(format!("--- {} ({}) mit {} ---", op.name, op.kind.label(), tool.label()));
+        em.comment(match teil {
+            Some(t) => format!("--- Teil {}: {} ({}) mit {} ---", t, op.name, op.kind.label(), tool.label()),
+            None => format!("--- {} ({}) mit {} ---", op.name, op.kind.label(), tool.label()),
+        });
         let tool0 = tool;
         if !tool_fits(op.kind, tool) && !op.kind.is_thread() && !matches!(op.kind, OpKind::Fase | OpKind::VCarve) {
             warnings.push(format!("{}: {} ist ein {} und passt nicht zu „{}“", op.name, tool.label(), tool.kind.label(), op.kind.label()));
@@ -2022,7 +2125,7 @@ pub fn generate(p: &Project) -> Program {
             OpKind::Bohren => {
                 // gleich danach folgende Bohr-Schritte mit demselben Bohrer gemeinsam ordnen
                 let mut group = vec![(oi, op.clone(), tool.clone())];
-                if !op.keep_order {
+                if !op.keep_order && teil.is_none() {
                     for (oj, o) in p.ops.iter().enumerate().skip(oi + 1) {
                         if !o.enabled {
                             continue;
@@ -2051,7 +2154,12 @@ pub fn generate(p: &Project) -> Program {
         em.mv.push(Mv::SpindleOff);
     }
     let _ = PI;
-    Program { moves: em.mv, warnings, errors, stege: em.stege }
+    // je Teil einmal gemeldet genügt einmal
+    let mut da = std::collections::HashSet::new();
+    warnings.retain(|w| da.insert(w.clone()));
+    da.clear();
+    errors.retain(|w| da.insert(w.clone()));
+    Program { moves: em.mv, warnings, errors, stege: em.stege, teile }
 }
 
 /// Grenzwerte des Werkzeugs anwenden (Schutz vor Tippfehlern): Arbeitskopien von Schritt und Werkzeug, mit Hinweisen

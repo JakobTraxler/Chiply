@@ -174,6 +174,7 @@ struct ProgCache {
     errors: Vec<String>,
     bbox: BBox,
     stege: Vec<cam::Steg>,
+    teile: usize,
     bahn: super::bahn::Bahn,
 }
 
@@ -451,6 +452,7 @@ impl App {
                     "zero" => app.zero_open = true,
                     "adv" => app.mu.adv = true,
                     "text" => app.new_text(),
+                    "teilweise" => app.project.teilweise = true,
                     "autoz" => app.auto_zeichnung_auf(),
                     x if x.starts_with("laden=") => app.laden(x[6..].split(';').map(PathBuf::from).collect(), None),
                     x if x.starts_with("wahl=") => app.sel_op = x[5..].parse().ok(),
@@ -769,6 +771,7 @@ impl App {
             total,
             moves: prog.moves,
             stege: prog.stege,
+            teile: prog.teile,
             time_min: t + rapid_time,
             warnings,
             errors: prog.errors,
@@ -1133,6 +1136,9 @@ impl App {
     fn sim_steps(&self) -> (Vec<SimStep>, Option<usize>) {
         let Some(s) = self.sim.as_ref() else { return (Vec::new(), None) };
         let mut v: Vec<SimStep> = Vec::new();
+        // Teil für Teil: dieselbe Bearbeitung kommt öfter dran
+        let oft = s.starts.len() > self.project.ops.len();
+        let mut wie_oft = vec![0usize; self.project.ops.len()];
         for &(oi, line, t0) in &s.starts {
             let Some(op) = self.project.ops.get(oi) else { continue };
             let t = self.project.tool(op.tool_id);
@@ -1142,7 +1148,12 @@ impl App {
             v.push(SimStep {
                 op: oi,
                 line,
-                name: op.name.clone(),
+                name: if oft {
+                    wie_oft[oi] += 1;
+                    format!("{} · {}", wie_oft[oi], op.name)
+                } else {
+                    op.name.clone()
+                },
                 color: c32(op.kind.color()),
                 tool: t.map(|t| format!("T{} · Ø{}", t.id, fmt_num(t.diameter))).unwrap_or_default(),
                 code: t.map(|t| t.label()).unwrap_or_default(),

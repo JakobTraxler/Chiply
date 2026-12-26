@@ -344,7 +344,7 @@ impl App {
         self.sel = sel;
         self.sel_op = None;
         let n = plan.lagen.len();
-        let mut t = if fuellen { format!("{} {} auf der Platte, {} % genutzt.", n, if n == 1 { "Teil" } else { "Teile" }, komma(plan.nutzung, 0)) } else { format!("{} Teile ausgerichtet, belegt sind {} mm in X.", n, komma(plan.breite, 0)) };
+        let mut t = if fuellen { format!("{} {} auf der Platte, {} % genutzt.", n, if n == 1 { "Teil" } else { "Teile" }, komma(plan.nutzung, 0)) } else { format!("{} Teile ausgerichtet, belegt sind {} mm in {}.", n, komma(plan.breite, 0), if plan.quer { "Y" } else { "X" }) };
         if fest > 0 {
             t += &format!(" {} andere {} liegen geblieben.", fest, if fest == 1 { "Kontur ist" } else { "Konturen sind" });
         }
@@ -381,9 +381,11 @@ impl App {
         let d_bearb = bearb.iter().filter(|o| o.enabled && o.kind == OpKind::KonturAussen).filter_map(|o| self.project.tool(o.tool_id)).map(|t| t.diameter).fold(0.0, f64::max);
         let teile = platte::teile(&self.project, &self.sel).len();
         let roh = self.project.stock.clone();
+        let mut teilweise = self.project.teilweise;
         egui::Window::new("Auf der Platte verteilen").id(Id::new("mill_platte")).open(&mut offen).collapsible(false).resizable(false).default_pos(rect.left_top() + Vec2::new(200.0, 60.0)).show(ctx, |ui| {
             ui.set_width(350.0);
             let f = &mut self.mu.platte;
+            let tw = &mut teilweise;
             match &roh {
                 Some(s) => {
                     let m = if s.rund { format!("Ø{} mm", komma(s.w, 1)) } else { format!("{} × {} mm", komma(s.w, 1), komma(s.h, 1)) };
@@ -415,6 +417,12 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.add(dvk(&mut f.steg).speed(0.05).range(0.0..=100.0).max_decimals(2).suffix(" mm")).on_hover_text("So viel Material bleibt zwischen zwei Fräsbahnen stehen. 0 = beide Teile teilen sich eine Bahn.");
                     ui.label(RichText::new(format!("Abstand {} mm", komma(f.fraeser.unwrap_or(auto) + f.steg, 2))).size(12.0).color(MUTED));
+                });
+                ui.end_row();
+                ui.label("Fräsen");
+                ui.horizontal(|ui| {
+                    ui.selectable_value(tw, false, "alle zusammen").on_hover_text("Eine Bearbeitung nach der anderen über die ganze Platte: erst alle Löcher, dann alle Umrisse");
+                    ui.selectable_value(tw, true, "Teil für Teil").on_hover_text("Jedes Teil fertig fräsen, dann das nächste. Gilt für Bearbeitungen, die nacheinander mit demselben Werkzeug laufen – Werkzeugwechsel kommen keine dazu.");
                 });
                 ui.end_row();
                 ui.label("Rand frei lassen");
@@ -464,6 +472,7 @@ impl App {
                 ui.label(RichText::new(t).size(12.5).color(if *ok { theme::accent() } else { Color32::from_rgb(240, 200, 80) }));
             }
         });
+        self.project.teilweise = teilweise;
         if zeichnen {
             self.rohteil_zeichnen();
         }

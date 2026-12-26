@@ -214,6 +214,15 @@ pub fn analyze_nesting(cs: &mut [Contour]) {
     let n = cs.len();
     let areas: Vec<f64> = cs.iter().map(|c| if c.closed { area(&c.pts).abs() } else { 0.0 }).collect();
     let boxes: Vec<BBox> = cs.iter().map(|c| c.bbox()).collect();
+    // ein Punkt drin genügt nicht: übereinander liegende Teile sind nicht ineinander verschachtelt
+    let innen: Vec<Vec<P>> = cs.iter().map(|c| c.pts.iter().step_by((c.pts.len() / 48).max(1)).copied().collect()).collect();
+    let formen: Vec<Vec<P>> = cs.iter().map(|c| c.pts.clone()).collect();
+    let ganz_drin = |i: usize, j: usize| {
+        let (a, b) = (&boxes[i], &boxes[j]);
+        let k = &formen[j];
+        a.min.x > b.min.x - 0.02 && a.min.y > b.min.y - 0.02 && a.max.x < b.max.x + 0.02 && a.max.y < b.max.y + 0.02
+            && innen[i].iter().all(|q| point_in_poly(*q, k) || (0..k.len()).any(|x| dist_point_seg(*q, k[x], k[(x + 1) % k.len()]) < 0.02))
+    };
     for i in 0..n {
         let probe = cs[i].pts[0];
         let mut depth = 0;
@@ -226,7 +235,7 @@ pub fn analyze_nesting(cs: &mut [Contour]) {
             if probe.x < b.min.x || probe.x > b.max.x || probe.y < b.min.y || probe.y > b.max.y {
                 continue;
             }
-            if point_in_poly(probe, &cs[j].pts) {
+            if point_in_poly(probe, &cs[j].pts) && ganz_drin(i, j) {
                 depth += 1;
                 if parent.map_or(true, |p| areas[j] < areas[p]) {
                     parent = Some(j);
@@ -1147,6 +1156,9 @@ pub struct Project {
     /// eingezeichnetes Rohteil
     #[serde(default)]
     pub stock: Option<Rohteil>,
+    /// mehrere Teile: jedes fertig fräsen, bevor das nächste kommt (soweit es ohne Werkzeugwechsel geht)
+    #[serde(default)]
+    pub teilweise: bool,
 }
 
 impl Project {

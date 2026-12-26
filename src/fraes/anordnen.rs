@@ -30,6 +30,11 @@ impl Abb {
     pub fn skalieren(fx: f64, fy: f64, c: P) -> Abb {
         Abb::um([fx, 0.0, 0.0, fy], c)
     }
+    /// erst diese Abbildung, dann `b`
+    pub fn dann(&self, b: &Abb) -> Abb {
+        let (a, m) = (&self.m, &b.m);
+        Abb { m: [m[0] * a[0] + m[1] * a[2], m[0] * a[1] + m[1] * a[3], m[2] * a[0] + m[3] * a[2], m[2] * a[1] + m[3] * a[3]], t: b.p(self.t) }
+    }
     pub fn p(&self, q: P) -> P {
         P::new(self.m[0] * q.x + self.m[1] * q.y + self.t.x, self.m[2] * q.x + self.m[3] * q.y + self.t.y)
     }

@@ -2568,3 +2568,97 @@ fn hand_placed_tabs_stay_and_follow_copies() {
     assert_eq!(anordnen::uebertragen(&mut q, &v, &teile), (1, 2));
     assert!(q.ops.iter().all(|o| o.contours.len() == 2));
 }
+
+/// Teil für Teil: jedes Teil wird fertig, bevor das nächste kommt – ohne zusätzlichen Werkzeugwechsel und mit gleichem Ergebnis
+#[test]
+fn part_by_part_finishes_each_part_first() {
+    let mut cs = Vec::new();
+    for k in 0..4 {
+        let x = 70.0 * k as f64;
+        cs.push(Contour { pts: vec![P::new(x, 0.0), P::new(x + 50.0, 0.0), P::new(x + 50.0, 40.0), P::new(x, 40.0)], closed: true, circle: None, depth: 0, parent: None, from_sketch: false, group: 0 });
+        for y in [12.0, 28.0] {
+            cs.push(Contour { pts: circle_points(P::new(x + 25.0, y), 5.0, 0.002), closed: true, circle: Some((P::new(x + 25.0, y), 5.0)), depth: 0, parent: None, from_sketch: false, group: 0 });
+        }
+    }
+    analyze_nesting(&mut cs);
+    let mut p = Project { contours: cs, tools: default_tools(), ..Default::default() };
+    let mut b = Operation::new(OpKind::Kreistasche, 2, (0..12).filter(|i| i % 3 != 0).collect());
+    b.depth = 4.0;
+    let mut a = Operation::new(OpKind::KonturAussen, 2, (0..12).step_by(3).collect());
+    a.depth = 4.0;
+    p.ops = vec![b, a];
+    // (Bearbeitung, Teil) in der Folge, in der geschnitten wird
+    let folge = |p: &Project| {
+        let prog = generate(p);
+        assert!(prog.errors.is_empty() && prog.warnings.is_empty(), "{:?}", prog.warnings);
+        assert_eq!(prog.teile, 4);
+        let (segs, _) = timed(&prog.moves, P3::new(0.0, 0.0, 5.0), 3000.0);
+        let mut v: Vec<(usize, i64)> = segs.iter().filter(|s| !s.rapid && s.b.z < -0.01).map(|s| (s.op.unwrap(), ((s.b.x + 10.0) / 70.0).floor() as i64)).collect();
+        v.dedup();
+        let wechsel = prog.moves.iter().filter(|m| matches!(m, Mv::ToolChange(_))).count();
+        let weg: f64 = segs.iter().filter(|s| !s.rapid).map(|s| s.a.dist(s.b)).sum();
+        (v, wechsel, weg)
+    };
+    let (v, w, l) = folge(&p);
+    assert_eq!((v, w), (vec![(0, 0), (0, 1), (0, 2), (0, 3), (1, 3), (1, 2), (1, 1), (1, 0)], 1));
+    p.teilweise = true;
+    let (v, w, l2) = folge(&p);
+    assert_eq!((v, w), (vec![(0, 0), (1, 0), (0, 1), (1, 1), (0, 2), (1, 2), (0, 3), (1, 3)], 1));
+    assert!((l - l2).abs() < 0.02 * l, "gleich viel Fräsweg: {l} / {l2}");
+    // zwei Werkzeuge: Wechsel bleiben bei zwei, erst alle Löcher
+    p.ops[0].tool_id = 1;
+    let (v, w, _) = folge(&p);
+    assert_eq!(w, 2);
+    assert!(v[..4].iter().all(|x| x.0 == 0) && v[4..].iter().all(|x| x.0 == 1), "{v:?}");
+}
+
+/// Übereinander liegende Umrisse (gerade eingefügte Kopien) sind einzelne Teile und liegen nach dem Ausrichten getrennt
+#[test]
+fn overlapping_outlines_are_separate_parts() {
+    use crate::fraes::anordnen;
+    use crate::fraes::platte::{self, Auftrag, Dreh};
+    let k = |l: &[(f64, f64)], dx: f64, dy: f64| Contour { pts: l.iter().map(|q| P::new(q.0 * 2.0 + dx, -q.1 * 2.0 + dy)).collect(), closed: true, circle: None, depth: 0, parent: None, from_sketch: false, group: 0 };
+    let loch = |x: f64, y: f64| Contour { pts: circle_points(P::new(x, y), 10.0, 0.01), closed: true, circle: Some((P::new(x, y), 10.0)), depth: 0, parent: None, from_sketch: false, group: 0 };
+    // Formen aus dem Bild des Fehlers
+    let a = [(508.0, 626.0), (508.0, 998.0), (452.0, 1031.0), (130.0, 845.0)];
+    let b = [(130.0, 69.0), (395.0, 329.0), (395.0, 395.0), (130.0, 655.0)];
+    // A dreimal mit je einem Loch, ineinander verschoben, dazu B
+    let mut cs = Vec::new();
+    for (dx, dy) in [(0.0, 0.0), (6.0, 374.0), (12.0, 200.0)] {
+        cs.push(k(&a, dx, dy));
+        cs.push(loch(900.0 + dx, -1700.0 + dy));
+    }
+    cs.push(k(&b, 0.0, 0.0));
+    analyze_nesting(&mut cs);
+    let mut p = Project { contours: cs, tools: default_tools(), ..Default::default() };
+    p.stock = Some(Rohteil { rund: false, c: P::new(625.0, 1000.0), w: 1250.0, h: 2000.0, z: 3.0 });
+    let teile = platte::teile(&p, &(0..7).collect());
+    let mut t: Vec<Vec<usize>> = teile.iter().map(|t| t.iter().copied().collect()).collect();
+    t.sort();
+    assert_eq!(t, vec![vec![0, 1], vec![2, 3], vec![4, 5], vec![6]]);
+    let au = Auftrag { rohteil: p.stock.clone().unwrap(), teile: teile.iter().map(|t| platte::umriss(&p, t)).collect(), fest: vec![], abstand: 7.0, rand: 5.0, dreh: Dreh::Frei, fuellen: false, hoechstens: 0, zeit: 7.0 };
+    let pl = platte::planen(&au);
+    assert_eq!((pl.fehlt, pl.lagen.len()), (0, 4));
+    for (t, l) in &pl.lagen {
+        anordnen::anwenden(&mut p, &teile[*t], *l);
+    }
+    if std::env::var_os("AUTO_AUS").is_some() {
+        std::fs::write("/tmp/nest.fcam", serde_json::to_string(&p).unwrap()).unwrap();
+    }
+    println!("belegt {:.0} mm {}", pl.breite, if pl.quer { "in Y" } else { "in X" });
+    let u: Vec<Vec<P>> = [0, 2, 4, 6].iter().map(|&i| p.contours[i].pts.clone()).collect();
+    for (i, l) in u.iter().enumerate() {
+        assert!(l.iter().all(|q| p.stock.as_ref().unwrap().margin(*q) > 4.99));
+        for m in &u[i + 1..] {
+            let d = (0..l.len()).flat_map(|x| (0..m.len()).map(move |y| (x, y))).map(|(x, y)| {
+                let (a, b, c, d) = (l[x], l[(x + 1) % l.len()], m[y], m[(y + 1) % m.len()]);
+                dist_point_seg(a, c, d).min(dist_point_seg(b, c, d)).min(dist_point_seg(c, a, b)).min(dist_point_seg(d, a, b))
+            }).fold(f64::INFINITY, f64::min);
+            assert!(d > 6.99 && !point_in_poly(l[0], m) && !point_in_poly(m[0], l), "Abstand {d}");
+        }
+    }
+    // das Loch ist bei seinem Teil geblieben
+    for i in [0, 2, 4] {
+        assert!(point_in_poly(p.contours[i + 1].center(), &p.contours[i].pts));
+    }
+}

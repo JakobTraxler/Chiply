@@ -629,8 +629,13 @@ impl App {
     // ------------------------------------------------------------- Eigenschaften
 
     fn properties(&mut self, ctx: &egui::Context, rect: Rect) {
-        Area::new(Id::new("mill_props")).order(Order::Middle).pivot(Align2::RIGHT_BOTTOM).fixed_pos(rect.right_bottom() - Vec2::new(10.0, 10.0)).constrain(false).show(ctx, |ui| {
-            ui.set_width(416.0);
+        let titel = match self.sel_op.and_then(|i| self.project.ops.get(i)) {
+            Some(o) => o.name.clone(),
+            None if self.mu.roh => "Rohteil".into(),
+            None if self.sel.is_empty() => "Eigenschaften".into(),
+            None => format!("{} Konturen gewählt", self.sel.len()),
+        };
+        crate::uikit::klapp_fenster(ctx, "mill_props", "mill_tools", rect, &titel, |ui| {
             let sel = self.sel_op.filter(|&i| i < self.project.ops.len());
             let neu = sel.is_none() && self.mu.neu.is_some() && self.mu.pick.is_some();
             card().show(ui, |ui| {
@@ -1027,6 +1032,12 @@ impl App {
                 lab(ui, "Aufmaß", "bleibt stehen");
                 fld(ui, dvk(&mut op.allowance).speed(0.01).range(-5.0..=20.0).max_decimals(3).suffix(" mm"), false, "Bleibt an der Wand stehen. Negativ = Kontur wird größer bzw. kleiner gefräst.");
             };
+            let richtung = |ui: &mut Ui, op: &mut Operation, combo: f32| {
+                egui::ComboBox::from_id_salt("mdir").selected_text(if op.climb { "Gleichlauf" } else { "Gegenlauf" }).width(combo).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut op.climb, true, "Gleichlauf");
+                    ui.selectable_value(&mut op.climb, false, "Gegenlauf");
+                });
+            };
             let step_tip = "Tiefe je Durchgang. Kommt vom Werkzeug, hier nur für diesen Schritt änderbar.";
             let n_of = |op: &Operation, auto: f64| ((op.depth / if op.stepdown > 0.0 { op.stepdown } else { auto }.max(0.01)) - 1e-6).ceil().max(1.0) as i64;
             match op.kind {
@@ -1098,12 +1109,8 @@ impl App {
                     ui.end_row();
                     entry(ui, &mut op, &[Entry::Rampe, Entry::Kontur, Entry::Senkrecht]);
                     allow(ui, &mut op);
-                    if op.tabs {
-                        lab(ui, "Haltestege", "Anzahl");
-                        if fld(ui, egui::DragValue::new(&mut op.tab_count).speed(0.03).range(1..=50), false, "Anzahl der Haltestege je Kontur, gleichmäßig verteilt. In der Zeichnung sind sie gelb: mit der Maus verschieben, Rechtsklick entfernt oder setzt einen. Breite, Höhe und Form unter „Erweitert“.").changed() {
-                            op.tab_at.clear();
-                        }
-                    }
+                    lab(ui, "Richtung", "");
+                    richtung(ui, &mut op, combo);
                     ui.end_row();
                     let n = n_of(&op, auto);
                     info = format!("{} {}{}", n, if n == 1 { "Durchgang" } else { "Durchgänge" }, if op.tabs { format!(" · Stege {} × {} mm", komma(op.tab_width, 1), komma(op.tab_height, 1)) } else { " · ohne Haltestege – Teil anders festhalten!".into() });
@@ -1252,6 +1259,7 @@ impl App {
         let mut open = false;
         let mut start = false;
         let sz = Vec2::new(61.0, 48.0);
+        let durchm: Vec<(u32, f64)> = self.project.tools.iter().map(|t| (t.id, t.diameter)).collect();
         let Some(op) = (match i {
             Some(i) => self.project.ops.get_mut(i),
             None => self.mu.neu.as_mut(),
@@ -1284,6 +1292,72 @@ impl App {
                 open = true;
             }
         });
+        {
+            // Werte zu dem, was eingeschaltet ist, gleich darunter
+            let cont = matches!(k, OpKind::KonturAussen | OpKind::KonturInnen);
+            let wall = cont || matches!(k, OpKind::Tasche | OpKind::Kreistasche);
+            let ecken = op.corners && (cont || k == OpKind::Tasche);
+            let wirbel = op.troch && (cont || k == OpKind::AufLinie);
+            let titel = |ui: &mut Ui, t: &str| {
+                ui.add_space(5.0);
+                ui.label(RichText::new(t).size(12.5).strong().color(theme::accent()));
+            };
+            let gitter = |id: &'static str| egui::Grid::new((id, k.label())).num_columns(4).spacing([10.0, 6.0]).min_col_width(74.0);
+            if op.tabs && cont {
+                titel(ui, "Haltestege");
+                gitter("mtabs").show(ui, |ui| {
+                    lab(ui, "Anzahl", "je Kontur");
+                    if fld(ui, egui::DragValue::new(&mut op.tab_count).speed(0.03).range(1..=50), true, "Haltestege je Kontur, gleichmäßig verteilt. In der Zeichnung sind sie gelb: mit der Maus verschieben, Rechtsklick entfernt oder setzt einen.").changed() {
+                        op.tab_at.clear();
+                    }
+                    lab(ui, "Breite", "entlang der Kontur");
+                    fld(ui, dvk(&mut op.tab_width).speed(0.05).range(0.1..=100.0).max_decimals(2).suffix(" mm"), true, "Länge des Stegs entlang der Kontur");
+                    ui.end_row();
+                    lab(ui, "Höhe", "vom Boden");
+                    fld(ui, dvk(&mut op.tab_height).speed(0.02).range(0.05..=100.0).max_decimals(2).suffix(" mm"), true, "So viel Material bleibt am Steg unten stehen");
+                    lab(ui, "Form", "");
+                    egui::ComboBox::from_id_salt("mtabf").selected_text(if op.tab_tri { "dreieckig" } else { "rechteckig" }).width(98.0).show_ui(ui, |ui| {
+                        ui.selectable_value(&mut op.tab_tri, false, "rechteckig");
+                        ui.selectable_value(&mut op.tab_tri, true, "dreieckig").on_hover_text("Der Fräser fährt schräg über den Steg: weniger Ruck, leichter herauszutrennen");
+                    });
+                    ui.end_row();
+                });
+            }
+            if op.finish_pass && wall {
+                titel(ui, "Schlichten");
+                gitter("mfin").show(ui, |ui| {
+                    lab(ui, "Zugabe", "bleibt fürs Schlichten");
+                    fld(ui, dvk(&mut op.finish_allow).speed(0.01).range(0.0..=5.0).max_decimals(2).suffix(" mm"), true, "So viel lässt das Schruppen an der Wand für die Schlichtbahn stehen");
+                    if k != OpKind::Kreistasche && !op.corners {
+                        lab(ui, "Anfahrweg", "");
+                        fld(ui, dvk(&mut op.lead).speed(0.1).range(0.0..=50.0).max_decimals(1).suffix(" mm"), false, "Auf dieser Länge fährt die Schlichtbahn schräg an die Wand heran und wieder weg, damit keine Marke bleibt. 0 = gerade an der Wand eintauchen.");
+                    }
+                    ui.end_row();
+                });
+            }
+            if ecken {
+                titel(ui, "Ecken räumen");
+                egui::ComboBox::from_id_salt("mcorn").selected_text(op.corner_style.label()).width(200.0).show_ui(ui, |ui| {
+                    for st in [CornerStyle::Diagonal, CornerStyle::X, CornerStyle::Y, CornerStyle::LangeKante] {
+                        ui.selectable_value(&mut op.corner_style, st, st.label());
+                    }
+                });
+            }
+            if wirbel {
+                titel(ui, "Wirbeln");
+                let d = durchm.iter().find(|t| t.0 == op.tool_id).map_or(6.0, |t| t.1);
+                gitter("mtroch").show(ui, |ui| {
+                    lab(ui, "Nutbreite", "");
+                    let mut w = if op.troch_width > 0.0 { op.troch_width } else { d * 1.6 };
+                    if fld(ui, dvk(&mut w).speed(0.05).range(0.1..=200.0).max_decimals(2).suffix(" mm"), true, "Breite der Nut, größer als der Fräser").changed() {
+                        op.troch_width = w;
+                    }
+                    lab(ui, "Je Kreis", "Vorschub je Wirbel");
+                    fld(ui, dvk(&mut op.troch_step).speed(0.2).range(1.0..=100.0).max_decimals(0).suffix(" % Ø"), true, "So weit rückt der Fräser je Kreis vor");
+                    ui.end_row();
+                });
+            }
+        }
         if start {
             self.pick_start = true;
             self.mu.pick = None;
@@ -1411,6 +1485,14 @@ impl App {
         ui.horizontal(|ui| {
             ui.set_height(34.0);
             ui.label(RichText::new("Reihenfolge").size(12.5).color(MUTED)).on_hover_text("Bearbeitungen der Reihe nach. Ziehen ändert die Reihenfolge, Rechtsklick öffnet das Menü.");
+            let teile = self.prog.as_ref().map_or(0, |p| p.teile);
+            if teile > 1 && self.project.ops.iter().filter(|o| o.enabled).count() > 1 {
+                let tw = &mut self.project.teilweise;
+                egui::ComboBox::from_id_salt("mteilw").selected_text(if *tw { "Teil für Teil" } else { "alle Teile zusammen" }).width(142.0).show_ui(ui, |ui| {
+                    ui.selectable_value(tw, false, "alle Teile zusammen").on_hover_text("Eine Bearbeitung nach der anderen: erst alle Löcher, dann alle Umrisse");
+                    ui.selectable_value(tw, true, "Teil für Teil").on_hover_text("Jedes Teil fertig fräsen, dann das nächste");
+                }).response.on_hover_text("Reihenfolge bei mehreren Teilen. „Teil für Teil“ gilt für Bearbeitungen, die unten nacheinander mit demselben Werkzeug stehen. Beim Werkzeugwechsel werden erst alle Teile mit dem einen Werkzeug fertig, dann kommt das nächste – es gibt also nie mehr Wechsel als sonst.");
+            }
             let w = (ui.available_width() - 470.0).max(120.0);
             egui::ScrollArea::horizontal().id_salt("mseq").max_width(w).auto_shrink([false, true]).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
                 if ui.rect_contains_pointer(ui.clip_rect()) {

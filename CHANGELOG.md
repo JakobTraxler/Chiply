@@ -2,6 +2,13 @@
 
 Der Abschnitt zur aktuellen Version erscheint auf GitHub und in Chiply unter „Was ist neu?“.
 
+## 0.14.0 (26.12.2026)
+
+- **Haltestege direkt einstellbar:** Anzahl, Breite, Höhe und Form stehen rechts, sobald Haltestege eingeschaltet sind. Ebenso die Werte für Schlichten, Ecken räumen und Wirbeln und die Fräsrichtung bei Konturen.
+- **Fenster rechts unten:** Höhe mit der Maus verstellbar, mit dem Pfeil einklappbar. Chiply merkt sich die Einstellung.
+- **Teil für Teil fräsen:** Bei mehreren gleichen Teilen wählst du unten neben „Reihenfolge“ oder beim Verteilen auf der Platte, ob jedes Teil fertig gefräst wird, bevor das nächste kommt. Das gilt für Bearbeitungen, die nacheinander mit demselben Werkzeug laufen, zusätzliche Werkzeugwechsel gibt es dadurch nie.
+- **Ausrichten auf der Platte:** Teile, die vorher übereinander lagen, wurden als ein Teil behandelt und blieben übereinander. Behoben. Außerdem werden jetzt alle langen Kanten als Drehlage probiert, und die Teile von links und von unten her gelegt; es gewinnt, was das größere Reststück lässt.
+
 ## 0.13.0 (26.12.2026)
 
 - **Oberfläche aufgeräumt, beim Fräsen und Drehen gleich:** Links steht, was man macht, in der Reihenfolge, in der man arbeitet. Rechts steht, was gewählt ist, mit allen Aktionen dazu. Unten nur der Ablauf, oben das ganze Projekt. Die schwebende Leiste unten ist weg, der Rechtsklick ist nur noch eine Abkürzung.

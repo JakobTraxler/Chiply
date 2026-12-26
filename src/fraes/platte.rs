@@ -43,22 +43,64 @@ pub struct Plan {
     pub fehlt: usize,
     /// so breit ist der belegte Streifen
     pub breite: f64,
+    /// der Streifen liegt unten (belegt ist Y) statt links (belegt ist X)
+    pub quer: bool,
+}
+
+/// In welcher Kontur jede liegt. Liegen mehrere Teile übereinander (gerade eingefügte Kopien), steckt ein Loch in mehreren
+/// Umrissen – dann zählt der, mit dem es zusammen in die Zeichnung gekommen ist.
+fn eltern(p: &Project) -> Vec<Option<usize>> {
+    let n = p.contours.len();
+    let mut e: Vec<Option<usize>> = p.contours.iter().map(|c| c.parent).collect();
+    let oben: Vec<usize> = (0..n).filter(|&i| p.contours[i].parent.is_none() && p.contours[i].closed).collect();
+    let bb: Vec<BBox> = p.contours.iter().map(|c| c.bbox()).collect();
+    let in_box = |q: P, b: &BBox| q.x >= b.min.x && q.x <= b.max.x && q.y >= b.min.y && q.y <= b.max.y;
+    for i in 0..n {
+        // nur was direkt in einem Umriss liegt; tiefer Verschachteltes folgt seinem Elternteil
+        if e[i].map_or(true, |j| p.contours[j].parent.is_some()) {
+            continue;
+        }
+        let q = p.contours[i].pts[0];
+        let k: Vec<usize> = oben.iter().copied().filter(|&j| j != i && in_box(q, &bb[j]) && point_in_poly(q, &p.contours[j].pts)).collect();
+        if k.len() < 2 {
+            continue;
+        }
+        // Umriss zuerst in der Datei? Dann folgt ihm sein Inhalt, sonst steht er davor.
+        let letzter = k[k.len() - 1];
+        let zuerst = (letzter + 1..n).take_while(|&x| e[x].is_some()).any(|x| in_box(p.contours[x].pts[0], &bb[letzter]) && point_in_poly(p.contours[x].pts[0], &p.contours[letzter].pts));
+        e[i] = if zuerst { k.iter().rev().find(|&&j| j < i).or(k.first()) } else { k.iter().find(|&&j| j > i).or(k.last()) }.copied();
+    }
+    e
 }
 
 /// Auswahl in einzelne Teile zerlegen: Gruppen und alles, was in einer Kontur liegt, gehören zusammen
 pub fn teile(p: &Project, ids: &BTreeSet<usize>) -> Vec<BTreeSet<usize>> {
     let n = p.contours.len();
+    let eltern = eltern(p);
+    // Gehören zwei Konturen, die sich kreuzen, zu einem Teil? Nur wenn eine davon eine Tasche oder Ähnliches ist (ein Absatz,
+    // der über die Kante hinausgeht). Zwei Umrisse übereinander sind zwei Teile, die noch auseinander müssen.
+    let mut rolle = vec![(false, false); n];
+    for o in &p.ops {
+        for &c in o.contours.iter().filter(|c| **c < n) {
+            if o.kind == OpKind::KonturAussen { rolle[c].0 = true } else { rolle[c].1 = true }
+        }
+    }
+    let nebensache = |i: usize| rolle[i].1 && !rolle[i].0;
+    let kongruent = |i: usize, j: usize| {
+        let (a, b) = (&p.contours[i], &p.contours[j]);
+        (area(&a.pts).abs() - area(&b.pts).abs()).abs() < 1e-3 * area(&a.pts).abs().max(1.0) && (perimeter(&a.pts, true) - perimeter(&b.pts, true)).abs() < 1e-3 * perimeter(&a.pts, true).max(1.0)
+    };
     // mit allem, was in einer gewählten Kontur liegt
     let mut alle: BTreeSet<usize> = ids.iter().copied().filter(|&i| i < n).collect();
     for i in 0..n {
-        let mut q = p.contours[i].parent;
+        let mut q = eltern[i];
         let mut k = 0;
         while let Some(j) = q.filter(|j| *j < n && k < n) {
             if ids.contains(&j) {
                 alle.insert(i);
                 break;
             }
-            q = p.contours[j].parent;
+            q = eltern[j];
             k += 1;
         }
     }
@@ -72,15 +114,15 @@ pub fn teile(p: &Project, ids: &BTreeSet<usize>) -> Vec<BTreeSet<usize>> {
         let (a, b) = (&p.contours[i], &p.contours[j]);
         a.closed && b.closed && (a.pts.iter().any(|q| point_in_poly(*q, &b.pts)) && !a.pts.iter().all(|q| point_in_poly(*q, &b.pts)) || b.pts.iter().any(|q| point_in_poly(*q, &a.pts)) && !b.pts.iter().all(|q| point_in_poly(*q, &a.pts)))
     };
-    let frei: Vec<usize> = (0..n).filter(|&i| p.contours[i].parent.is_none()).collect();
+    let frei: Vec<usize> = (0..n).filter(|&i| eltern[i].is_none()).collect();
     let mut paare = Vec::new();
     for (k, &i) in frei.iter().enumerate() {
         for &j in &frei[k + 1..] {
-            if (alle.contains(&i) || alle.contains(&j)) && kreuzt(i, j) {
+            if (alle.contains(&i) || alle.contains(&j)) && (nebensache(i) || nebensache(j)) && !kongruent(i, j) && kreuzt(i, j) {
                 paare.push((i, j));
                 for q in [i, j] {
                     if alle.insert(q) {
-                        alle.extend((0..n).filter(|&c| p.contours[c].parent == Some(q)));
+                        alle.extend((0..n).filter(|&c| eltern[c] == Some(q)));
                     }
                 }
             }
@@ -100,7 +142,7 @@ pub fn teile(p: &Project, ids: &BTreeSet<usize>) -> Vec<BTreeSet<usize>> {
     }
     let mut gruppe: std::collections::HashMap<u32, usize> = Default::default();
     for &i in &alle {
-        if let Some(j) = p.contours[i].parent.filter(|j| alle.contains(j)) {
+        if let Some(j) = eltern[i].filter(|j| alle.contains(j)) {
             let (a, b) = (find(&mut wurzel, i), find(&mut wurzel, j));
             wurzel[a] = b;
         }
@@ -581,7 +623,31 @@ fn verbessern(leer: &Feld, formen: &[Vec<Form>], gewicht: &[f64], start: &Lauf, 
     }
 }
 
+/// Von links und von unten her belegen; es gewinnt, was mehr unterbringt bzw. das größere Reststück lässt
 pub fn planen(a: &Auftrag) -> Plan {
+    if a.rohteil.rund {
+        return planen_x(a);
+    }
+    let zeit = a.zeit * 0.6;
+    let eins = planen_x(&Auftrag { zeit, ..a.clone() });
+    // alles um 90° gedreht rechnen und das Ergebnis zurückdrehen
+    let hin = Abb::drehen(90.0, P::new(0.0, 0.0));
+    let her = Abb::drehen(-90.0, P::new(0.0, 0.0));
+    let dreh = |l: &Vec<P>| l.iter().map(|q| hin.p(*q)).collect::<Vec<P>>();
+    let r = &a.rohteil;
+    let b = Auftrag { rohteil: Rohteil { c: hin.p(r.c), w: r.h, h: r.w, ..r.clone() }, teile: a.teile.iter().map(|t| t.iter().map(dreh).collect()).collect(), fest: a.fest.iter().map(dreh).collect(), zeit, ..a.clone() };
+    let mut zwei = planen_x(&b);
+    for l in &mut zwei.lagen {
+        l.1 = hin.dann(&l.1).dann(&her);
+    }
+    zwei.quer = true;
+    // Reststück: die ganze Platte ohne den belegten Streifen
+    let rest = |p: &Plan| if p.quer { (r.h - p.breite) * r.w } else { (r.w - p.breite) * r.h };
+    let besser = if a.fuellen { zwei.lagen.len() != eins.lagen.len() && zwei.lagen.len() > eins.lagen.len() || zwei.lagen.len() == eins.lagen.len() && rest(&zwei) > rest(&eins) + 1.0 } else { zwei.fehlt < eins.fehlt || zwei.fehlt == eins.fehlt && rest(&zwei) > rest(&eins) + 1.0 };
+    if besser { zwei } else { eins }
+}
+
+fn planen_x(a: &Auftrag) -> Plan {
     let bb = a.rohteil.bbox();
     let (bw, bh) = (bb.max.x - bb.min.x - 2.0 * a.rand, bb.max.y - bb.min.y - 2.0 * a.rand);
     let ab = a.abstand.max(0.0);
@@ -648,8 +714,28 @@ pub fn planen(a: &Auftrag) -> Plan {
         winkel.push(v);
     }
     let mut formen: Vec<Vec<Form>> = a.teile.iter().zip(&winkel).map(|(t, w)| w.iter().enumerate().map(|(k, w)| rastern(t, ab / 2.0, *w, k, z)).collect()).collect();
+    let nw0 = winkel[0].len();
+    // beim Ausrichten außerdem jede andere lange Kante gerade stellen (nur fürs Verbessern)
+    if a.teile.len() > 1 && !a.fuellen && a.dreh == Dreh::Frei {
+        for (t, loops) in a.teile.iter().enumerate() {
+            let mut k: Vec<P> = loops.iter().flat_map(|l| (0..l.len()).map(move |k| l[(k + 1) % l.len()].sub(l[k]))).collect();
+            k.sort_by(|p, q| q.len().total_cmp(&p.len()));
+            let lang = k.first().map_or(0.0, |d| d.len());
+            for d in k.iter().take(8).filter(|d| d.len() > 0.25 * lang) {
+                let schief = -d.angle().to_degrees().rem_euclid(90.0);
+                for v in 0..4 {
+                    let g = schief + 90.0 * v as f64;
+                    if winkel[t].iter().all(|w| { let x = (w - g).rem_euclid(360.0); x.min(360.0 - x) > 0.2 }) {
+                        let nr = winkel[t].len();
+                        winkel[t].push(g);
+                        formen[t].push(rastern(loops, ab / 2.0, g, nr, z));
+                    }
+                }
+            }
+        }
+    }
     let flaeche: Vec<f64> = a.teile.iter().map(|t| t.iter().map(|l| area(l).abs()).sum()).collect();
-    let nw = winkel[0].len();
+    let nw = nw0;
     let n = a.teile.len();
     // welche Drehlagen gemeinsam probiert werden
     let mut saetze: Vec<Vec<usize>> = vec![(0..nw).collect()];
@@ -776,5 +862,5 @@ pub fn planen(a: &Auftrag) -> Plan {
         })
         .collect();
     let gesamt = if a.rohteil.rund { std::f64::consts::PI * (a.rohteil.w / 2.0).powi(2) } else { a.rohteil.w * a.rohteil.h };
-    Plan { nutzung: 100.0 * lagen.iter().map(|l| flaeche[l.0]).sum::<f64>() / gesamt.max(1e-9), fehlt: if a.fuellen { 0 } else { n - lagen.len().min(n) }, breite: (b.rechts as f64 * z - ab).max(0.0), lagen }
+    Plan { quer: false, nutzung: 100.0 * lagen.iter().map(|l| flaeche[l.0]).sum::<f64>() / gesamt.max(1e-9), fehlt: if a.fuellen { 0 } else { n - lagen.len().min(n) }, breite: (b.rechts as f64 * z - ab).max(0.0), lagen }
 }

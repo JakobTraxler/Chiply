@@ -540,8 +540,8 @@ impl App {
     // ------------------------------------------------------------- 4 + 5 Eigenschaften
 
     fn properties(&mut self, ctx: &egui::Context, rect: Rect) {
-        Area::new(Id::new("cam_props")).order(Order::Middle).pivot(Align2::RIGHT_BOTTOM).fixed_pos(rect.right_bottom() - Vec2::new(10.0, 10.0)).constrain(false).show(ctx, |ui| {
-            ui.set_width(416.0);
+        let titel = self.sel_op.and_then(|i| self.p.ops.get(i)).map_or("Rohteil und Spannung".to_string(), |o| o.name.clone());
+        crate::uikit::klapp_fenster(ctx, "cam_props", "cam_tools", rect, &titel, |ui| {
             card().show(ui, |ui| {
                 ui.set_width(398.0);
                 match self.sel_op.filter(|&i| i < self.p.ops.len()) {

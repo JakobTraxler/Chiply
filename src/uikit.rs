@@ -234,3 +234,89 @@ pub fn blatt_schliessen(ctx: &egui::Context, id: &str, name: &str) -> Option<boo
 pub fn umschalter(ui: &mut Ui, t: &str, an: bool) -> egui::Response {
     ui.add(egui::Button::new(RichText::new(t).strong().color(if an { theme::ON_ACCENT } else { TXT })).fill(if an { theme::accent() } else { Color32::TRANSPARENT }).stroke(Stroke::NONE))
 }
+
+/// Fenster unten rechts: Höhe mit der Maus verstellbar, einklappbar. Gilt für Fräsen und Drehen gemeinsam und wird gemerkt.
+#[derive(Clone, Copy, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct Klapp {
+    zu: bool,
+    /// Höhe in Punkten, 0 = so hoch wie nötig
+    h: f32,
+}
+
+fn klapp_datei() -> Option<std::path::PathBuf> {
+    crate::app::config_path().map(|p| p.join("fenster.json"))
+}
+
+pub fn klapp_fenster(ctx: &egui::Context, id: &str, oben: &str, rect: Rect, titel: &str, inhalt: impl FnOnce(&mut Ui)) {
+    use egui::{Area, Id, Order};
+    use std::sync::Mutex;
+    static STAND: Mutex<Option<Klapp>> = Mutex::new(None);
+    let alt = *STAND.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(|| klapp_datei().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default());
+    let mut k = alt;
+    let mut sichern = false;
+    // Platz bis zur Werkzeugtabelle darüber
+    let frei = ctx.memory(|m| m.area_rect(Id::new(oben.to_string()))).map_or(rect.top() + 10.0, |r| r.bottom() + 8.0);
+    let max = (rect.bottom() - 10.0 - 24.0 - frei).max(140.0);
+    let merk = Id::new((id.to_string(), "hoehe"));
+    Area::new(Id::new(id.to_string())).order(Order::Middle).pivot(Align2::RIGHT_BOTTOM).fixed_pos(rect.right_bottom() - Vec2::new(10.0, 10.0)).constrain(false).show(ctx, |ui| {
+        ui.set_width(416.0);
+        ui.spacing_mut().item_spacing.y = 4.0;
+        let (r, resp) = ui.allocate_exact_size(Vec2::new(416.0, if k.zu { 30.0 } else { 18.0 }), Sense::click_and_drag());
+        let p = ui.painter();
+        p.rect(r, theme::rounding(), if resp.hovered() { HOVER } else { BTN }, Stroke::new(1.0f32, LINE), egui::StrokeKind::Inside);
+        let knopf = Rect::from_center_size(Pos2::new(r.right() - 16.0, r.center().y), Vec2::new(30.0, r.height()));
+        let (c, d) = (knopf.center(), if k.zu { -1.0 } else { 1.0 });
+        p.add(egui::Shape::line(vec![c + Vec2::new(-5.0, -2.5 * d), c + Vec2::new(0.0, 2.5 * d), c + Vec2::new(5.0, -2.5 * d)], Stroke::new(1.8f32, TXT)));
+        if k.zu {
+            let t: String = titel.chars().take(46).collect();
+            p.text(Pos2::new(r.left() + 12.0, r.center().y), Align2::LEFT_CENTER, t, FontId::proportional(13.5), TXT);
+        } else {
+            for y in [-2.0, 2.0] {
+                p.hline(r.center().x - 16.0..=r.center().x + 16.0, r.center().y + y, Stroke::new(1.5f32, MUTED));
+            }
+        }
+        let auf_knopf = resp.interact_pointer_pos().or(ui.input(|i| i.pointer.hover_pos())).map_or(false, |q| knopf.contains(q));
+        if resp.double_clicked() && !auf_knopf && !k.zu {
+            k.h = 0.0;
+            sichern = true;
+        } else if resp.clicked() && (k.zu || auf_knopf) {
+            k.zu = !k.zu;
+            sichern = true;
+        }
+        if !k.zu {
+            let jetzt = ui.data(|d| d.get_temp::<f32>(merk)).unwrap_or(max);
+            // vom Anfang des Ziehens aus gerechnet, damit keine Bewegung verloren geht
+            let start = Id::new((id.to_string(), "zug"));
+            if resp.drag_started() {
+                let y = ui.input(|i| i.pointer.press_origin()).map_or(r.center().y, |q| q.y);
+                ui.data_mut(|d| d.insert_temp(start, (jetzt, y)));
+            }
+            if resp.dragged() || resp.drag_stopped() {
+                if let (Some((h, y)), Some(q)) = (ui.data(|d| d.get_temp::<(f32, f32)>(start)), ui.input(|i| i.pointer.latest_pos())) {
+                    k.h = (h + y - q.y).clamp(90.0, max);
+                }
+            }
+            sichern |= resp.drag_stopped();
+            if resp.hovered() || resp.dragged() {
+                ui.ctx().set_cursor_icon(if auf_knopf && !resp.dragged() { egui::CursorIcon::PointingHand } else { egui::CursorIcon::ResizeVertical });
+            }
+            let grenze = if k.h > 0.0 { k.h.min(max) } else { max };
+            let o = egui::ScrollArea::vertical().id_salt(id).max_height(grenze).min_scrolled_height(grenze).auto_shrink([false, true]).show(ui, |ui| inhalt(ui));
+            // höher als der Inhalt bringt nichts: wieder „so hoch wie nötig“
+            if k.h >= o.content_size.y && !resp.dragged() {
+                k.h = 0.0;
+            }
+            ui.data_mut(|d| d.insert_temp(merk, o.inner_rect.height().min(o.content_size.y)));
+        }
+        resp.on_hover_text(if k.zu { "Ausklappen" } else { "Ziehen ändert die Höhe, Doppelklick zeigt wieder alles, der Pfeil klappt ein" });
+    });
+    if k != alt {
+        *STAND.lock().unwrap_or_else(|e| e.into_inner()) = Some(k);
+    }
+    if sichern {
+        if let Some(p) = klapp_datei() {
+            let _ = std::fs::write(p, serde_json::to_string(&k).unwrap_or_default());
+        }
+    }
+}
