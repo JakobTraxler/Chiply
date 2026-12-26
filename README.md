@@ -55,7 +55,7 @@ Teil laden, Bearbeitungen anklicken, Programm speichern. Chiply erzeugt aus STEP
 
 1. [Chiply-Setup.exe](https://github.com/JakobTraxler/Chiply/releases/latest/download/Chiply-Setup.exe) herunterladen und öffnen. Administratorrechte sind nicht nötig.
 2. Windows warnt beim ersten Mal, weil die Datei nicht signiert ist: „Weitere Informationen“ > „Trotzdem ausführen“.
-3. Zum Ausprobieren gibt es fertige Projekte im Ordner [`Testdateien`](Testdateien).
+3. Zum Ausprobieren gibt es fertige Projekte im Ordner [`Testdateien`](Testdateien), auch für die Automatik und das Ausrichten auf der Platte.
 
 **Updates:** Chiply sucht beim Start nach einer neuen Version. „Jetzt aktualisieren“ installiert sie und startet Chiply neu. Was sich geändert hat, steht im [Versionsverlauf](CHANGELOG.md).
 

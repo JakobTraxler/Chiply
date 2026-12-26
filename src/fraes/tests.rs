@@ -2413,7 +2413,7 @@ fn auto_teil(name: &str) -> crate::step::koerper::Koerper {
 fn auto_program_matches_the_model() {
     use crate::fraes::auto::*;
     let roh = |w: f64, h: f64, z: f64| Rohteil { rund: false, c: P::new(w / 2.0, h / 2.0), w, h, z };
-    for (datei, r, planen_oben) in [("test_auto_lagerplatte.step", roh(200.0, 160.0, 0.0), true), ("auto_platte.step", roh(140.0, 100.0, 12.0), true), ("auto_platte.step", roh(120.0, 160.0, 15.0), true), ("auto_platte.step", roh(140.0, 100.0, 20.0), false), ("fraesteil_halterung.step", roh(140.0, 110.0, 0.0), true), ("fraesteil_halterung.stl", roh(140.0, 110.0, 16.0), true), ("auto_stufen.step", roh(100.0, 80.0, 20.0), true)] {
+    for (datei, r, planen_oben) in [("test_auto_grosse_kreise.step", roh(230.0, 150.0, 0.0), true), ("test_auto_lagerplatte.step", roh(200.0, 160.0, 0.0), true), ("auto_platte.step", roh(140.0, 100.0, 12.0), true), ("auto_platte.step", roh(120.0, 160.0, 15.0), true), ("auto_platte.step", roh(140.0, 100.0, 20.0), false), ("fraesteil_halterung.step", roh(140.0, 110.0, 0.0), true), ("fraesteil_halterung.stl", roh(140.0, 110.0, 16.0), true), ("auto_stufen.step", roh(100.0, 80.0, 20.0), true)] {
         let k = auto_teil(datei);
         let i = k.beste_oberseite().unwrap();
         let ab = k.ablage(i, 0).unwrap();
@@ -2743,5 +2743,22 @@ fn aligning_is_tight_and_keeps_the_gap() {
                 assert!(min > 3.97, "Abstand nur {min}");
             }
         }
+    }
+}
+
+/// Die Puzzle-Dateien laden vollständig und passen ausgerichtet auf ihre Platte
+#[test]
+fn puzzle_files_load_and_fit() {
+    use crate::fraes::platte::{self, Auftrag, Dreh};
+    for (f, n, b, h, ab) in [("puzzle_8_schraeg", 8, 800.0, 500.0, 6.0), ("puzzle_12_gerade", 12, 1000.0, 500.0, 6.0), ("4_grosse", 4, 1250.0, 2000.0, 7.0)] {
+        let t = std::fs::read_to_string(format!("Testdateien/test_ausrichten_{f}.dxf")).unwrap();
+        let p = Project { contours: build_contours(crate::fraes::dxf::parse_dxf(&t, 0.002).unwrap(), 0.05), ..Default::default() };
+        let teile: Vec<Vec<Vec<P>>> = platte::teile(&p, &(0..p.contours.len()).collect()).iter().map(|t| platte::umriss(&p, t)).collect();
+        assert_eq!(teile.len(), n, "{f}");
+        let r = Rohteil { rund: false, c: P::new(b / 2.0, h / 2.0), w: b, h, z: 5.0 };
+        let pl = platte::planen(&Auftrag { rohteil: r, teile, fest: vec![], abstand: ab, rand: 0.0, dreh: Dreh::Frei, fuellen: false, hoechstens: 0, zeit: 4.0 });
+        println!("{f}: {:.0} mm quer {}", pl.breite, pl.quer);
+        assert_eq!(pl.fehlt, 0, "{f}");
+        assert!(n != 4 || !pl.quer && pl.breite < 960.0, "{f}: {:.0} mm", pl.breite);
     }
 }

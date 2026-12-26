@@ -1,5 +1,5 @@
-SpanCAM – Beispielteile zum Testen
-==================================
+Chiply – Beispielteile zum Testen
+=================================
 
 Alle Teile mit Datei > Öffnen laden (.dcam = Drehen, .fcam = Fräsen).
 Die Programme sind fertig eingerichtet und ohne Fehler berechnet.
@@ -105,3 +105,12 @@ test_ausrichten_10_teile.dxf
     zehn Teile zum Ausrichten; die Laschen passen ins U, wenn der Fräser klein genug ist.
 ebenen_fasen.step
     Linien auf mehreren Ebenen zum Umwandeln in eine Zeichnung.
+test_auto_grosse_kreise.step
+    Platte 200 x 120 x 12 für „Automatik“: Tasche Ø60 mit Zapfen, Lagersitz Ø52
+    mit Durchbruch Ø40, Tasche Ø30. Die Senkung Ø14/Ø8 bleibt ein Loch.
+test_ausrichten_puzzle_8_schraeg.dxf / test_ausrichten_puzzle_12_gerade.dxf
+    Puzzles mit bekannter Bestlösung bei 6 mm Abstand und Rand 0: 400 x 500 mm
+    (8 Teile) und 500 x 500 mm (12 Teile). Rohteil 800 x 500 bzw. 1000 x 500
+    nehmen und vergleichen, wie nahe Chiply herankommt.
+test_ausrichten_4_grosse.dxf
+    vier große Teile für eine Platte 1250 x 2000.

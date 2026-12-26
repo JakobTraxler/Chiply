@@ -762,8 +762,8 @@ pub fn planen(a: &Auftrag) -> Plan {
         // geschätztes Reststück nach der groben Stufe
         let (g1, g2) = (eins.grob * r.h, zwei.grob * r.w);
         let (x, y) = match (f1.is_empty(), f2.is_empty()) {
-            (false, false) if g1 < g2 * 0.985 => (1.0, 0.0),
-            (false, false) if g2 < g1 * 0.985 => (0.0, 1.0),
+            (false, false) if g1 < g2 * 0.93 => (1.0, 0.0),
+            (false, false) if g2 < g1 * 0.93 => (0.0, 1.0),
             (false, false) => (0.5, 0.5),
             (e, z) => (!e as u8 as f64, !z as u8 as f64),
         };
