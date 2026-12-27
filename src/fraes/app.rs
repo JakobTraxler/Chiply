@@ -657,7 +657,7 @@ impl App {
     }
 
     fn teil_waehlen(&self) -> Option<PathBuf> {
-        let mut d = rfd::FileDialog::new().set_title("3D-Teil oder Zeichnung für den automatischen G-Code wählen").add_filter("3D-Teil oder Zeichnung", &["step", "stp", "stl", "dxf", "svg", "STEP", "STP", "STL", "DXF", "SVG"]);
+        let mut d = rfd::FileDialog::new().set_title("3D-Teil oder Zeichnung für den automatischen G-Code wählen").add_filter("3D-Teil oder Zeichnung", &crate::uikit::endungen(crate::uikit::FRAES_TEIL));
         if let Some(dir) = &self.last_dir {
             d = d.set_directory(dir);
         }
@@ -715,11 +715,19 @@ impl App {
 
     /// `dazu`: None = nachfragen, wenn schon etwas da ist
     fn open_dxf_dialog(&mut self, dazu: Option<bool>) {
-        let mut d = rfd::FileDialog::new().add_filter("Zeichnung oder 3D-Teil", &["dxf", "svg", "step", "stp", "stl", "DXF", "SVG", "STEP", "STP", "STL"]).add_filter("Zeichnung (DXF, SVG)", &["dxf", "svg", "DXF", "SVG"]).add_filter("3D-Teil (STEP, STL)", &["step", "stp", "stl", "STEP", "STP", "STL"]);
+        use crate::uikit::{endungen, FRAES_ALLES, FRAES_TEIL};
+        let mut d = rfd::FileDialog::new();
+        if dazu != Some(true) {
+            d = d.add_filter("Alle lesbaren Dateien", &endungen(FRAES_ALLES));
+        }
+        d = d.add_filter("Zeichnung oder 3D-Teil", &endungen(FRAES_TEIL)).add_filter("Zeichnung (DXF, SVG)", &endungen(&["dxf", "svg"])).add_filter("3D-Teil (STEP, STL)", &endungen(&["step", "stp", "stl"]));
+        if dazu != Some(true) {
+            d = d.add_filter("Chiply-Fräsprojekt", &endungen(&["fcam"])).add_filter("G-Code", &endungen(&["nc", "gcode", "ngc", "tap", "txt"]));
+        }
         if let Some(dir) = &self.last_dir {
             d = d.set_directory(dir);
         }
-        if let Some(p) = d.set_title("Zeichnungen oder 3D-Teile laden (mehrere mit Strg oder Umschalt)").pick_files() {
+        if let Some(p) = d.set_title("Dateien laden (mehrere mit Strg oder Umschalt)").pick_files() {
             self.laden(p, dazu);
         }
     }
@@ -3737,7 +3745,7 @@ impl eframe::App for App {
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
                 ui.menu_button("Datei", |ui| {
-                    if ui.button("Zeichnung oder 3D-Teil öffnen…").clicked() {
+                    if ui.button("Öffnen…").on_hover_text("Zeichnung (DXF, SVG), 3D-Teil (STEP, STL), Projekt oder G-Code").clicked() {
                         ui.close();
                         self.open_dxf_dialog(None);
                     }

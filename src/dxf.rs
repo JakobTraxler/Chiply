@@ -82,8 +82,34 @@ impl Xf {
     }
 }
 
+/// Text in Zeilen teilen. Manche Programme schreiben DXF mit dem alten Mac-Zeilenende (nur CR), auch gemischt mit CR LF.
+pub fn zeilen(text: &str) -> Vec<&str> {
+    let b = text.as_bytes();
+    let lf = b.iter().filter(|c| **c == b'\n').count();
+    // CR allein; „CR CR LF“ ist nur ein doppelt umgewandeltes Zeilenende
+    let cr = (0..b.len()).filter(|&i| b[i] == b'\r' && b.get(i + 1) != Some(&b'\n') && !b[i + 1..].starts_with(b"\r\n")).count();
+    if cr <= lf {
+        return text.lines().collect();
+    }
+    let mut out = Vec::with_capacity(cr + lf);
+    let (mut a, mut i) = (0, 0);
+    while i < b.len() {
+        if b[i] == b'\r' || b[i] == b'\n' {
+            out.push(&text[a..i]);
+            i += if b[i..].starts_with(b"\r\n") { 2 } else { 1 };
+            a = i;
+        } else {
+            i += 1;
+        }
+    }
+    if a < b.len() {
+        out.push(&text[a..]);
+    }
+    out
+}
+
 fn read_pairs(text: &str) -> Vec<(i32, String)> {
-    let lines: Vec<&str> = text.lines().collect();
+    let lines = zeilen(text);
     let mut out = Vec::with_capacity(lines.len() / 2);
     let mut i = 0;
     while i + 1 < lines.len() {
@@ -402,6 +428,9 @@ fn polyline_from_verts(verts: &[(P, f64)], closed: bool, mirror: bool, xf: &Xf, 
 
 /// DXF-Text einlesen. Liefert Pfade in mm.
 pub fn parse_dxf(text: &str, tol: f64) -> Result<Vec<RawPath>, String> {
+    if text.starts_with("AutoCAD Binary DXF") {
+        return Err("Das ist eine binäre DXF. Bitte im CAD als ASCII-DXF (Text) speichern.".into());
+    }
     let pairs = read_pairs(text);
     if pairs.is_empty() {
         return Err("Keine gültige DXF-Datei".into());

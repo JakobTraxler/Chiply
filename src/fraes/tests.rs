@@ -3160,3 +3160,17 @@ fn loaded_contours_become_a_sketch() {
     assert!((b.max.x - b.min.x - 80.0).abs() < 1e-3 && (a - (80.0 * 40.0 - (4.0 - std::f64::consts::PI) * 25.0)).abs() < 0.3, "{a}");
 }
 
+
+/// DXF mit altem Mac-Zeilenende (nur CR), auch gemischt mit CR LF, liest sich wie die normale
+#[test]
+fn dxf_with_cr_line_ends() {
+    let t = std::fs::read_to_string("Testdateien/fraesteil_gehaeusedeckel.dxf").unwrap().replace("\r\n", "\n");
+    let soll = crate::fraes::dxf::parse_dxf(&t, 0.002).unwrap();
+    let gemischt: String = t.lines().enumerate().map(|(i, l)| format!("{l}{}", if i % 30 == 29 { "\r\n" } else { "\r" })).collect();
+    for v in [t.replace('\n', "\r"), t.replace('\n', "\r\n"), t.replace('\n', "\r\r\n"), gemischt] {
+        let ist = crate::fraes::dxf::parse_dxf(&v, 0.002).unwrap();
+        assert_eq!(ist.len(), soll.len());
+        assert!(ist.iter().zip(&soll).all(|(a, b)| a.closed == b.closed && a.pts.len() == b.pts.len()));
+        assert_eq!(crate::dxf::zeilen(&v).len(), t.lines().count());
+    }
+}

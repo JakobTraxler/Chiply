@@ -399,7 +399,7 @@ impl Shell {
                     if big_card(ui, Icon::Rough, "Drehprofil bearbeiten", if has { "Aktuelles Teil als Skizze öffnen" } else { "Noch kein Drehteil geladen" }, acc, has).clicked() {
                         self.dreh.edit_lathe_sketch();
                     }
-                    if big_card(ui, Icon::Dxf, "DXF als Skizze öffnen", "Halbprofil laden und weiterzeichnen", acc, true).clicked() {
+                    if big_card(ui, Icon::Dxf, "STEP oder DXF als Skizze öffnen", "Drehprofil laden und weiterzeichnen", acc, true).clicked() {
                         self.dreh.open_dxf_as_sketch();
                     }
                     if big_card(ui, Icon::Pocket, "Fräs-Skizze", "Konturen für ein Frästeil zeichnen (X/Y)", acc, true).clicked() {

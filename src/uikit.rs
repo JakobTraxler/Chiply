@@ -363,3 +363,19 @@ pub fn klapp_fenster(ctx: &egui::Context, id: &str, oben: &str, rect: Rect, tite
         }
     }
 }
+
+/// Dateien, die sich beim Drehen öffnen lassen
+pub const DREH_TEIL: &[&str] = &["step", "stp", "p21", "dxf"];
+pub const DREH_ALLES: &[&str] = &["step", "stp", "p21", "dxf", "dcam", "nc", "gcode", "ngc", "tap", "txt"];
+/// … und beim Fräsen
+pub const FRAES_TEIL: &[&str] = &["dxf", "svg", "step", "stp", "stl"];
+pub const FRAES_ALLES: &[&str] = &["dxf", "svg", "step", "stp", "stl", "fcam", "nc", "gcode", "ngc", "tap", "txt"];
+
+/// Dateifilter; außerhalb von Windows zählt Groß und Klein, darum beides
+pub fn endungen(e: &[&str]) -> Vec<String> {
+    let mut v: Vec<String> = e.iter().map(|s| s.to_string()).collect();
+    if !cfg!(windows) {
+        v.extend(e.iter().map(|s| s.to_uppercase()));
+    }
+    v
+}

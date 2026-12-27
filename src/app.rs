@@ -797,7 +797,7 @@ impl App {
     fn pick(&mut self, filters: &[(&str, &[&str])]) -> Option<PathBuf> {
         let mut d = rfd::FileDialog::new();
         for (n, e) in filters {
-            d = d.add_filter(*n, e);
+            d = d.add_filter(*n, &crate::uikit::endungen(e));
         }
         d = d.add_filter("Alle Dateien", &["*"]);
         if let Some(dir) = &self.last_dir {
@@ -814,8 +814,14 @@ impl App {
         d.save_file()
     }
 
+    /// Drehteil, Projekt oder G-Code: alles Lesbare auf einmal zu sehen
     fn open_step_dialog(&mut self) {
-        if let Some(p) = self.pick(&[("STEP-Datei", &["step", "stp", "STEP", "STP", "p21"])]) {
+        if let Some(p) = self.pick(&[
+            ("Alle lesbaren Dateien", crate::uikit::DREH_ALLES),
+            ("Drehteil (STEP, DXF)", crate::uikit::DREH_TEIL),
+            ("Chiply-Drehprojekt", &["dcam"]),
+            ("G-Code", &["nc", "gcode", "ngc", "tap", "txt"]),
+        ]) {
             self.open_path(p);
         }
     }
@@ -1363,7 +1369,7 @@ impl App {
 
     /// DXF-Halbprofil laden und als Skizze öffnen
     pub fn open_dxf_as_sketch(&mut self) {
-        if let Some(p) = self.pick(&[("DXF", &["dxf", "DXF"])]) {
+        if let Some(p) = self.pick(&[("Drehteil (STEP, DXF)", crate::uikit::DREH_TEIL)]) {
             self.open_path(p);
             if !self.p.base.loops.is_empty() {
                 self.profile_to_sketch();
@@ -6863,19 +6869,13 @@ impl eframe::App for App {
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
                 ui.menu_button("Datei", |ui| {
-                    if ui.button("📂 STEP öffnen…").clicked() {
+                    if ui.button("📂 Öffnen…").on_hover_text("STEP, DXF-Halbprofil (X der Zeichnung = Drehachse, Y = Radius), Projekt oder G-Code").clicked() {
                         ui.close();
                         self.open_step_dialog();
                     }
-                    if ui.button("DXF-Profil öffnen…").on_hover_text("Halbprofil: X der Zeichnung = Drehachse, Y = Radius").clicked() {
+                    if ui.button("Als Skizze öffnen…").on_hover_text("STEP oder DXF-Halbprofil laden und gleich als Skizze öffnen: Punkte ziehen, bemaßen, Radien und Fasen ändern").clicked() {
                         ui.close();
-                        if let Some(p) = self.pick(&[("DXF", &["dxf", "DXF"])]) {
-                            self.open_path(p);
-                        }
-                    }
-                    if ui.button("DXF als Skizze bearbeiten…").on_hover_text("DXF-Halbprofil laden und gleich als Skizze öffnen: Punkte ziehen, bemaßen, Radien und Fasen ändern").clicked() {
-                        ui.close();
-                        if let Some(p) = self.pick(&[("DXF", &["dxf", "DXF"])]) {
+                        if let Some(p) = self.pick(&[("Drehteil (STEP, DXF)", crate::uikit::DREH_TEIL)]) {
                             self.open_path(p);
                             if !self.p.base.loops.is_empty() {
                                 self.profile_to_sketch();

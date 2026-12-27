@@ -204,7 +204,7 @@ Das Programm liest eine STEP-Datei ein, erkennt die Drehachse, erzeugt die Werkz
   - **Rundung/Fase** an Ecken, **Bogen** aus einer Linie (Radius, Seite).
   - **Beziehungen**: rechtwinklig, parallel, gleich lang, tangential (Linie/Bogen ohne Knick) (erste Linie, dann zweite Linie anklicken). Entfernen über die Linie im rechten Menü.
   - **Auswahl**: Punkte ziehen, Doppelklick ändert ein Maß, Entf löscht.
-  - Ein STEP- oder DXF-Profil lässt sich mit „Skizze“ in eine bearbeitbare Skizze umwandeln (Menü Datei > „DXF als Skizze bearbeiten“ macht beides in einem Schritt).
+  - Ein STEP- oder DXF-Profil lässt sich mit „Skizze“ in eine bearbeitbare Skizze umwandeln (Menü Datei > „Als Skizze öffnen“ macht beides in einem Schritt).
 
 **Aufspannungen und Futter**
 - Zwei Ansichten, Teil um 180° drehbar, Trennlinie mit der Maus ziehbar.

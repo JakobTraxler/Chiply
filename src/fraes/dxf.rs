@@ -83,7 +83,7 @@ impl Xf {
 }
 
 fn read_pairs(text: &str) -> Vec<(i32, String)> {
-    let lines: Vec<&str> = text.lines().collect();
+    let lines = crate::dxf::zeilen(text);
     let mut out = Vec::with_capacity(lines.len() / 2);
     let mut i = 0;
     while i + 1 < lines.len() {
@@ -402,6 +402,9 @@ fn polyline_from_verts(verts: &[(P, f64)], closed: bool, mirror: bool, xf: &Xf, 
 
 /// DXF-Text einlesen. Liefert Pfade in mm.
 pub fn parse_dxf(text: &str, tol: f64) -> Result<Vec<RawPath>, String> {
+    if text.starts_with("AutoCAD Binary DXF") {
+        return Err("Das ist eine binäre DXF. Bitte im CAD als ASCII-DXF (Text) speichern.".into());
+    }
     let pairs = read_pairs(text);
     if pairs.is_empty() {
         return Err("Keine gültige DXF-Datei".into());

@@ -272,7 +272,7 @@ impl App {
             self.auto_rechnen(ctx);
         } else if neu {
             self.auto = None;
-            if let Some(p) = self.pick(&[("STEP-Datei", &["step", "stp", "STEP", "STP", "p21"])]) {
+            if let Some(p) = self.pick(&[("Drehteil (STEP, DXF)", crate::uikit::DREH_TEIL)]) {
                 self.open_path(p);
                 if self.error.is_none() && !self.p.base.loops.is_empty() {
                     self.auto_oeffnen();

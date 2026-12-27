@@ -14,6 +14,8 @@ pub struct Laden {
     neu: BTreeSet<usize>,
     anzahl: usize,
     fehler: Vec<String>,
+    /// Fenster, wenn sich gar nichts laden ließ
+    meldung: Vec<String>,
 }
 
 fn endung(p: &std::path::Path) -> String {
@@ -110,11 +112,28 @@ impl App {
         self.prog_key.clear();
         if !l.fehler.is_empty() {
             self.status = l.fehler.join(" · ");
+            if l.anzahl == 0 {
+                self.lade.meldung = l.fehler;
+            }
         }
     }
 
     /// Rückfrage, wenn schon eine Zeichnung da ist
     pub(super) fn laden_frage(&mut self, ctx: &egui::Context) {
+        if !self.lade.meldung.is_empty() {
+            let mut zu = false;
+            egui::Window::new("Datei nicht geladen").id(egui::Id::new("laden_meldung")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, -40.0]).show(ctx, |ui| {
+                ui.set_width(420.0);
+                for m in &self.lade.meldung {
+                    ui.label(m);
+                }
+                ui.add_space(8.0);
+                zu = ui.button("OK").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape) || i.key_pressed(egui::Key::Enter));
+            });
+            if zu {
+                self.lade.meldung.clear();
+            }
+        }
         if self.lade.frage.is_empty() {
             return;
         }

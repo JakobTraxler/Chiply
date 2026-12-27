@@ -2,6 +2,12 @@
 
 Der Abschnitt zur aktuellen Version erscheint auf GitHub und in Chiply unter „Was ist neu?“.
 
+## 0.17.1 (27.12.2026)
+
+- **DXF mit altem Mac-Zeilenende** lassen sich jetzt öffnen. Bisher kam „Keine gültige DXF-Datei“, und das stand nur klein in der Statuszeile.
+- **Öffnen:** Im Dateifenster sind gleich alle Dateien zu sehen, die Chiply lesen kann, ohne den Dateityp umzustellen. Beim Fräsen DXF, SVG, STEP, STL, Projekte und G-Code, beim Drehen STEP, DXF, Projekte und G-Code. Einzelne Typen lassen sich weiterhin auswählen.
+- Lässt sich beim Fräsen eine Zeichnung nicht laden, erscheint ein Fenster mit dem Grund.
+
 ## 0.17.0 (27.12.2026)
 
 - **Gewinde erkennen (Drehen):** Ist in der STEP ein Gewinde ausmodelliert, erkennt Chiply Durchmesser, Steigung und Flankenwinkel und schlägt zum Beispiel „M20 × 2,5“ vor. Ein Klick übernimmt es als richtiges Gewinde. Das geht mit einzelnen Rillen und mit echten Gewindegängen, außen und innen, auch links, mehrgängig und Trapez. In „G-Code automatisch“ ist es gleich angehakt.
