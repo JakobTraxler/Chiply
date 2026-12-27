@@ -2,6 +2,16 @@
 
 Der Abschnitt zur aktuellen Version erscheint auf GitHub und in Chiply unter „Was ist neu?“.
 
+## 0.17.2 (27.12.2026)
+
+- **Bild nachzeichnen (Fräsen):** PNG, JPG, BMP, GIF und WebP lassen sich wie eine Zeichnung öffnen, zum Beispiel vom iPad. Aus jedem Stiftstrich wird eine einzige Linie, nicht zwei Kanten. Kleine Lücken werden geschlossen.
+- **Vorschau vor dem Übernehmen:** mit Zoom, Breite und Höhe in mm, Schwelle zwischen Hell und Dunkel, Glätten, Flecken und Lücken. Auf Wunsch nur der Außenrand oder gefüllte Flächen. Das Ergebnis lässt sich auch als DXF speichern.
+- **Bleibt der Umriss offen,** kommt nur ein Hinweis. Die Linien lassen sich trotzdem übernehmen oder gleich in der Skizze öffnen und dort schließen.
+- **Umzeichnen von Freihandformen:** Aus gezeichneten Bildern werden wenige Linien und Bögen statt hunderter kurzer Stücke.
+- **Wichtig, behoben: Einstechen.** Der Stechmeißel konnte im Eilgang in einen dünnen Materialrest fahren, der am Rand eines Bereichs stehen geblieben war. Betroffen war das automatische Einstechen bei abgelängtem Rohteil. Programme mit diesem Schritt bitte neu erzeugen.
+- **„G-Code automatisch“ beim Drehen** ist bei langen Teilen mit vielen Konturstücken viel schneller. Ein Teil mit 434 Stücken brauchte über eine halbe Stunde, jetzt rund drei Minuten auf zwei Prozessorkernen. Mit mehr Kernen geht es schneller.
+- **Testbilder** liegen im Ordner Testdateien/Bilder.
+
 ## 0.17.1 (27.12.2026)
 
 - **DXF mit altem Mac-Zeilenende** lassen sich jetzt öffnen. Bisher kam „Keine gültige DXF-Datei“, und das stand nur klein in der Statuszeile.

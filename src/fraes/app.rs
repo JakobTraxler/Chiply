@@ -209,6 +209,8 @@ pub struct App {
     sim: Option<MSim>,
     /// Fenster „3D-Teil“ (STEP/STL → Zeichnung)
     teil3d: Option<Box<super::teil3d::Teil3d>>,
+    /// Fenster „Bild nachzeichnen“
+    bild: Option<Box<super::bildfenster::Bild>>,
     /// 3D-Teil, aus dem die jetzige Zeichnung stammt (für „G-Code automatisch“)
     modell: Option<Box<super::teil3d::Teil3d>>,
     lade: laden::Laden,
@@ -372,6 +374,7 @@ impl App {
         let mut app = App {
             sim: None,
             teil3d: None,
+            bild: None,
             modell: None,
             lade: Default::default(),
             auto_zeichnung: None,
@@ -442,7 +445,7 @@ impl App {
             update_req: false,
         };
         // im gemeinsamen Programm: nur Fräs-Projekte hier öffnen
-        if let Some(a) = std::env::args().nth(1).filter(|a| a.to_lowercase().ends_with(".fcam") || a.to_lowercase().ends_with(".svg")) {
+        if let Some(a) = std::env::args().nth(1).filter(|a| crate::uikit::nur_fraesen(a)) {
             app.open_path(PathBuf::from(a));
         }
         if let Ok(v) = std::env::var("FRAESCAM_DEMO") {
@@ -575,6 +578,30 @@ impl App {
         self.teil3d = Some(Box::new(super::teil3d::Teil3d::neu(path)));
     }
 
+    fn bild_fenster(&mut self, ctx: &egui::Context) {
+        use super::bildfenster::Ergebnis;
+        let Some(b) = self.bild.as_mut() else { return };
+        match b.zeigen(ctx) {
+            Ergebnis::Offen => {}
+            Ergebnis::Zu => {
+                self.bild = None;
+                self.laden_weiter();
+            }
+            Ergebnis::Nehmen(raw, skizze) => {
+                let p = b.pfad.clone();
+                self.bild = None;
+                let vorher = if self.lade.dazu { self.project.contours.len() } else { 0 };
+                self.aufnehmen(raw, &p);
+                self.view.d3 = false;
+                self.laden_weiter();
+                if skizze {
+                    self.sel = (vorher..self.project.contours.len()).collect();
+                    self.umzeichnen_mit(0.12);
+                }
+            }
+        }
+    }
+
     fn teil3d_fenster(&mut self, ctx: &egui::Context) {
         use super::teil3d::Ergebnis;
         let Some(t) = self.teil3d.as_mut() else { return };
@@ -657,7 +684,7 @@ impl App {
     }
 
     fn teil_waehlen(&self) -> Option<PathBuf> {
-        let mut d = rfd::FileDialog::new().set_title("3D-Teil oder Zeichnung für den automatischen G-Code wählen").add_filter("3D-Teil oder Zeichnung", &crate::uikit::endungen(crate::uikit::FRAES_TEIL));
+        let mut d = rfd::FileDialog::new().set_title("3D-Teil oder Zeichnung für den automatischen G-Code wählen").add_filter("3D-Teil oder Zeichnung", &crate::uikit::endungen(&["step", "stp", "stl", "dxf", "svg"]));
         if let Some(dir) = &self.last_dir {
             d = d.set_directory(dir);
         }
@@ -720,7 +747,7 @@ impl App {
         if dazu != Some(true) {
             d = d.add_filter("Alle lesbaren Dateien", &endungen(FRAES_ALLES));
         }
-        d = d.add_filter("Zeichnung oder 3D-Teil", &endungen(FRAES_TEIL)).add_filter("Zeichnung (DXF, SVG)", &endungen(&["dxf", "svg"])).add_filter("3D-Teil (STEP, STL)", &endungen(&["step", "stp", "stl"]));
+        d = d.add_filter("Zeichnung, Bild oder 3D-Teil", &endungen(FRAES_TEIL)).add_filter("Zeichnung (DXF, SVG)", &endungen(&["dxf", "svg"])).add_filter("3D-Teil (STEP, STL)", &endungen(&["step", "stp", "stl"])).add_filter("Bild (PNG, JPG)", &endungen(crate::uikit::BILDER));
         if dazu != Some(true) {
             d = d.add_filter("Chiply-Fräsprojekt", &endungen(&["fcam"])).add_filter("G-Code", &endungen(&["nc", "gcode", "ngc", "tap", "txt"]));
         }
@@ -755,7 +782,7 @@ impl App {
     pub fn open_path(&mut self, p: PathBuf) {
         let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
         match ext.as_str() {
-            "dxf" | "svg" | "step" | "stp" | "stl" => self.laden(vec![p], Some(false)),
+            "dxf" | "svg" | "step" | "stp" | "stl" | "png" | "jpg" | "jpeg" | "bmp" | "gif" | "webp" | "heic" => self.laden(vec![p], Some(false)),
             "fcam" => self.load_project(p),
             "nc" | "gcode" | "ngc" | "tap" | "txt" => {
                 if let Ok(s) = std::fs::read_to_string(&p) {
@@ -2275,7 +2302,7 @@ impl App {
         }
         let cursor = resp.hover_pos().map(|pos| v.to_world(rect, pos));
         if self.project.contours.is_empty() {
-            painter.text(rect.center(), egui::Align2::CENTER_CENTER, "DXF, SVG, STEP oder STL hier hineinziehen\noder links „Laden“", egui::FontId::proportional(20.0), Color32::from_gray(120));
+            painter.text(rect.center(), egui::Align2::CENTER_CENTER, "DXF, SVG, Bild, STEP oder STL hier hineinziehen\noder links „Laden“", egui::FontId::proportional(20.0), Color32::from_gray(120));
         }
         let hint = if self.sim_on {
             ""
@@ -2301,6 +2328,11 @@ impl App {
 
     /// Geladene Konturen als Skizze öffnen: die ausgewählten, sonst alle
     pub(super) fn umzeichnen(&mut self) {
+        self.umzeichnen_mit(0.005);
+    }
+
+    /// Nachgezeichnete Bilder dürfen gröber sein, dann bleiben es wenige, gut greifbare Bögen
+    fn umzeichnen_mit(&mut self, tol: f64) {
         let geladen = |i: &usize| self.project.contours.get(*i).map_or(false, |c| !c.from_sketch);
         let mut v: Vec<usize> = self.sel.iter().copied().filter(geladen).collect();
         if v.is_empty() {
@@ -2310,7 +2342,7 @@ impl App {
             self.sketch_req = true;
             return;
         }
-        let sk = super::umzeichnen::skizze(&self.project, &v, self.project.sketch.clone());
+        let sk = super::umzeichnen::skizze(&self.project, &v, self.project.sketch.clone(), tol);
         if sk.edges.len() > super::umzeichnen::GRENZE {
             self.status = format!("Das sind {} Linien und Bögen, zu viele für eine Skizze. Wähle zuerst nur die Konturen aus, die du ändern willst.", sk.edges.len());
             return;
@@ -3745,7 +3777,7 @@ impl eframe::App for App {
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
                 ui.menu_button("Datei", |ui| {
-                    if ui.button("Öffnen…").on_hover_text("Zeichnung (DXF, SVG), 3D-Teil (STEP, STL), Projekt oder G-Code").clicked() {
+                    if ui.button("Öffnen…").on_hover_text("Zeichnung (DXF, SVG), Bild (PNG, JPG), 3D-Teil (STEP, STL), Projekt oder G-Code").clicked() {
                         ui.close();
                         self.open_dxf_dialog(None);
                     }
@@ -3958,6 +3990,7 @@ impl eframe::App for App {
         }
         self.laden_frage(ctx);
         self.teil3d_fenster(ctx);
+        self.bild_fenster(ctx);
         self.auto_bericht_fenster(ctx);
         if self.zero_open {
             let mut open = true;

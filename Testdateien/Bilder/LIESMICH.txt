@@ -1,0 +1,16 @@
+Bilder zum Ausprobieren von "Bild nachzeichnen" (Fräsen > Laden oder hineinziehen)
+
+01_blatt_sauber.png             saubere Zeichnung, Blattadern stossen an den Rand
+02_vogel_zittrig.png            zittrige Hand, wechselnde Strichbreite
+03_pilz_dicker_pinsel.png       dicker Pinsel: trotzdem nur eine Linie je Strich
+04_wolke_mit_luecke.png         kleine Lücke im Umriss, sie soll sich schliessen
+05_fisch_ganz_offen.png         grosse Lücken: Hinweis "nicht geschlossen",
+                                "Übernehmen und in der Skizze schliessen" ausprobieren
+06_herz_pixelig_120px.png       winziges, pixeliges Bild
+07_blatt_foto_mit_schatten.jpg  abfotografiertes Papier mit Schatten und Rauschen
+08_vogel_rot_auf_weiss.png      rote Striche
+09_pilz_hellgrau.png            hellgraue Striche
+10_wolke_weiss_auf_schwarz.png  helle Striche auf dunklem Grund
+11_fisch_schattenbild.png       ausgefüllte Form ("Flächen")
+12_blatt_dunkel_und_blass.png   blasser Umriss neben schwarzen Adern: den Regler
+                                "Schwarz-Weiss-Schwelle" nach links schieben

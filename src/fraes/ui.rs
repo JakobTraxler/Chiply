@@ -209,7 +209,7 @@ impl App {
         let list: [Option<(F, Icon, &str, &str)>; 18] = [
             Some((F::Wahl, Icon::Select, "Auswählen", "Konturen und Bearbeitungen anklicken. Strg+Klick wählt mehrere, Rahmen aufziehen wählt alles darin. Esc führt immer hierher zurück.")),
             None,
-            Some((F::Laden, Icon::Dxf, "Laden", "Zeichnungen (DXF, SVG) oder 3D-Teile (STEP, STL) laden, auch mehrere auf einmal oder zu einer vorhandenen Zeichnung dazu – geht auch durch Hineinziehen. Beim 3D-Teil wählst du die Fläche, die oben liegt.")),
+            Some((F::Laden, Icon::Dxf, "Laden", "Zeichnungen (DXF, SVG), Bilder (PNG, JPG) oder 3D-Teile (STEP, STL) laden, auch mehrere auf einmal oder zu einer vorhandenen Zeichnung dazu – geht auch durch Hineinziehen. Beim 3D-Teil wählst du die Fläche, die oben liegt.")),
             Some((F::Fly(Fly::Zeichnen), Icon::Sketch, "Zeichnen", "Frästeil selbst zeichnen, Kreis oder Rechteck mit Maßen, Text")),
             None,
             Some((F::Roh, Icon::Stock, "Rohteil", "Rohteil als Rechteck oder Kreis über die Zeichnung ziehen: Man sieht, ob das Teil hineinpasst, und kann den Nullpunkt darauf setzen")),
@@ -961,7 +961,7 @@ impl App {
         ui.add_space(3.0);
         let n = self.project.contours.len();
         if n == 0 {
-            ui.label(RichText::new("Links mit „Laden“ eine Zeichnung (DXF, SVG) oder ein 3D-Teil (STEP, STL) laden, selbst zeichnen oder Text einfügen.").color(MUTED));
+            ui.label(RichText::new("Links mit „Laden“ eine Zeichnung (DXF, SVG), ein Bild (PNG, JPG) oder ein 3D-Teil (STEP, STL) laden, selbst zeichnen oder Text einfügen.").color(MUTED));
             return;
         }
         let mut bb = BBox::empty();

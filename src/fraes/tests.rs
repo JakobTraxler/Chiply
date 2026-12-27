@@ -3136,7 +3136,7 @@ fn loaded_contours_become_a_sketch() {
     let kreis = Contour { circle: Some((P::new(60.0, -10.0), 3.25)), ..k(circle_points(P::new(60.0, -10.0), 3.25, 0.005)) };
     let offen = Contour { closed: false, ..k(vec![P::new(0.0, 50.0), P::new(20.0, 55.0), P::new(40.0, 50.0)]) };
     let p = Project { contours: vec![k(re), k(lang), k(sechs), kreis, offen], ..Default::default() };
-    let sk = crate::fraes::umzeichnen::skizze(&p, &[0, 1, 2, 3, 4], None);
+    let sk = crate::fraes::umzeichnen::skizze(&p, &[0, 1, 2, 3, 4], None, 0.005);
     let r5 = sk.pts.iter().filter(|p| matches!(p.corner, Corner::Radius(r) if (r - 5.0).abs() < 1e-9)).count();
     assert_eq!((r5, sk.edges.iter().filter(|e| e.radius != 0.0).count()), (4, 4), "{:?}", sk.edges);
     // 4 + (2 + 4) + 6 + 2 Kanten
@@ -3151,7 +3151,7 @@ fn loaded_contours_become_a_sketch() {
         }
     }
     // breiter ziehen: die Rundungen bleiben rund
-    let mut sk = crate::fraes::umzeichnen::skizze(&p, &[0], None);
+    let mut sk = crate::fraes::umzeichnen::skizze(&p, &[0], None, 0.005);
     let e = (0..4).find(|&i| (sk.pts[sk.edges[i].a].r - sk.pts[sk.edges[i].b].r).abs() < 1e-6).unwrap();
     sk.cons.push(crate::sketch::Con::Len(e, 80.0));
     assert!(sk.solve(None) < 1e-6);
@@ -3173,4 +3173,199 @@ fn dxf_with_cr_line_ends() {
         assert!(ist.iter().zip(&soll).all(|(a, b)| a.closed == b.closed && a.pts.len() == b.pts.len()));
         assert_eq!(crate::dxf::zeilen(&v).len(), t.lines().count());
     }
+}
+
+/// Bild aus Strichen malen (Mittellinie, halbe Breite)
+fn malen(w: usize, h: usize, striche: &[Vec<P>], halb: f64, flaechen: &[Vec<P>]) -> crate::fraes::bild::Grau {
+    let mut v = vec![255u8; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let q = P::new(x as f64 + 0.5, y as f64 + 0.5);
+            let d = striche.iter().flat_map(|s| s.windows(2)).map(|s| dist_point_seg(q, s[0], s[1])).fold(1e9, f64::min) - halb;
+            let innen = flaechen.iter().any(|f| point_in_poly(q, f));
+            v[y * w + x] = if innen { 0 } else { ((d + 0.5).clamp(0.0, 1.0) * 255.0) as u8 };
+        }
+    }
+    crate::fraes::bild::Grau { w, h, v, mal: 1.0 }
+}
+
+fn kreis_pts(c: P, r: f64) -> Vec<P> {
+    (0..=90).map(|i| P::new(c.x + r * (i as f64 * 4.0).to_radians().cos(), c.y + r * (i as f64 * 4.0).to_radians().sin())).collect()
+}
+
+#[test]
+fn image_strokes_become_single_lines() {
+    use crate::fraes::bild::*;
+    // Ring mit Querstrich und losem Strich daneben, dazu ein ausgemaltes Auge
+    let ring = kreis_pts(P::new(300.0, 300.0), 200.0);
+    let quer = vec![P::new(100.0, 300.0), P::new(500.0, 300.0)];
+    let lose = vec![P::new(560.0, 100.0), P::new(560.0, 500.0)];
+    let auge = kreis_pts(P::new(300.0, 200.0), 30.0);
+    let g = malen(640, 600, &[ring, quer, lose], 5.0, &[auge]);
+    let w = vorschlag(&g);
+    assert_eq!((w.art, w.umkehren, w.foto), (Art::Linien, false, false));
+    let b = nachzeichnen(&g, &w);
+    println!("{:?} {}", b.linien.iter().map(|l| (l.1, l.0.len())).collect::<Vec<_>>(), b.strich);
+    assert!((b.strich - 10.0).abs() < 2.0);
+    assert_eq!(b.linien.iter().filter(|l| l.1).count(), 2, "Ring und Auge");
+    assert_eq!(b.linien.iter().filter(|l| !l.1).count(), 2, "Querstrich und loser Strich");
+    let r = b.linien.iter().filter(|l| l.1).max_by_key(|l| (area(&l.0).abs()) as i64).unwrap();
+    let abw = r.0.iter().map(|p| (p.dist(P::new(300.0, 300.0)) - 200.0).abs()).fold(0.0, f64::max);
+    assert!(abw < 1.6, "Ring weicht {abw} ab");
+    // ohne Außenrand: weiterhin alles da
+    let o = nachzeichnen(&g, &Wahl { rand: false, ..w });
+    assert!(o.linien.len() >= 4);
+    // in mm, y nach oben
+    let z = b.zeichnung(0.5, 0.5);
+    let c = build_contours(z, 0.05);
+    assert_eq!(c.len(), 4);
+    assert!(c.iter().flat_map(|c| &c.pts).all(|p| p.x > -1e-6 && p.y > -1e-6));
+}
+
+#[test]
+fn image_areas_and_gaps() {
+    use crate::fraes::bild::*;
+    // Fläche mit Loch
+    let g0 = malen(600, 500, &[], 0.0, &[vec![P::new(100.0, 100.0), P::new(500.0, 100.0), P::new(500.0, 400.0), P::new(100.0, 400.0)]]);
+    let w = vorschlag(&g0);
+    assert_eq!(w.art, Art::Flaechen);
+    let b = nachzeichnen(&g0, &w);
+    assert_eq!(b.linien.len(), 1);
+    assert!((area(&b.linien[0].0).abs() - 120000.0).abs() < 700.0, "{}", area(&b.linien[0].0));
+    // umgekehrt: weiß auf schwarz
+    let n = Grau { v: g0.v.iter().map(|x| 255 - x).collect(), ..g0.clone() };
+    let wn = vorschlag(&n);
+    assert!(wn.umkehren);
+    assert_eq!(nachzeichnen(&n, &wn).linien.len(), 1);
+    // Umriss mit kleiner Lücke schließt sich, mit Lücke 0 bleibt er offen
+    let mut k = kreis_pts(P::new(300.0, 250.0), 180.0);
+    k.truncate(k.len() - 2);
+    let g = malen(600, 500, &[k], 4.0, &[]);
+    let w = vorschlag(&g);
+    let zu = nachzeichnen(&g, &Wahl { luecke: 22.0, ..w });
+    assert_eq!(zu.linien.iter().map(|l| l.1).collect::<Vec<_>>(), [true]);
+    let auf = nachzeichnen(&g, &Wahl { luecke: 0.0, ..w });
+    assert_eq!(auf.linien.iter().map(|l| l.1).collect::<Vec<_>>(), [false]);
+    // leeres Bild
+    let leer = Grau { w: 50, h: 40, v: vec![255; 2000], mal: 1.0 };
+    assert!(nachzeichnen(&leer, &vorschlag(&leer)).linien.is_empty());
+    assert!(lesen(b"kein Bild").is_err());
+}
+
+/// Freihandkonturen: wenige Bögen, trotzdem nahe an der Vorlage
+#[test]
+fn freehand_contour_becomes_few_arcs() {
+    let p: Vec<P> = (0..900).map(|i| { let t = i as f64 / 900.0 * std::f64::consts::TAU; let r = 60.0 + 14.0 * (3.0 * t).sin() + 5.0 * (7.0 * t + 1.0).cos() + 0.04 * (211.0 * t).sin(); P::new(r * t.cos(), r * t.sin()) }).collect();
+    let o: Vec<crate::geom::P> = p.iter().map(|q| crate::geom::P::new(q.x, q.y)).collect();
+    let s = crate::bogen::grob(&o, true, 0.12);
+    println!("{} Stücke", s.len());
+    assert!(s.len() < 60);
+    assert!(s.windows(2).all(|w| w[0].b.dist(w[1].a) < 1e-9) && s[0].a.dist(s.last().unwrap().b) < 1e-9);
+    let l: Vec<crate::geom::P> = s.iter().flat_map(|s| s.points(0.005)).collect();
+    let weit = o.iter().map(|q| l.windows(2).map(|w| crate::geom::dist_point_seg(*q, w[0], w[1])).fold(9.0, f64::min)).fold(0.0, f64::max);
+    assert!(weit < 0.14, "{weit}");
+}
+
+/// Ganzer Ablauf mit einem Freihandbild: laden, nachzeichnen, jede Bearbeitung mit allen Einstellungen, G-Code für beide Steuerungen
+#[test]
+fn workflow_from_image_to_gcode() {
+    let mut n = 0;
+    // alle Bilder dauern Minuten: CHIPLY_ALLES=1
+    let alle = ["07_blatt_foto_mit_schatten.jpg", "02_vogel_zittrig.png", "03_pilz_dicker_pinsel.png", "11_fisch_schattenbild.png"];
+    for datei in &alle[..if std::env::var_os("CHIPLY_ALLES").is_some() { 4 } else { 1 }] {
+        let g = crate::fraes::bild::laden(std::path::Path::new(&format!("Testdateien/Bilder/{datei}"))).unwrap();
+        let (_, b) = crate::fraes::bild::vorschlag_zu(&g);
+        let (lo, hi) = b.rahmen().unwrap();
+        let mm = 150.0 / (hi.x - lo.x).max(hi.y - lo.y);
+        let mut contours = build_contours(b.zeichnung(mm, mm), 0.05);
+        analyze_nesting(&mut contours);
+        // auch als DXF muss dasselbe herauskommen
+        let zurueck = build_contours(crate::fraes::dxf::parse_dxf(&crate::fraes::bild::als_dxf(&b.zeichnung(mm, mm)), 0.002).unwrap(), 0.05);
+        assert_eq!(zurueck.len(), contours.len(), "{datei}: DXF");
+        let gross = (0..contours.len()).filter(|i| contours[*i].closed).max_by(|a, b| area(&contours[*a].pts).abs().total_cmp(&area(&contours[*b].pts).abs())).unwrap();
+        let innen: Vec<usize> = (0..contours.len()).filter(|i| contours[*i].closed && *i != gross).collect();
+        let offen: Vec<usize> = (0..contours.len()).filter(|i| !contours[*i].closed).collect();
+        let mut ops: Vec<Operation> = Vec::new();
+        let mut dazu = |k: OpKind, t: u32, c: Vec<usize>, f: &dyn Fn(&mut Operation)| {
+            if !c.is_empty() {
+                let mut o = Operation::new(k, t, c);
+                o.depth = 4.0;
+                o.stepdown = 1.5;
+                f(&mut o);
+                ops.push(o);
+            }
+        };
+        for strat in [PocketStrategy::Konturparallel, PocketStrategy::Zeilen, PocketStrategy::ZeilenEinseitig, PocketStrategy::Wirbel, PocketStrategy::Spirale, PocketStrategy::Adaptiv, PocketStrategy::AdaptivSpeed] {
+            for entry in [Entry::Senkrecht, Entry::Rampe, Entry::Helix] {
+                dazu(OpKind::Tasche, 2, vec![gross], &|o| {
+                    o.strategy = strat;
+                    o.entry = entry;
+                    o.finish_pass = entry == Entry::Rampe;
+                    o.finish_allow = 0.3;
+                    o.insel = Some(true);
+                    o.islands = innen.clone();
+                });
+            }
+        }
+        for k in [OpKind::KonturAussen, OpKind::KonturInnen] {
+            for v in 0..6 {
+                dazu(k, 1 + v % 2, vec![gross], &|o| {
+                    o.tabs = v == 1 || v == 2;
+                    o.tab_tri = v == 2;
+                    o.troch = v == 3;
+                    o.troch_width = 9.0;
+                    o.finish_pass = v == 4;
+                    o.finish_allow = 0.2;
+                    o.lead = if v == 4 { 5.0 } else { 0.0 };
+                    o.climb = v != 5;
+                    o.entry = if v == 5 { Entry::Kontur } else { Entry::Rampe };
+                });
+            }
+        }
+        dazu(OpKind::AufLinie, 1, offen.clone(), &|o| o.depth = 0.5);
+        dazu(OpKind::AufLinie, 4, (0..contours.len()).collect(), &|o| o.depth = 0.3);
+        dazu(OpKind::VCarve, 4, innen.clone(), &|o| o.depth = 1.5);
+        dazu(OpKind::Fase, 4, vec![gross], &|o| {
+            o.chamfer = 0.5;
+            o.depth = 0.7;
+        });
+        for op in ops {
+            let p = Project { contours: contours.clone(), ops: vec![op.clone()], tools: default_tools(), ..Default::default() };
+            let was = format!("{datei} {} {:?} {:?} T{}", op.kind.label(), op.strategy, op.entry, op.tool_id);
+            let prog = generate(&p);
+            assert!(prog.errors.is_empty(), "{was}: {:?}", prog.errors);
+            let r = p.tool(op.tool_id).unwrap().diameter / 2.0;
+            let (segs, _, _) = preview(&prog.moves, P3::new(0.0, 0.0, p.settings.safe_z));
+            assert!(segs.iter().any(|s| !s.rapid && s.b.z < -0.1), "{was}: fräst nichts");
+            let idx = EdgeIndex::new(&[contours[gross].pts.clone()], 2.0);
+            for s in &segs {
+                let q = s.b;
+                assert!(q.x.is_finite() && q.y.is_finite() && q.z >= -op.depth.max(1.5) - 0.3, "{was}: zu tief {q:?}");
+                if s.rapid || q.z > -1e-6 {
+                    continue;
+                }
+                let d = idx.min_dist(q.xy());
+                match op.kind {
+                    OpKind::KonturAussen => assert!(!idx.inside(q.xy()) && d >= r - 0.03, "{was}: schneidet ins Teil bei {q:?}, Abstand {d:.3}"),
+                    OpKind::KonturInnen | OpKind::Tasche => assert!(idx.inside(q.xy()) && d >= r - 0.03, "{was}: außerhalb bei {q:?}, Abstand {d:.3}"),
+                    _ => {}
+                }
+            }
+            if op.kind == OpKind::Tasche || op.kind == OpKind::KonturAussen {
+                let mut bb = contours[gross].bbox();
+                bb.min = P::new(bb.min.x - 12.0, bb.min.y - 12.0);
+                bb.max = P::new(bb.max.x + 12.0, bb.max.y + 12.0);
+                check_rapids(&p, &prog, bb, &was);
+            }
+            for ziel in [Target::GrblHal, Target::Estlcam] {
+                let mut s = p.settings.clone();
+                s.target = ziel;
+                let code = gcode::write(&prog.moves, &s, "t").files[0].1.clone();
+                let bad = if ziel == Target::Estlcam { crate::fraes::estlcam::check(&code) } else { gcode::parse(&code).errors };
+                assert!(bad.is_empty(), "{was}: {:?}", bad.first());
+            }
+            n += 1;
+        }
+    }
+    println!("{n} Programme geprüft");
 }

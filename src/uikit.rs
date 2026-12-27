@@ -367,9 +367,17 @@ pub fn klapp_fenster(ctx: &egui::Context, id: &str, oben: &str, rect: Rect, tite
 /// Dateien, die sich beim Drehen öffnen lassen
 pub const DREH_TEIL: &[&str] = &["step", "stp", "p21", "dxf"];
 pub const DREH_ALLES: &[&str] = &["step", "stp", "p21", "dxf", "dcam", "nc", "gcode", "ngc", "tap", "txt"];
+/// Bilder zum Nachzeichnen
+pub const BILDER: &[&str] = &["png", "jpg", "jpeg", "bmp", "gif", "webp"];
 /// … und beim Fräsen
-pub const FRAES_TEIL: &[&str] = &["dxf", "svg", "step", "stp", "stl"];
-pub const FRAES_ALLES: &[&str] = &["dxf", "svg", "step", "stp", "stl", "fcam", "nc", "gcode", "ngc", "tap", "txt"];
+pub const FRAES_TEIL: &[&str] = &["dxf", "svg", "step", "stp", "stl", "png", "jpg", "jpeg", "bmp", "gif", "webp"];
+pub const FRAES_ALLES: &[&str] = &["dxf", "svg", "step", "stp", "stl", "png", "jpg", "jpeg", "bmp", "gif", "webp", "fcam", "nc", "gcode", "ngc", "tap", "txt"];
+
+/// Dateien, mit denen nur das Fräsen etwas anfängt (Projekte, SVG, Bilder)
+pub fn nur_fraesen(name: &str) -> bool {
+    let e = name.rsplit('.').next().unwrap_or_default().to_lowercase();
+    e == "fcam" || e == "svg" || BILDER.contains(&e.as_str())
+}
 
 /// Dateifilter; außerhalb von Windows zählt Groß und Klein, darum beides
 pub fn endungen(e: &[&str]) -> Vec<String> {

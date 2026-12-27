@@ -86,3 +86,64 @@ pub fn zerlegen(pts: &[P], geschlossen: bool, tol: f64) -> Vec<PSeg> {
     }
     out
 }
+
+/// Freihandlinien mit möglichst wenigen Linien und Bögen annähern: jedes Stück so lang, wie es innerhalb von `tol` passt.
+/// Anders als `zerlegen` dürfen die Punkte innerhalb der Abweichung zittern.
+pub fn grob(pts: &[P], geschlossen: bool, tol: f64) -> Vec<PSeg> {
+    let mut q = pts.to_vec();
+    if geschlossen {
+        if q.len() < 3 {
+            return Vec::new();
+        }
+        q.push(q[0]);
+    }
+    // lange Strecken unterteilen, damit auch dazwischen geprüft wird
+    let mut p: Vec<P> = Vec::new();
+    for w in q.windows(2) {
+        let n = (w[0].dist(w[1]) / (10.0 * tol)).ceil().max(1.0) as usize;
+        if w[0].dist(w[1]) > 1e-9 {
+            p.extend((0..n).map(|k| w[0].lerp(w[1], k as f64 / n as f64)));
+        }
+    }
+    p.extend(q.last().copied());
+    let stueck = |i: usize, j: usize| -> Option<PSeg> {
+        let (a, b) = (p[i], p[j]);
+        if (i + 1..j).all(|k| dist_point_seg(p[k], a, b) <= tol) {
+            return Some(PSeg::line(a, b));
+        }
+        let (c, r) = circumcircle(a, p[(i + j) / 2], b)?;
+        if !(4.0 * tol..5000.0).contains(&r) {
+            return None;
+        }
+        let dreh: f64 = (i..j).map(|k| p[k].sub(c).cross(p[k + 1].sub(c)).atan2(p[k].sub(c).dot(p[k + 1].sub(c)))).sum();
+        // die Skizze kennt nur kurze Bögen
+        (dreh.abs() < 2.0 && (i..=j).all(|k| (p[k].dist(c) - r).abs() <= tol)).then(|| PSeg::arc_minor(a, b, c))
+    };
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + 1 < p.len() {
+        // erst verdoppeln, dann eingrenzen
+        let (mut gut, mut weit) = ((i + 1, PSeg::line(p[i], p[i + 1])), 2);
+        while i + weit < p.len() {
+            match stueck(i, i + weit) {
+                Some(s) => gut = (i + weit, s),
+                None => break,
+            }
+            weit *= 2;
+        }
+        let (mut lo, mut hi) = (gut.0, (i + weit).min(p.len()));
+        while lo + 1 < hi {
+            let m = (lo + hi) / 2;
+            match stueck(i, m) {
+                Some(s) => {
+                    gut = (m, s);
+                    lo = m;
+                }
+                None => hi = m,
+            }
+        }
+        out.push(gut.1);
+        i = gut.0;
+    }
+    out
+}

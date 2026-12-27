@@ -152,7 +152,7 @@ fn schritte(p: &mut LProject, abstechen: bool, hin: &mut Vec<String>) {
     let l = p.length();
     for s in [1u8, 2] {
         let prof = p.machine_profile(s);
-        let idx = EdgeIndex::new(&prof.loops, 1.0);
+        let rand = Rand::new(&prof.loops);
         let grenze = -p.z_split(s);
         let mut a: Vec<LOp> = Vec::new();
         let face = if s == 1 { p.stock.face1 } else { p.stock.face2 };
@@ -172,16 +172,9 @@ fn schritte(p: &mut LProject, abstechen: bool, hin: &mut Vec<String>) {
         let mut innen_max: f64 = 0.0;
         let mut z = 0.05;
         while z < tief {
-            let mut ro = 0.0;
-            let mut ri: Option<f64> = None;
-            let mut r = 0.02;
-            while r < p.stock.diameter / 2.0 + 0.1 {
-                if idx.inside(P::new(-z, r)) {
-                    ro = r;
-                    ri.get_or_insert(r);
-                }
-                r += 0.05;
-            }
+            // Außen- und Innenradius des Teils an dieser Stelle
+            let ro = rand.at(-z, true).unwrap_or(0.0).min(p.stock.diameter / 2.0 + 0.1);
+            let ri = rand.at(-z, false);
             raus |= z < grenze && ro < p.stock.diameter / 2.0 - 0.06;
             innen_max = innen_max.max(ri.unwrap_or(0.0));
             z += 0.2;
@@ -313,7 +306,7 @@ pub fn planen(p0: &LProject, w: &Wunsch) -> Result<Ergebnis, String> {
     basis.stock.face2 = f2;
     basis.stickout = [0.0; 2];
     basis.ignored.clear();
-    let mut best: Option<(f64, LProject, Vec<String>, Pruefung, f64)> = None;
+    let mut varianten: Vec<LProject> = Vec::new();
     for flip in [false, true] {
         let mut p = basis.clone();
         p.flipped = flip;
@@ -340,19 +333,42 @@ pub fn planen(p0: &LProject, w: &Wunsch) -> Result<Ergebnis, String> {
         for sp in splits.into_iter().take(5) {
             let mut q = p.clone();
             q.split = sp;
-            let mut hin = Vec::new();
-            schritte(&mut q, abstechen, &mut hin);
-            if q.ops.is_empty() {
-                return Err(hin.into_iter().next().unwrap_or("Keine Bearbeitung möglich.".into()));
-            }
-            let pr = pruefen(&q);
-            let min = minuten(&q);
-            // Fehler wiegen am schwersten, dann Reste, dann Zeit; Umspannen kostet drei Minuten
-            let ruest = if q.ops.iter().any(|o| o.setup == 2 && o.kind != LOpKind::Plandrehen) { 3.0 } else { 0.0 };
-            let note = pr.verletzt * 1e4 + pr.eilgang as f64 * 1e4 + pr.rest * 20.0 + hin.len() as f64 * 5.0 + min + ruest;
-            if best.as_ref().map_or(true, |b| note < b.0) {
-                best = Some((note, q, hin, pr, min));
-            }
+            varianten.push(q);
+        }
+    }
+    // Jede Variante für sich durchrechnen, auf mehreren Kernen zugleich
+    type Fertig = Result<(f64, LProject, Vec<String>, Pruefung, f64), String>;
+    let rechnen = |mut q: LProject| -> Fertig {
+        let mut hin = Vec::new();
+        schritte(&mut q, abstechen, &mut hin);
+        if q.ops.is_empty() {
+            return Err(hin.into_iter().next().unwrap_or("Keine Bearbeitung möglich.".into()));
+        }
+        let pr = pruefen(&q);
+        let min = minuten(&q);
+        // Fehler wiegen am schwersten, dann Reste, dann Zeit; Umspannen kostet drei Minuten
+        let ruest = if q.ops.iter().any(|o| o.setup == 2 && o.kind != LOpKind::Plandrehen) { 3.0 } else { 0.0 };
+        let note = pr.verletzt * 1e4 + pr.eilgang as f64 * 1e4 + pr.rest * 20.0 + hin.len() as f64 * 5.0 + min + ruest;
+        Ok((note, q, hin, pr, min))
+    };
+    let kerne = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, varianten.len().max(1));
+    let naechste = std::sync::atomic::AtomicUsize::new(0);
+    let fertig: Vec<std::sync::Mutex<Option<Fertig>>> = varianten.iter().map(|_| Default::default()).collect();
+    std::thread::scope(|t| {
+        for _ in 0..kerne {
+            t.spawn(|| loop {
+                let i = naechste.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(q) = varianten.get(i) else { break };
+                let e = rechnen(q.clone());
+                *fertig[i].lock().unwrap() = Some(e);
+            });
+        }
+    });
+    let mut best: Option<(f64, LProject, Vec<String>, Pruefung, f64)> = None;
+    for f in fertig {
+        let e = f.into_inner().unwrap().ok_or("Die Berechnung wurde abgebrochen.")??;
+        if best.as_ref().map_or(true, |b| e.0 < b.0) {
+            best = Some(e);
         }
     }
     let Some((_, p, mut hin, pr, min)) = best else { return Err("Kein Arbeitsplan gefunden.".into()) };

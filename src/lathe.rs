@@ -2154,13 +2154,14 @@ impl LProject {
     /// bleibt in der Bohrung (`over` = Spitze darf über den Grund hinaus, z. B. damit die Bohrstange bis zum Grund kommt).
     pub fn auto_drill_depth_for(&self, setup: u8, r: f64, tip: f64, over: bool) -> Option<f64> {
         let prof = self.machine_profile(setup);
+        let index = EdgeIndex::new(&prof.loops, 1.0);
         let l = self.length();
         let z_lim = self.z_split(setup);
         let r = r.max(0.01);
         // ist der Kreisring 0..rr bei z frei (keine Wand)?
         let free = |z: f64, rr: f64| -> bool {
             let n = ((rr / 0.25).ceil() as usize).max(1);
-            (0..=n).all(|k| !prof.inside(P::new(z, (rr * k as f64 / n as f64 - 0.01).max(0.005))))
+            (0..=n).all(|k| !index.inside(P::new(z, (rr * k as f64 / n as f64 - 0.01).max(0.005))))
         };
         if !free(-0.05, 0.01) {
             return None;
@@ -2558,11 +2559,12 @@ impl Envelope {
         if reverse {
             zs.reverse();
         }
+        let rand = Rand::new(region);
         let mut rs = Vec::with_capacity(zs.len());
         let k = plunge_deg.clamp(0.0, 89.0).to_radians().tan();
         let mut prev: Option<(f64, f64)> = wall.and_then(|w| zs.first().map(|z| (*z, w)));
         for &z in &zs {
-            let raw = env_at(region, z, outer);
+            let raw = rand.at(z, outer);
             let mut r = match raw {
                 Some(v) => v,
                 None => {
@@ -3112,7 +3114,8 @@ fn outer_turn(
                     let step = thick / n as f64;
                     for k in (1..n).rev() {
                         let o = step * k as f64;
-                        let g = offset_region(region, -(rn + allow + o), 0.002);
+                        // weit draußen gröber: Der Abstand zum Teil ist viel größer als die Abweichung
+                        let g = offset_region(region, -(rn + allow + o), 0.002 + 0.0005 * o);
                         if g.is_empty() {
                             continue;
                         }
@@ -3281,38 +3284,78 @@ fn outer_turn(
 }
 
 /// max (außen) bzw. min (innen) r der Randkurve bei z
-fn env_at(region: &[Vec<P>], z: f64, outer: bool) -> Option<f64> {
+pub(crate) fn env_at(region: &[Vec<P>], z: f64, outer: bool) -> Option<f64> {
     let mut best: Option<f64> = None;
     for l in region {
-        let n = l.len();
-        for i in 0..n {
-            let a = l[i];
-            let b = l[(i + 1) % n];
-            let (lo, hi) = (a.x.min(b.x), a.x.max(b.x));
-            if z < lo - 1e-12 || z > hi + 1e-12 {
-                continue;
-            }
-            let cands: Vec<f64> = if (b.x - a.x).abs() < 1e-12 {
-                vec![a.y, b.y]
-            } else {
-                let t = (z - a.x) / (b.x - a.x);
-                vec![a.y + (b.y - a.y) * t]
-            };
-            for r in cands {
-                best = Some(match best {
-                    None => r,
-                    Some(v) => {
-                        if outer {
-                            v.max(r)
-                        } else {
-                            v.min(r)
-                        }
-                    }
-                });
-            }
+        for i in 0..l.len() {
+            env_edge(l[i], l[(i + 1) % l.len()], z, outer, &mut best);
         }
     }
     best
+}
+
+/// Beitrag einer Kante zu `env_at`
+#[inline]
+fn env_edge(a: P, b: P, z: f64, outer: bool, best: &mut Option<f64>) {
+    let (lo, hi) = (a.x.min(b.x), a.x.max(b.x));
+    if z < lo - 1e-12 || z > hi + 1e-12 {
+        return;
+    }
+    let mut take = |r: f64| {
+        *best = Some(match *best {
+            None => r,
+            Some(v) if outer => v.max(r),
+            Some(v) => v.min(r),
+        })
+    };
+    if (b.x - a.x).abs() < 1e-12 {
+        take(a.y);
+        take(b.y);
+    } else {
+        take(a.y + (b.y - a.y) * ((z - a.x) / (b.x - a.x)));
+    }
+}
+
+/// Kanten nach z in Fächer sortiert: `env_at` für viele Stellen, ohne jedes Mal die ganze Kontur zu durchsuchen
+pub(crate) struct Rand {
+    z0: f64,
+    dz: f64,
+    fach: Vec<Vec<(P, P)>>,
+}
+
+impl Rand {
+    pub(crate) fn new(region: &[Vec<P>]) -> Rand {
+        let (mut z0, mut z1, mut n) = (f64::INFINITY, f64::NEG_INFINITY, 0usize);
+        for q in region.iter().flatten() {
+            z0 = z0.min(q.x);
+            z1 = z1.max(q.x);
+            n += 1;
+        }
+        if n == 0 {
+            return Rand { z0: 0.0, dz: 1.0, fach: Vec::new() };
+        }
+        let m = n.clamp(1, 20_000);
+        let mut r = Rand { z0, dz: ((z1 - z0) / m as f64).max(1e-6), fach: vec![Vec::new(); m + 1] };
+        for l in region {
+            for i in 0..l.len() {
+                let (a, b) = (l[i], l[(i + 1) % l.len()]);
+                for k in r.nr(a.x.min(b.x) - 1e-9)..=r.nr(a.x.max(b.x) + 1e-9) {
+                    r.fach[k].push((a, b));
+                }
+            }
+        }
+        r
+    }
+    fn nr(&self, z: f64) -> usize {
+        (((z - self.z0) / self.dz).max(0.0) as usize).min(self.fach.len().saturating_sub(1))
+    }
+    pub(crate) fn at(&self, z: f64, outer: bool) -> Option<f64> {
+        let mut best = None;
+        for (a, b) in self.fach.get(self.nr(z))? {
+            env_edge(*a, *b, z, outer, &mut best);
+        }
+        best
+    }
 }
 
 pub struct LProgram {
@@ -4753,6 +4796,13 @@ pub fn cut_line(t: &LTool, path: &[P]) -> Vec<P> {
 }
 
 
+/// Eilgänge ohne Schnitt dazwischen: auf die größte Höhe, hinüber und zum letzten Punkt
+fn ueber(run: &mut Vec<P>, pos: P) -> Vec<P> {
+    let Some(&z) = run.last() else { return Vec::new() };
+    let h = run.drain(..).map(|q| q.y).fold(pos.y, f64::max);
+    vec![P::new(pos.x, h), P::new(z.x, h), z]
+}
+
 /// Wege des Stechmeißels straffen: beim Versetzen nur knapp über das Material, das dort noch steht,
 /// bis kurz davor im Eilgang, und Einstiche weglassen, wo nichts mehr zu holen ist.
 fn stech_tighten(mv: &mut Vec<LMv>, start: usize, pos0: P, rest: &RestR, w: f64) {
@@ -4773,7 +4823,9 @@ fn stech_tighten(mv: &mut Vec<LMv>, start: usize, pos0: P, rest: &RestR, w: f64)
     while let Some(m) = todo.pop_front() {
         match m {
             LMv::Rapid(q) => {
-                if let Some((l, _)) = low.take() {
+                // Geht es vom weggelassenen Einstich gerade wieder hinauf, entfällt er ganz: im Eilgang hinunter
+                // könnte am Rand noch ein dünner Rest stehen
+                if let Some((l, _)) = low.take().filter(|(l, _)| (l.x - q.x).abs() > 1e-9 || q.y < l.y) {
                     run.push(l);
                 }
                 run.push(q)
@@ -4818,10 +4870,8 @@ fn stech_tighten(mv: &mut Vec<LMv>, start: usize, pos0: P, rest: &RestR, w: f64)
                 pos = q;
             }
             other => {
-                if let Some((l, _)) = low.take() {
-                    run.push(l);
-                }
-                for q in run.drain(..) {
+                low = None;
+                for q in ueber(&mut run, pos) {
                     put(mv, &mut pos, q);
                 }
                 mv.append(&mut notes);
@@ -4832,10 +4882,7 @@ fn stech_tighten(mv: &mut Vec<LMv>, start: usize, pos0: P, rest: &RestR, w: f64)
             }
         }
     }
-    if let Some((l, _)) = low {
-        run.push(l);
-    }
-    for q in run {
+    for q in ueber(&mut run, pos) {
         put(mv, &mut pos, q);
     }
     mv.append(&mut notes);
@@ -4873,7 +4920,8 @@ fn stech_rough(em: &mut LEm, region: &[Vec<P>], tool: &LTool, op: &LOp, rest: &R
     let zat = |i: usize| z_lim + i as f64 * dz;
     // Kontur + Aufmaß je Rasterzelle [i, i+1] als oberer Grenzwert (Eckpunkte eingerechnet)
     let mut env = vec![0.0f64; n];
-    let at: Vec<f64> = (0..n).map(|i| env_at(&grown, zat(i), true).unwrap_or(0.0).max(0.0)).collect();
+    let rand = Rand::new(&grown);
+    let at: Vec<f64> = (0..n).map(|i| rand.at(zat(i), true).unwrap_or(0.0).max(0.0)).collect();
     for i in 0..n {
         env[i] = at[i].max(*at.get(i + 1).unwrap_or(&0.0));
     }
@@ -5104,7 +5152,8 @@ fn simplify_above(p: &[P]) -> Vec<P> {
 fn leftover_areas(region: &[Vec<P>], rest: &RestR, z_lim: f64, stock_r: f64) -> Vec<Vec<P>> {
     let dz = 0.1;
     let n = ((-z_lim) / dz).floor().max(0.0) as usize;
-    let real: Vec<f64> = (0..=n).map(|i| env_at(region, -(i as f64) * dz, true).unwrap_or(0.0)).collect();
+    let rand = Rand::new(region);
+    let real: Vec<f64> = (0..=n).map(|i| rand.at(-(i as f64) * dz, true).unwrap_or(0.0)).collect();
     let mut out = Vec::new();
     let mut cur: Vec<(f64, f64, f64)> = Vec::new();
     for i in 0..=n + 1 {

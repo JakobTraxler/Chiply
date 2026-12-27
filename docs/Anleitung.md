@@ -2,6 +2,15 @@
 
 CAM-Programm für die eigene CNC-Drehmaschine (grblHAL) und Fräse (grblHAL oder Estlcam als Sender).
 
+## Neu in Version 0.17.2: Bild nachzeichnen (27.12.2026)
+
+- Im Fräsbereich über „Laden“ ein Bild (PNG, JPG, BMP, GIF, WebP) öffnen. Es erscheint ein Fenster mit Vorschau: Mausrad zoomt, Ziehen verschiebt, Doppelklick passt ein.
+- „Striche“ macht aus jedem Strich eine Linie in der Mitte. „Flächen“ nimmt den Rand gefüllter Flächen.
+- Breite oder Höhe in mm eintippen, die andere Seite rechnet mit.
+- Fehlen blasse Linien oder kommt Schmutz mit, die Schwelle verschieben.
+- „Umriss nicht geschlossen“ ist nur ein Hinweis. „Lücken“ größer stellen oder „Übernehmen und in der Skizze schließen“ wählen.
+- HEIC-Fotos vom iPhone kann Chiply nicht lesen, bitte als JPG oder PNG speichern.
+
 ## Neu in Version 0.15 (26.12.2026)
 
 **3D-Flächen fräsen.** Am einfachsten über **Automatik**: STEP oder STL wählen, Rohteil eintragen, „3D-Flächen fräsen“ angehakt lassen. Von Hand geht es so:

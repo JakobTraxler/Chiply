@@ -70,6 +70,11 @@ fn welle_project() -> Option<LProject> {
 
 /// Kollisionsprüfung: Schneidenmitte nie näher als rn an Material
 fn check_no_gouge(p: &LProject, setup: u8) {
+    assert!(gouge_points(p, setup) > 100);
+}
+
+/// Schneidet nirgends ins Fertigteil; liefert die Zahl der geprüften Punkte
+fn gouge_points(p: &LProject, setup: u8) -> usize {
     let prog = generate(p, setup);
     assert!(prog.errors.is_empty(), "{:?}", prog.errors);
     println!("Aufspannung {}: Warnungen {:?}", setup, prog.warnings);
@@ -123,9 +128,9 @@ fn check_no_gouge(p: &LProject, setup: u8) {
             _ => {}
         }
     }
-    assert!(checked > 100);
     let code = write_gcode(&prog, "welle");
     std::fs::write(out(&format!("welle_A{}.nc", setup)), &code).unwrap();
+    checked as usize
 }
 
 #[test]
@@ -2243,4 +2248,78 @@ fn sketch_groups_solve_alone() {
     let e = sk.edges[8];
     assert!((sk.pts[e.a].p().dist(sk.pts[e.b].p()) - 25.0).abs() < 1e-6 && sk.pts[8].r < 0.0);
     assert!((0..sk.pts.len()).filter(|i| !(8..12).contains(i)).all(|i| sk.pts[i] == vorher.pts[i]));
+}
+
+/// Ganzer Ablauf beim Drehen: Teil laden, Automatik, dann jede Strategie bei jedem Schritt, beide Aufspannungen
+#[test]
+fn workflow_lathe_all_strategies() {
+    use crate::drehauto::*;
+    let extra = std::env::var("CHIPLY_ALLES").unwrap_or_default();
+    let mut dateien: Vec<String> = ["welle.step", "buchse.stp", "test_dreh_gewinde_rillen.step"].iter().map(|f| input(f).to_string_lossy().to_string()).collect();
+    if !extra.is_empty() {
+        dateien.extend(["onshape_spline.step", "revol_spline.step", "revol_nurbs.step", "test_dreh_bauchige_bohrung.step", "test_dreh_gewinde_wendel.step", "test_dreh_gewinde_innen.step"].iter().map(|f| input(f).to_string_lossy().to_string()));
+        dateien.extend(extra.split(':').filter(|f| f.ends_with(".step")).map(String::from));
+    }
+    let (mut n, mut schlecht) = (0, Vec::new());
+    for datei in dateien {
+        println!("DATEI {datei} bisher {n}, schlecht {}", schlecht.len());
+        let t = std::fs::read_to_string(&datei).unwrap();
+        let r = step::import_step(&t).unwrap();
+        let mut prof = r.profile;
+        for g in &r.gewinde {
+            prof = crate::gewinde::glaetten(&prof, g).unwrap_or(prof);
+        }
+        let mut tools = default_tools();
+        tools.push(LTool { id: 20, name: "Bohrer Ø14".into(), diameter: 14.0, max_depth: 120.0, ..tools[4].clone() });
+        tools.push(LTool { id: 21, name: "Bohrer Ø6".into(), diameter: 6.0, max_depth: 120.0, ..tools[4].clone() });
+        for kurz in [false, true] {
+            let mut p = LProject { base: prof.clone(), tools: tools.clone(), ..Default::default() };
+            p.mat = default_materials().iter().find(|m| m.name == p.material).cloned().unwrap_or_default();
+            let d = (p.base.bbox().max.y).ceil() * 2.0 + 2.0;
+            let e = match planen(&p, &Wunsch { d, bohrung: 0.0, laenge: if kurz { p.length() + 2.0 } else { 0.0 }, aufmass: 1.0 }) {
+                Ok(e) => e,
+                Err(x) => panic!("{datei}: {x}"),
+            };
+            for v in 0..9 {
+                let mut q = e.p.clone();
+                for o in q.ops.iter_mut() {
+                    o.rough_dir = [RoughDir::Laengs, RoughDir::Plan, RoughDir::Kontur][v % 3];
+                    o.stech_strategy = [StechStrategy::Ueberlappend, StechStrategy::Stege, StechStrategy::Stechdrehen][v / 3];
+                    o.fin_strategy = [FinStrategy::Konturparallel, FinStrategy::Achsparallel, FinStrategy::NurKontur][(v + v / 3) % 3];
+                    o.css = v % 2 == 0 && matches!(o.kind, LOpKind::SchlichtenAussen | LOpKind::Plandrehen);
+                }
+                for setup in [1u8, 2] {
+                    let was = format!("{} {} Variante {v} Aufspannung {setup}", datei.rsplit('/').next().unwrap(), if kurz { "abgelängt" } else { "Stange" });
+                    let prog = generate(&q, setup);
+                    assert!(prog.errors.is_empty(), "{was}: {:?}", prog.errors);
+                    assert!(prog.moves.iter().all(|m| match m { LMv::Feed(q, ..) | LMv::Rapid(q) => q.x.is_finite() && q.y.is_finite(), _ => true }), "{was}: ungültige Zahl");
+                    gouge_points(&q, setup);
+                    let c = rapid_collisions(&q, setup);
+                    if !c.is_empty() {
+                        schlecht.push(format!("{was}: {} Eilgänge im Material, {:?}", c.len(), c[0]));
+                    }
+                    assert!(!write_gcode(&prog, "t").contains("NaN"));
+                    n += 1;
+                }
+            }
+        }
+    }
+    println!("{n} Drehprogramme geprüft");
+    assert!(schlecht.is_empty(), "{}", schlecht.join("\n"));
+}
+
+#[test]
+fn edge_index_equals_full_search() {
+    use crate::lathe::{env_at, Rand};
+    let mut l: Vec<P> = (0..400).map(|i| P::new(-(i as f64) * 0.37, 20.0 + 6.0 * (i as f64 * 0.31).sin())).collect();
+    l.extend([P::new(-147.63, 0.0), P::new(0.0, 0.0)]);
+    let region = vec![l.clone(), vec![P::new(-10.0, 3.0), P::new(-10.0, 5.0), P::new(-20.0, 5.0)]];
+    let rand = Rand::new(&region);
+    let zs = (0..20_000).map(|i| 2.0 - i as f64 * 0.0076).chain(l.iter().flat_map(|q| [q.x, q.x + 1e-6, q.x - 1e-6]));
+    for z in zs {
+        for outer in [true, false] {
+            assert_eq!(rand.at(z, outer), env_at(&region, z, outer), "z {z}");
+        }
+    }
+    assert_eq!(Rand::new(&[]).at(0.0, true), None);
 }

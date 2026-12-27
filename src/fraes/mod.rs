@@ -23,6 +23,9 @@ pub mod schrift;
 pub mod sender;
 pub mod gewicht;
 pub mod stand;
+pub mod bild;
+#[cfg(not(test))]
+pub mod bildfenster;
 pub mod umzeichnen;
 pub mod svg;
 pub mod thread;

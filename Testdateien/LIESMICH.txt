@@ -125,3 +125,9 @@ test_dreh_gewinde_innen.step
     Innengewinde M24 x 3 mit echten Gewindegängen.
 test_dreh_bauchige_bohrung.step
     Drehteil mit bauchiger Bohrung.
+
+Neu (27.12.2026) – Bild nachzeichnen
+------------------------------------
+Bilder/
+    zwölf Bilder für den Fräsbereich: saubere, verpixelte, offene, farbige und
+    schlecht fotografierte Zeichnungen. Näheres in Bilder/LIESMICH.txt.

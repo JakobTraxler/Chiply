@@ -555,6 +555,18 @@ fn offset_try(loops: &[Vec<P>], d: f64, tol: f64) -> (Vec<Vec<P>>, f64) {
         }
     }
 
+    let index = EdgeIndex::new(&loops, ad.max(0.5));
+    let eps = 1e-7 * ad.max(1.0);
+    // Stücke, die ganz zu nah an der Kontur liegen, fallen in Schritt 3 ohnehin weg. Bei großem Abstand ist
+    // das fast alles, und die Suche nach Schnittpunkten wächst mit dem Quadrat.
+    if raw.len() > 2000 {
+        let mut hint = usize::MAX;
+        raw.retain(|s| {
+            let r = ad - eps - s.a.dist(s.b) * 0.5 - 2.0 * tol;
+            r <= 0.0 || index.clear_hint(s.a.lerp(s.b, 0.5), r, &mut hint)
+        });
+    }
+
     // 2) Alle Schnittpunkte bestimmen (Sweep über x)
     let nraw = raw.len();
     let mut order: Vec<usize> = (0..nraw).collect();
@@ -588,8 +600,6 @@ fn offset_try(loops: &[Vec<P>], d: f64, tol: f64) -> (Vec<Vec<P>>, f64) {
     }
 
     // 3) Teilstücke bilden und prüfen
-    let index = EdgeIndex::new(&loops, ad.max(0.5));
-    let eps = 1e-7 * ad.max(1.0);
     let mut kept: Vec<(P, P)> = Vec::new();
     let mut hint = usize::MAX;
     for i in 0..nraw {

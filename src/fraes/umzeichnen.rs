@@ -19,8 +19,8 @@ fn tangente(s: &crate::profile::PSeg, ende: bool) -> P {
     }
 }
 
-/// `basis` = vorhandene Skizze, zu der die Konturen dazukommen
-pub fn skizze(p: &Project, welche: &[usize], basis: Option<Sketch>) -> Sketch {
+/// `basis` = vorhandene Skizze, zu der die Konturen dazukommen; `tol` = erlaubte Abweichung in mm
+pub fn skizze(p: &Project, welche: &[usize], basis: Option<Sketch>, tol: f64) -> Sketch {
     let mut sk = basis.unwrap_or_default();
     sk.frei = true;
     let punkt = |sk: &mut Sketch, q: P, corner: Corner| {
@@ -34,7 +34,7 @@ pub fn skizze(p: &Project, welche: &[usize], basis: Option<Sketch>) -> Sketch {
             continue;
         }
         let pts: Vec<P> = c.pts.iter().map(|q| P::new(q.x, q.y)).collect();
-        let segs = crate::bogen::zerlegen(&pts, c.closed, 0.005);
+        let segs = if tol > 0.02 { crate::bogen::grob(&pts, c.closed, tol) } else { crate::bogen::zerlegen(&pts, c.closed, tol) };
         let n = segs.len();
         if n == 0 {
             continue;

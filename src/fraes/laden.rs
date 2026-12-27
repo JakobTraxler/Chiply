@@ -22,6 +22,10 @@ fn endung(p: &std::path::Path) -> String {
     p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default()
 }
 
+fn ist_bild(p: &std::path::Path) -> bool {
+    crate::uikit::BILDER.contains(&endung(p).as_str())
+}
+
 impl App {
     /// Dateien aus dem Dialog oder hineingezogen
     pub(super) fn laden(&mut self, mut dateien: Vec<PathBuf>, dazu: Option<bool>) {
@@ -32,7 +36,7 @@ impl App {
             dateien.retain(|p| endung(p) != "fcam");
             return if dateien.is_empty() { () } else { self.laden(dateien, Some(true)) };
         }
-        let (zeichnungen, andere): (Vec<_>, Vec<_>) = dateien.into_iter().partition(|p| matches!(endung(p).as_str(), "dxf" | "svg" | "step" | "stp" | "stl"));
+        let (zeichnungen, andere): (Vec<_>, Vec<_>) = dateien.into_iter().partition(|p| matches!(endung(p).as_str(), "dxf" | "svg" | "step" | "stp" | "stl" | "heic") || ist_bild(p));
         for p in andere {
             self.open_path(p);
         }
@@ -65,6 +69,14 @@ impl App {
                 return;
             }
             self.last_dir = p.parent().map(|p| p.to_path_buf());
+            if ist_bild(&p) {
+                self.bild = Some(Box::new(super::super::bildfenster::Bild::neu(p, self.lade.dazu, self.lade.offen.len())));
+                return;
+            }
+            if endung(&p) == "heic" {
+                self.lade.fehler.push(format!("{}: HEIC-Fotos kann Chiply nicht lesen. Bitte am iPad oder iPhone als JPG oder PNG exportieren.", p.file_name().unwrap_or_default().to_string_lossy()));
+                continue;
+            }
             match std::fs::read(&p).map_err(|e| e.to_string()).and_then(|b| {
                 let text = String::from_utf8_lossy(&b).to_string();
                 if endung(&p) == "svg" { crate::fraes::svg::parse_svg(&text, 0.004) } else { dxf::parse_dxf(&text, 0.002).map(|r| (r, Vec::new())) }

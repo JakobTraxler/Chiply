@@ -101,7 +101,7 @@ impl Shell {
                 mill_open = false;
             }
         }
-        let arg_fcam = mill_open || std::env::args().nth(1).map_or(false, |a| a.to_lowercase().ends_with(".fcam") || a.to_lowercase().ends_with(".svg") || a.to_lowercase().ends_with(".stl"));
+        let arg_fcam = mill_open || std::env::args().nth(1).map_or(false, |a| crate::uikit::nur_fraesen(&a) || a.to_lowercase().ends_with(".stl"));
         let page = match std::env::var("SPANCAM_SEITE").or_else(|_| std::env::var("SPANCAM_WS")).unwrap_or_default().as_str() {
             "fraesen" => Page::Fraesen,
             "skizze" => Page::Skizze,
