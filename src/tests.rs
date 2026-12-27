@@ -206,8 +206,7 @@ fn user_part() -> LProject {
     let mut sk = Sketch {
         pts: vec![pt(0.0, 0.0), pt(-17.0, 27.0), pt(-37.5, 27.0), pt(-37.5, 21.5), pt(-52.0, 11.5), pt(-68.0, 11.5), pt(-68.0, 18.75), pt(-99.0, 18.75), pt(-99.0, 0.0)],
         edges: (0..8).map(|i| SkEdge { a: i, b: i + 1, radius: 0.0 }).collect(),
-        cons: vec![],
-    };
+        cons: vec![], frei: false };
     sk.edges[0].radius = 29.9;
     sk.edges[3].radius = -15.0;
     let prof = sk.to_profile().unwrap();
@@ -282,8 +281,7 @@ fn roughing_region_by_region() {
     let sk = Sketch {
         pts: vec![pt(0.0, 0.0), pt(0.0, 3.0), pt(-3.0, 14.0), pt(-12.0, 18.0), pt(-22.0, 18.0), pt(-27.0, 13.0), pt(-47.0, 13.0), pt(-47.0, 0.0)],
         edges: (0..7).map(|i| SkEdge { a: i, b: i + 1, radius: 0.0 }).collect(),
-        cons: vec![],
-    };
+        cons: vec![], frei: false };
     let prof = sk.to_profile().unwrap();
     let mut p = LProject { base: prof, tools: default_tools(), name: "bund".into(), sketch: Some(sk), ..Default::default() };
     p.stock.diameter = 65.0;
@@ -321,8 +319,7 @@ fn relief_operation() {
     let sk = Sketch {
         pts: vec![pt(0.0, 0.0), pt(0.0, 10.0), pt(-30.0, 10.0), pt(-30.0, 15.0), pt(-50.0, 15.0), pt(-50.0, 0.0)],
         edges: (0..5).map(|i| SkEdge { a: i, b: i + 1, radius: 0.0 }).collect(),
-        cons: vec![],
-    };
+        cons: vec![], frei: false };
     for (name, tool) in [("dreh", 2u32), ("stech", 3)] {
         let prof = sk.to_profile().unwrap();
         let mut p = LProject { base: prof, tools: default_tools(), name: "freistich".into(), sketch: Some(sk.clone()), ..Default::default() };
@@ -374,8 +371,7 @@ fn sketch_relations_and_tool_outline() {
     let mut sk = Sketch {
         pts: vec![pt(0.0, 0.0), pt(4.0, 1.0), pt(5.0, 7.0), pt(-1.0, 6.0)],
         edges: vec![SkEdge { a: 0, b: 1, radius: 0.0 }, SkEdge { a: 1, b: 2, radius: 0.0 }, SkEdge { a: 2, b: 3, radius: 0.0 }, SkEdge { a: 3, b: 0, radius: 0.0 }],
-        cons: vec![Con::Axis(0), Con::ZPos(0, 0.0), Con::Perp(0, 1), Con::Par(1, 3), Con::Equal(0, 2)],
-    };
+        cons: vec![Con::Axis(0), Con::ZPos(0, 0.0), Con::Perp(0, 1), Con::Par(1, 3), Con::Equal(0, 2)], frei: false };
     let err = sk.solve(None);
     assert!(err < 1e-6, "Restfehler {}", err);
     let d = |e: usize| {
@@ -402,8 +398,7 @@ fn offsets_pauses_edges_taper() {
     let sk = Sketch {
         pts: vec![pt(0.0, 0.0), pt(0.0, 10.0), pt(-30.0, 10.0), pt(-30.0, 15.0), pt(-50.0, 15.0), pt(-50.0, 0.0)],
         edges: (0..5).map(|i| SkEdge { a: i, b: i + 1, radius: 0.0 }).collect(),
-        cons: vec![],
-    };
+        cons: vec![], frei: false };
     let prof = sk.to_profile().unwrap();
     let mut p = LProject { base: prof, tools: default_tools(), name: "korr".into(), sketch: Some(sk), ..Default::default() };
     p.stock.diameter = 32.0;
@@ -502,8 +497,7 @@ fn manual_groove_and_partoff() {
     let sk = Sketch {
         pts: vec![pt(0.0, 0.0), pt(0.0, 10.0), pt(-30.0, 10.0), pt(-30.0, 15.0), pt(-50.0, 15.0), pt(-50.0, 0.0)],
         edges: (0..5).map(|i| SkEdge { a: i, b: i + 1, radius: 0.0 }).collect(),
-        cons: vec![],
-    };
+        cons: vec![], frei: false };
     let prof = sk.to_profile().unwrap();
     let mut p = LProject { base: prof, tools: default_tools(), name: "einstich".into(), sketch: Some(sk), ..Default::default() };
     p.stock.diameter = 32.0;
@@ -576,8 +570,7 @@ fn blind_bore_inner_turning() {
     let sk = Sketch {
         pts: vec![pt(-40.0, 0.0), pt(-40.0, 12.5), pt(0.0, 12.5), pt(0.0, 25.0), pt(-60.0, 25.0), pt(-60.0, 0.0)],
         edges: (0..5).map(|i| SkEdge { a: i, b: i + 1, radius: 0.0 }).collect(),
-        cons: vec![],
-    };
+        cons: vec![], frei: false };
     let prof = sk.to_profile().unwrap();
     let mut tools = default_tools();
     tools[4].diameter = 16.0;
@@ -635,8 +628,7 @@ fn thick_stock_short_retracts() {
     let sk = Sketch {
         pts: vec![pt(0.0, 0.0), pt(0.0, 15.0), pt(-60.0, 15.0), pt(-60.0, 40.0), pt(-80.0, 40.0), pt(-80.0, 15.0), pt(-120.0, 15.0), pt(-120.0, 50.0), pt(-150.0, 50.0), pt(-150.0, 0.0)],
         edges: (0..9).map(|i| SkEdge { a: i, b: i + 1, radius: 0.0 }).collect(),
-        cons: vec![],
-    };
+        cons: vec![], frei: false };
     let prof = sk.to_profile().unwrap();
     let mut tools = default_tools();
     tools[0].doc = 3.0;
@@ -765,8 +757,7 @@ fn drill_depth_tapered_bore() {
     let sk = Sketch {
         pts: vec![pt(-26.0, 0.0), pt(-26.0, 3.5), pt(-15.0, 9.0), pt(0.0, 9.0), pt(0.0, 20.0), pt(-60.0, 20.0), pt(-60.0, 0.0)],
         edges: (0..6).map(|i| SkEdge { a: i, b: i + 1, radius: 0.0 }).collect(),
-        cons: vec![],
-    };
+        cons: vec![], frei: false };
     let mut p = LProject { base: sk.to_profile().unwrap(), tools: default_tools(), name: "kegel".into(), sketch: Some(sk), ..Default::default() };
     p.stock.diameter = 40.0;
     p.split = 60.0;
@@ -825,7 +816,7 @@ pub fn complex_lathe_part() -> LProject {
         pt(-75.0, 0.0),
     ];
     let n = pts.len();
-    let sk = Sketch { pts, edges: (0..n - 1).map(|i| SkEdge { a: i, b: i + 1, radius: 0.0 }).collect(), cons: vec![] };
+    let sk = Sketch { pts, edges: (0..n - 1).map(|i| SkEdge { a: i, b: i + 1, radius: 0.0 }).collect(), cons: vec![], frei: false };
     let prof = sk.to_profile().unwrap();
     let mut tools = default_tools();
     // Bohrstange (Gesamtbreite 11) braucht mind. Ø11,5 – deshalb mit Ø12 vorbohren
@@ -953,8 +944,7 @@ fn mill_sketch_loops() {
             SkEdge { a: 3, b: 0, radius: 0.0 },
             SkEdge { a: 4, b: 5, radius: 0.0 },
         ],
-        cons: vec![Con::H(0), Con::V(1), Con::Circle(6, 20.0)],
-    };
+        cons: vec![Con::H(0), Con::V(1), Con::Circle(6, 20.0)], frei: false };
     sk.cleanup();
     assert_eq!(sk.pts.len(), 7, "Kreismittelpunkt darf nicht weggeräumt werden");
     let loops = sk.mill_loops(0.01);
@@ -990,7 +980,7 @@ fn sk_from(pts: Vec<SkPt>, arcs: &[(usize, f64)], closed: bool) -> Sketch {
     let n = pts.len();
     let m = if closed { n } else { n - 1 };
     let edges = (0..m).map(|i| SkEdge { a: i, b: (i + 1) % n, radius: arcs.iter().find(|a| a.0 == i).map_or(0.0, |a| a.1) }).collect();
-    Sketch { pts, edges, cons: vec![] }
+    Sketch { pts, edges, cons: vec![], frei: false }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1298,8 +1288,7 @@ fn sketch_new_dimensions() {
     let mut sk = Sketch {
         pts: vec![pt(0.0, 0.0), pt(40.0, 0.0), pt(10.0, 30.0), pt(60.0, 20.0)],
         edges: vec![SkEdge { a: 0, b: 1, radius: 0.0 }, SkEdge { a: 1, b: 2, radius: 0.0 }, SkEdge { a: 2, b: 0, radius: 0.0 }],
-        cons: vec![Con::ZPos(0, 0.0), Con::Dia(0, 0.0), Con::H(0), Con::Len(0, 40.0)],
-    };
+        cons: vec![Con::ZPos(0, 0.0), Con::Dia(0, 0.0), Con::H(0), Con::Len(0, 40.0)], frei: false };
     sk.cons.push(Con::DistR(2, 0, 25.0));
     sk.cons.push(Con::Ang2(0, 2, -120.0));
     sk.cons.push(Con::PtLine(3, 0, 12.0));
@@ -2187,4 +2176,71 @@ fn lathe_volume_of_a_tube() {
     let l = vec![P::new(0.0, 10.0), P::new(0.0, 20.0), P::new(-50.0, 20.0), P::new(-50.0, 10.0)];
     let soll = std::f64::consts::PI * (400.0 - 100.0) * 50.0;
     assert!((crate::lathe::umlauf_volumen(&[l]) - soll).abs() < 1e-6 * soll);
+}
+
+/// Modellierte Gewinde: Maße, Drehrichtung und das glatte Profil danach
+#[test]
+fn modelled_threads_are_recognised() {
+    // Datei, Norm, innen, Steigung, links, Volumen des glatten Körpers
+    let wel = std::f64::consts::PI * (100.0 * 38.5 + (100.0 + 85.0 + 72.25) * 0.5 + 225.0 * 12.0);
+    let mut da = 0;
+    for (f, norm, innen, p, vol) in [
+        ("test_dreh_gewinde_rillen.step", "M20", false, 2.5, wel),
+        ("test_dreh_gewinde_wendel.step", "M20", false, 2.5, wel),
+        ("test_dreh_gewinde_innen.step", "M24", true, 3.0, std::f64::consts::PI * (400.0 - 10.3761 * 10.3761) * 40.0),
+    ] {
+        let t = std::fs::read_to_string(format!("Testdateien/{f}")).unwrap();
+        let r = crate::step::import_step(&t).unwrap();
+        assert_eq!(r.gewinde.len(), 1, "{f}: {:?}", r.gewinde);
+        let g = &r.gewinde[0];
+        assert_eq!((g.norm().as_deref(), g.innen, g.steigung, g.winkel, g.gaenge, g.links), (Some(norm), innen, p, 60.0, 1, false), "{f}: {g:?}");
+        let q = crate::gewinde::glaetten(&r.profile, g).unwrap();
+        let v = crate::lathe::umlauf_volumen(&q.loops);
+        assert!((v / vol - 1.0).abs() < 1e-4, "{f}: {v} statt {vol}");
+        assert!(crate::gewinde::finden(&q).is_empty());
+        da += 1;
+    }
+    assert_eq!(da, 3);
+}
+
+/// Rillen, die kein Gewinde sind, bleiben Rillen
+#[test]
+fn grooves_are_not_threads() {
+    let teil = |flanke: f64, tiefe: f64, st: f64| {
+        let mut v = vec![P::new(0.0, 0.0), P::new(0.0, 30.0)];
+        for i in 0..6 {
+            let z = 5.0 + i as f64 * st;
+            v.extend([P::new(z, 30.0), P::new(z + flanke, 30.0 - tiefe), P::new(z + flanke + 1.0, 30.0 - tiefe), P::new(z + 2.0 * flanke + 1.0, 30.0)]);
+        }
+        v.extend([P::new(80.0, 30.0), P::new(80.0, 0.0)]);
+        crate::profile::Profile::from_segments(v.windows(2).map(|w| crate::profile::PSeg::line(w[0], w[1])).collect())
+    };
+    // gerade Einstiche, Keilriemenscheibe 38°, ganz flache Rillen
+    assert!(crate::gewinde::finden(&teil(0.0, 3.0, 5.0)).is_empty());
+    assert!(crate::gewinde::finden(&teil(4.0 * 19f64.to_radians().tan(), 4.0, 5.0)).is_empty());
+    assert!(crate::gewinde::finden(&teil(0.6, 0.5, 5.0)).is_empty());
+    // Gegenprobe: 60°
+    assert_eq!(crate::gewinde::finden(&teil(2.0 * 30f64.to_radians().tan(), 2.0, 4.0)).len(), 1);
+}
+
+/// Große Skizzen werden in Gruppen gelöst: gleiches Ergebnis wie im Ganzen, unbeteiligte Punkte bleiben liegen
+#[test]
+fn sketch_groups_solve_alone() {
+    let mut sk = Sketch { frei: true, ..Default::default() };
+    for k in 0..40 {
+        let (x, y, n) = (k as f64 * 30.0 - 200.0, -50.0, sk.pts.len());
+        for (a, b) in [(0.0, 0.0), (20.0, 0.0), (20.0, 10.0), (0.0, 10.0)] {
+            sk.pts.push(SkPt { z: x + a, r: y + b, corner: crate::profile::Corner::None });
+        }
+        for i in 0..4 {
+            sk.edges.push(SkEdge { a: n + i, b: n + (i + 1) % 4, radius: 0.0 });
+            sk.cons.push(if i % 2 == 0 { Con::H(n + i) } else { Con::V(n + i) });
+        }
+    }
+    let vorher = sk.clone();
+    sk.cons.push(Con::Len(8, 25.0));
+    assert!(sk.solve(None) < 1e-6);
+    let e = sk.edges[8];
+    assert!((sk.pts[e.a].p().dist(sk.pts[e.b].p()) - 25.0).abs() < 1e-6 && sk.pts[8].r < 0.0);
+    assert!((0..sk.pts.len()).filter(|i| !(8..12).contains(i)).all(|i| sk.pts[i] == vorher.pts[i]));
 }

@@ -9,7 +9,9 @@ mod bedienung;
 mod drehauto;
 mod dxf;
 mod fraes;
+mod bogen;
 mod geom;
+mod gewinde;
 mod gl3d;
 #[cfg(not(test))]
 mod icons;

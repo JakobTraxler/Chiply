@@ -273,6 +273,7 @@ impl App {
                     ui.spacing_mut().item_spacing.y = 5.0;
                     for (ic, name, id, tip) in [
                         (Icon::Sketch, "Skizze", "sketch", "Frästeil selbst zeichnen oder die vorhandene Skizze bearbeiten"),
+                        (Icon::Pen, "Umzeichnen", "umzeichnen", "Geladene Konturen (DXF, STEP, SVG) als Skizze öffnen und ändern. Sind Konturen ausgewählt, nur diese, sonst alle. Bearbeitungen bleiben an den Konturen."),
                         (Icon::Circle, "Kreis", "kreis", "Kreis mit Koordinaten einfügen, z. B. für eine Bohrung"),
                         (Icon::Rect, "Rechteck", "rechteck", "Rechteck mit Koordinaten einfügen"),
                         (Icon::Text, "Text", "text", "Text einfügen – mit jeder Schrift des Rechners oder einer einlinigen Gravurschrift"),
@@ -1634,6 +1635,7 @@ impl App {
             "text" => self.new_text(),
             "arrange" => self.mu.arrange = !self.mu.arrange,
             "sketch" => self.sketch_req = true,
+            "umzeichnen" => self.umzeichnen(),
             "kreis" => self.dialog = Some(Dialog::Kreis { x: 0.0, y: 0.0, d: 10.0 }),
             "rechteck" => self.dialog = Some(Dialog::Rechteck { x: 0.0, y: 0.0, w: 50.0, h: 30.0 }),
             "copy" => {

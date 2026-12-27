@@ -193,9 +193,26 @@ pub fn build_contours(raw: Vec<RawPath>, join_tol: f64) -> Vec<Contour> {
                     continue 'outer;
                 }
             }
+            // derselbe Umriss, nur anders aufgeteilt
+            if k.closed && c.closed && k.circle.is_none() {
+                let (bk, bc, ak, ac) = (k.bbox(), c.bbox(), area(&k.pts).abs(), area(&c.pts).abs());
+                if bk.min.dist(bc.min) < 0.02 && bk.max.dist(bc.max) < 0.02 && (ak - ac).abs() < 0.002 * ak && c.pts.iter().step_by((c.pts.len() / 40).max(1)).all(|q| (0..k.pts.len()).any(|i| dist_point_seg(*q, k.pts[i], k.pts[(i + 1) % k.pts.len()]) < 0.02)) {
+                    continue 'outer;
+                }
+            }
         }
         keep.push(c);
     }
+    // hin und denselben Weg zurück (doppelt gezeichneter Umriss): Fläche null, liegt ganz auf einer richtigen Kontur
+    let leer = |c: &Contour| {
+        let b = c.bbox();
+        c.closed && c.circle.is_none() && area(&c.pts).abs() < 0.0005 * (b.max.x - b.min.x) * (b.max.y - b.min.y)
+    };
+    let weg: Vec<bool> = keep.iter().map(|c| {
+        leer(c) && keep.iter().any(|k| k.closed && !leer(k) && k.bbox().min.dist(c.bbox().min) < 1.0 && c.pts.iter().step_by((c.pts.len() / 60).max(1)).all(|q| (0..k.pts.len()).any(|i| dist_point_seg(*q, k.pts[i], k.pts[(i + 1) % k.pts.len()]) < 0.02)))
+    }).collect();
+    let mut w = weg.iter();
+    keep.retain(|_| !w.next().unwrap());
     analyze_nesting(&mut keep);
     keep
 }
@@ -1238,6 +1255,9 @@ pub struct Project {
     /// Fräs-Skizze (zum erneuten Bearbeiten)
     #[serde(default)]
     pub sketch: Option<crate::sketch::Sketch>,
+    /// Konturen, die gerade als Skizze umgezeichnet werden: beim Übernehmen ersetzt die Skizze sie
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub umzeichnen: Vec<usize>,
     /// Werkstück-Nullpunkt (Standard: links vorne, Z0 oben)
     #[serde(default)]
     pub zero: Zero,

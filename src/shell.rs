@@ -405,6 +405,10 @@ impl Shell {
                     if big_card(ui, Icon::Pocket, "Fräs-Skizze", "Konturen für ein Frästeil zeichnen (X/Y)", acc, true).clicked() {
                         self.dreh.begin_mill_sketch(self.fraes.project_sketch());
                     }
+                    let da = self.fraes.hat_geladene();
+                    if big_card(ui, Icon::Pen, "Frästeil umzeichnen", if da { "Geladene Konturen als Skizze ändern" } else { "Noch kein Frästeil geladen" }, acc, da).clicked() {
+                        self.fraes.umzeichnen_start();
+                    }
                     if big_card(ui, Icon::Tools, "Werkzeugform zeichnen", "Eigene Form für ein Drehwerkzeug", acc, true).clicked() {
                         self.dreh.new_tool_by_sketch(None);
                     }
@@ -770,7 +774,7 @@ impl eframe::App for Shell {
         // Fräs-Skizze aus dem Fräsen angefordert
         if self.fraes.sketch_req {
             self.fraes.sketch_req = false;
-            self.dreh.begin_mill_sketch(self.fraes.project_sketch());
+            self.dreh.begin_mill_sketch(self.fraes.skizze_oeffnen());
         }
         if let Some(r) = self.dreh.mill_result.take() {
             if let Some(sk) = r {

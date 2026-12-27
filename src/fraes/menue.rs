@@ -26,6 +26,7 @@ pub enum Akt {
     Platte(bool),
     Neu(OpKind),
     Dxf,
+    Umzeichnen,
     Anordnen,
     Alles,
     Einpassen,
@@ -140,6 +141,7 @@ impl App {
             }
             let mit = self.project.ops.iter().any(|o| o.contours.iter().any(|c| self.sel.contains(c)));
             e(ui, "Bearbeitungen auf gleiche Teile übertragen", "", Akt::Uebertragen, mit);
+            e(ui, "In der Skizze umzeichnen", "", Akt::Umzeichnen, true);
             e(ui, "Als DXF exportieren …", "", Akt::Dxf, true);
         } else {
             hinw.push(("Alles wählen", Akt::Alles, "Strg+A", !self.project.contours.is_empty()));
@@ -213,6 +215,7 @@ impl App {
                 self.sel_op = None;
                 self.start_kind(k);
             }
+            Akt::Umzeichnen => self.umzeichnen(),
             Akt::Dxf => {
                 let name = if self.project.source_name.is_empty() { "Auswahl".to_string() } else { format!("{}_Auswahl", self.project.source_name) };
                 if let Some(p) = rfd::FileDialog::new().add_filter("DXF", &["dxf"]).set_file_name(format!("{name}.dxf")).save_file() {

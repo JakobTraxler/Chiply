@@ -142,7 +142,7 @@ impl App {
             let p = b.as_ref().map_or(&self.p, |b| &b.p);
             // das Beispielteil vom Programmstart zählt als leer, solange nichts daran gemacht wurde
             let (undo, pfad) = b.as_ref().map_or((&self.undo, &self.proj_path), |b| (&b.undo, &b.proj_path));
-            let beispiel = p.name == "Skizze" && p.ops.is_empty() && undo.is_empty() && pfad.is_none();
+            let beispiel = p.name == "Skizze" && p.ops.is_empty() && (undo.is_empty() || b.is_none() && self.sk_mill) && pfad.is_none();
             BlattInfo { nr: *nr, name: if p.name == "Skizze" { "Drehteil".into() } else { name(p) }, leer: beispiel || p.base.loops.is_empty() && p.sketch.is_none(), aktiv: i == self.blaetter.aktiv }
         }).collect()
     }

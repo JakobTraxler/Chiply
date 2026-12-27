@@ -146,6 +146,9 @@ pub struct Sketch {
     pub pts: Vec<SkPt>,
     pub edges: Vec<SkEdge>,
     pub cons: Vec<Con>,
+    /// Fräs-Skizze: auch unterhalb der Achse (Y < 0) erlaubt
+    #[serde(default)]
+    pub frei: bool,
 }
 
 impl Sketch {
@@ -153,6 +156,7 @@ impl Sketch {
     pub fn example() -> Sketch {
         let pt = |z: f64, r: f64| SkPt { z, r, corner: Corner::None };
         let mut s = Sketch {
+            frei: false,
             pts: vec![pt(0.0, 0.0), pt(0.0, 10.0), pt(-25.0, 10.0), pt(-25.0, 15.0), pt(-45.0, 15.0), pt(-45.0, 0.0)],
             edges: (0..5).map(|i| SkEdge { a: i, b: i + 1, radius: 0.0 }).collect(),
             cons: vec![
@@ -256,9 +260,15 @@ impl Sketch {
 
     fn residuals(&self, x: &[f64], out: &mut Vec<f64>) {
         out.clear();
+        for c in &self.cons {
+            self.residual(c, x, out);
+        }
+    }
+
+    fn residual(&self, c: &Con, x: &[f64], out: &mut Vec<f64>) {
         let pz = |i: usize| x[2 * i];
         let pr = |i: usize| x[2 * i + 1];
-        for c in &self.cons {
+        {
             match *c {
                 Con::H(e) => {
                     let ed = self.edges[e];
@@ -365,6 +375,105 @@ impl Sketch {
     /// Bedingungen erfüllen. `drag`: Punkt, der zur Mausposition gezogen wird.
     /// Rückgabe: größte verbleibende Abweichung.
     pub fn solve(&mut self, drag: Option<(usize, P)>) -> f64 {
+        // große Skizzen (umgezeichnete Teile): nur die Punkte rechnen, die über Beziehungen wirklich zusammenhängen
+        if self.pts.len() > 60 {
+            return self.solve_teile(drag);
+        }
+        self.solve_ganz(drag)
+    }
+
+    fn con_punkte(&self, c: &Con) -> Vec<usize> {
+        let k = |e: usize| [self.edges[e].a, self.edges[e].b];
+        match *c {
+            Con::Axis(a) | Con::Dia(a, _) | Con::ZPos(a, _) | Con::Circle(a, _) => vec![a],
+            Con::DistZ(a, b, _) | Con::DistR(a, b, _) | Con::DistP(a, b, _) => vec![a, b],
+            Con::PtLine(a, e, _) => vec![a, k(e)[0], k(e)[1]],
+            Con::H(e) | Con::V(e) | Con::Len(e, _) | Con::Ang(e, _) => k(e).to_vec(),
+            Con::Perp(a, b) | Con::Par(a, b) | Con::Equal(a, b) | Con::Tan(a, b) | Con::Dist(a, b, _) | Con::Ang2(a, b, _) => vec![k(a)[0], k(a)[1], k(b)[0], k(b)[1]],
+        }
+    }
+
+    fn solve_teile(&mut self, drag: Option<(usize, P)>) -> f64 {
+        let n = self.pts.len();
+        let mut chef: Vec<usize> = (0..n).collect();
+        fn wurzel(c: &mut [usize], mut i: usize) -> usize {
+            while c[i] != i {
+                c[i] = c[c[i]];
+                i = c[i];
+            }
+            i
+        }
+        for c in &self.cons {
+            let p = self.con_punkte(c);
+            for q in &p[1..] {
+                let (a, b) = (wurzel(&mut chef, p[0]), wurzel(&mut chef, *q));
+                chef[a] = b;
+            }
+        }
+        // Gruppen mit einer verletzten Beziehung oder dem gezogenen Punkt
+        let x: Vec<f64> = self.pts.iter().flat_map(|p| [p.z, p.r]).collect();
+        let mut dran = std::collections::BTreeMap::<usize, Vec<usize>>::new();
+        let mut r = Vec::new();
+        for (ci, c) in self.cons.iter().enumerate() {
+            self.residual(c, &x, &mut r);
+            if r.iter().any(|v| v.abs() >= 1e-10) {
+                dran.entry(wurzel(&mut chef, self.con_punkte(&self.cons[ci])[0])).or_default();
+            }
+            r.clear();
+        }
+        if let Some((p, _)) = drag {
+            dran.entry(wurzel(&mut chef, p)).or_default();
+        }
+        for (i, c) in self.cons.iter().enumerate() {
+            let w = wurzel(&mut chef, self.con_punkte(c)[0]);
+            if let Some(v) = dran.get_mut(&w) {
+                v.push(i);
+            }
+        }
+        let mut err = 0.0f64;
+        for (w, cons) in dran {
+            let pts: Vec<usize> = (0..n).filter(|&i| wurzel(&mut chef, i) == w).collect();
+            let pnr: std::collections::HashMap<usize, usize> = pts.iter().enumerate().map(|(k, i)| (*i, k)).collect();
+            let mut t = Sketch { pts: pts.iter().map(|&i| self.pts[i].clone()).collect(), frei: self.frei, ..Default::default() };
+            let mut enr: std::collections::HashMap<usize, usize> = Default::default();
+            for ci in cons {
+                let mut c = self.cons[ci].clone();
+                {
+                    let mut e = |i: &mut usize| {
+                        *i = *enr.entry(*i).or_insert_with(|| {
+                            let k = self.edges[*i];
+                            t.edges.push(SkEdge { a: pnr[&k.a], b: pnr[&k.b], radius: k.radius });
+                            t.edges.len() - 1
+                        })
+                    };
+                    match &mut c {
+                        Con::H(a) | Con::V(a) | Con::Len(a, _) | Con::Ang(a, _) => e(a),
+                        Con::Perp(a, b) | Con::Par(a, b) | Con::Equal(a, b) | Con::Tan(a, b) | Con::Dist(a, b, _) | Con::Ang2(a, b, _) => {
+                            e(a);
+                            e(b);
+                        }
+                        Con::PtLine(p, a, _) => {
+                            *p = pnr[p];
+                            e(a);
+                        }
+                        Con::Axis(p) | Con::Dia(p, _) | Con::ZPos(p, _) | Con::Circle(p, _) => *p = pnr[p],
+                        Con::DistZ(a, b, _) | Con::DistR(a, b, _) | Con::DistP(a, b, _) => {
+                            *a = pnr[a];
+                            *b = pnr[b];
+                        }
+                    }
+                }
+                t.cons.push(c);
+            }
+            err = err.max(t.solve_ganz(drag.and_then(|(p, q)| pnr.get(&p).map(|k| (*k, q)))));
+            for (k, i) in pts.iter().enumerate() {
+                self.pts[*i] = t.pts[k].clone();
+            }
+        }
+        err
+    }
+
+    fn solve_ganz(&mut self, drag: Option<(usize, P)>) -> f64 {
         let n = self.pts.len() * 2;
         if n == 0 {
             return 0.0;
@@ -382,7 +491,7 @@ impl Sketch {
         }
         for (i, p) in self.pts.iter_mut().enumerate() {
             p.z = x[2 * i];
-            p.r = x[2 * i + 1].max(0.0);
+            p.r = if self.frei { x[2 * i + 1] } else { x[2 * i + 1].max(0.0) };
         }
         self.residuals(&x, &mut r);
         r.iter().map(|v| v.abs()).fold(0.0, f64::max)
@@ -450,15 +559,23 @@ impl Sketch {
 
     /// In ein geschlossenes Profil umwandeln (mit Fasen/Rundungen an Ecken)
     /// Ecken (Fase/Rundung) zwischen zwei Linien: gekürzte Linienenden und je Punkt das Eckstück
-    fn corner_cuts(&self) -> (Vec<(P, P)>, Vec<Option<PSeg>>) {
+    /// gekürzte Enden jeder Kante und das Stück an jeder Ecke (Rundung oder Fase)
+    pub fn corner_cuts(&self) -> (Vec<(P, P)>, Vec<Option<PSeg>>) {
         // Endpunkte jeder Linie (werden durch Ecken gekürzt)
         let mut ends: Vec<(P, P)> = self.edges.iter().map(|e| (self.pts[e.a].p(), self.pts[e.b].p())).collect();
         let mut extra: Vec<Option<PSeg>> = vec![None; self.pts.len()];
+        let mut an: Vec<Vec<usize>> = vec![Vec::new(); self.pts.len()];
+        for (i, e) in self.edges.iter().enumerate() {
+            an[e.a].push(i);
+            if e.b != e.a {
+                an[e.b].push(i);
+            }
+        }
         for (pi, pt) in self.pts.iter().enumerate() {
             if pt.corner == Corner::None {
                 continue;
             }
-            let inc: Vec<usize> = (0..self.edges.len()).filter(|&i| self.edges[i].a == pi || self.edges[i].b == pi).collect();
+            let inc = &an[pi];
             if inc.len() != 2 || inc.iter().any(|&e| self.edges[e].radius != 0.0) {
                 continue;
             }
@@ -642,18 +759,23 @@ impl Sketch {
             }
             q
         };
+        let mut an: Vec<Vec<usize>> = vec![Vec::new(); self.pts.len()];
+        for (i, e) in self.edges.iter().enumerate() {
+            an[e.a].push(i);
+            an[e.b].push(i);
+        }
         loop {
             // Start bevorzugt an einem offenen Ende, sonst an einer beliebigen freien Kante
             let free: Vec<usize> = (0..self.edges.len()).filter(|&i| !used[i]).collect();
             if free.is_empty() {
                 break;
             }
-            let deg = |p: usize| self.edges.iter().enumerate().filter(|(i, e)| !used[*i] && (e.a == p || e.b == p)).count();
+            let deg = |p: usize| an[p].iter().filter(|i| !used[**i]).count();
             let start = free.iter().flat_map(|&i| [self.edges[i].a, self.edges[i].b]).find(|&p| deg(p) == 1).unwrap_or(self.edges[free[0]].a);
             let mut cur = start;
             let mut pts: Vec<P> = Vec::new();
             loop {
-                let Some((ei, rev)) = self.edges.iter().enumerate().find_map(|(i, e)| {
+                let Some((ei, rev)) = an[cur].iter().map(|&i| (i, &self.edges[i])).find_map(|(i, e)| {
                     if used[i] {
                         None
                     } else if e.a == cur {

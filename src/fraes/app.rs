@@ -298,6 +298,7 @@ pub struct App {
     dirty_check: bool,
     /// Wunsch an das Hauptprogramm: Fräs-Skizze öffnen
     pub sketch_req: bool,
+    umz_skizze: Option<crate::sketch::Sketch>,
     /// Hilfe › Nach Updates suchen
     pub update_req: bool,
     /// schwebende Felder (Aufbau wie beim Drehen)
@@ -437,6 +438,7 @@ impl App {
             dirty_check: true,
             mu: Default::default(),
             sketch_req: false,
+            umz_skizze: None,
             update_req: false,
         };
         // im gemeinsamen Programm: nur Fräs-Projekte hier öffnen
@@ -2284,13 +2286,56 @@ impl App {
 
     /// Skizze aus dem Skizzen-Editor übernehmen: ihre Konturen ersetzen die bisherigen Skizzen-Konturen,
     /// Bearbeitungen behalten ihre Konturen (gleiche Lage und Größe werden wiedererkannt)
-    pub fn project_sketch(&self) -> Option<crate::sketch::Sketch> {
+    pub fn project_sketch(&mut self) -> Option<crate::sketch::Sketch> {
+        self.project.umzeichnen.clear();
         self.project.sketch.clone()
+    }
+
+    /// Geladene Konturen als Skizze öffnen: die ausgewählten, sonst alle
+    pub(super) fn umzeichnen(&mut self) {
+        let geladen = |i: &usize| self.project.contours.get(*i).map_or(false, |c| !c.from_sketch);
+        let mut v: Vec<usize> = self.sel.iter().copied().filter(geladen).collect();
+        if v.is_empty() {
+            v = (0..self.project.contours.len()).filter(geladen).collect();
+        }
+        if v.is_empty() {
+            self.sketch_req = true;
+            return;
+        }
+        let sk = super::umzeichnen::skizze(&self.project, &v, self.project.sketch.clone());
+        if sk.edges.len() > super::umzeichnen::GRENZE {
+            self.status = format!("Das sind {} Linien und Bögen, zu viele für eine Skizze. Wähle zuerst nur die Konturen aus, die du ändern willst.", sk.edges.len());
+            return;
+        }
+        self.project.umzeichnen = v;
+        self.umz_skizze = Some(sk);
+        self.sketch_req = true;
+    }
+
+    /// Skizze, die der Skizzen-Reiter öffnen soll
+    pub fn skizze_oeffnen(&mut self) -> Option<crate::sketch::Sketch> {
+        match self.umz_skizze.take() {
+            Some(sk) => Some(sk),
+            None => self.project_sketch(),
+        }
+    }
+
+    pub fn hat_geladene(&self) -> bool {
+        self.project.contours.iter().any(|c| !c.from_sketch)
+    }
+
+    pub fn umzeichnen_start(&mut self) {
+        self.umzeichnen();
     }
 
     pub fn apply_sketch(&mut self, sk: crate::sketch::Sketch) {
         let new_cs = crate::fraes::model::contours_from_sketch(&sk);
-        let old = std::mem::take(&mut self.project.contours);
+        let mut old = std::mem::take(&mut self.project.contours);
+        for i in std::mem::take(&mut self.project.umzeichnen) {
+            if let Some(c) = old.get_mut(i) {
+                c.from_sketch = true;
+            }
+        }
         let mut map: Vec<Option<usize>> = vec![None; old.len()];
         let mut cs: Vec<Contour> = Vec::new();
         for (i, c) in old.iter().enumerate() {
@@ -2307,6 +2352,30 @@ impl App {
         };
         for (i, c) in old.iter().enumerate().filter(|(_, c)| c.from_sketch) {
             map[i] = (first_new..cs.len()).find(|&j| same(c, &cs[j]));
+        }
+        // geänderte Konturen: die Bearbeitungen gehen zu der neuen Kontur mit, die am besten auf der alten liegt
+        let deckung = |a: &Contour, b: &Contour| {
+            let (a, b, ca, cb) = (a.bbox(), b.bbox(), a.closed, b.closed);
+            let l = |lo: f64, hi: f64| (hi - lo).max(0.01);
+            let fl = |b: &BBox| l(b.min.x, b.max.x) * l(b.min.y, b.max.y);
+            let s = l(a.min.x.max(b.min.x), a.max.x.min(b.max.x)) * l(a.min.y.max(b.min.y), a.max.y.min(b.max.y));
+            if ca == cb { s / (fl(&a) + fl(&b) - s) } else { 0.0 }
+        };
+        let mut frei: Vec<usize> = (first_new..cs.len()).filter(|j| !map.contains(&Some(*j))).collect();
+        let mut paare: Vec<(f64, usize, usize)> = old.iter().enumerate().filter(|(i, c)| c.from_sketch && map[*i].is_none()).flat_map(|(i, c)| frei.iter().map(move |&j| (i, j, c)).collect::<Vec<_>>()).map(|(i, j, c)| (deckung(c, &cs[j]), i, j)).filter(|x| x.0 > 0.4).collect();
+        paare.sort_by(|a, b| b.0.total_cmp(&a.0));
+        for (_, i, j) in paare {
+            if map[i].is_none() && frei.contains(&j) {
+                map[i] = Some(j);
+                frei.retain(|x| *x != j);
+            }
+        }
+        // 3D-Fläche und Gruppe bleiben an der Kontur
+        for (i, c) in old.iter().enumerate().filter(|(_, c)| c.from_sketch) {
+            if let Some(j) = map[i] {
+                cs[j].relief = c.relief.clone();
+                cs[j].group = c.group;
+            }
         }
         analyze_nesting(&mut cs);
         for op in self.project.ops.iter_mut() {

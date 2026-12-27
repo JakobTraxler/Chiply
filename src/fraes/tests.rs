@@ -3118,3 +3118,45 @@ fn weights_add_up() {
     assert!((v.teil + v.spaene + v.rest - v.roh).abs() < 1.0);
     assert_eq!((gewicht::text(1e6, 2.7), gewicht::text(1e5, 2.7), gewicht::text(1000.0, 0.5)), ("2,70 kg".into(), "270 g".into(), "0,5 g".into()));
 }
+
+/// Geladene Konturen als Skizze: gleiche Form zurück, Rundungen als Rundung, Kreise als Kreis
+#[test]
+fn loaded_contours_become_a_sketch() {
+    use crate::profile::Corner;
+    let k = |pts: Vec<P>| Contour { pts, closed: true, circle: None, depth: 0, parent: None, from_sketch: false, group: 0, relief: None };
+    let bogen = |c: (f64, f64), r: f64, a: f64, b: f64| arc_points(P::new(c.0, c.1), r, a.to_radians(), b.to_radians(), true, 0.005);
+    // Rechteck 60 × 40 mit R5, auch im negativen Bereich; Langloch; Sechskant; Kreis; offene Linie
+    let mut re = Vec::new();
+    for (c, a) in [((25.0, 15.0), 0.0), ((-25.0, 15.0), 90.0), ((-25.0, -15.0), 180.0), ((25.0, -15.0), 270.0)] {
+        re.extend(bogen(c, 5.0, a, a + 90.0));
+    }
+    let mut lang = bogen((10.0, 0.0), 4.0, -90.0, 90.0);
+    lang.extend(bogen((-10.0, 0.0), 4.0, 90.0, 270.0));
+    let sechs: Vec<P> = (0..6).map(|i| (i as f64 * 60f64).to_radians()).map(|t| P::new(100.0 + 9.0 * t.cos(), 9.0 * t.sin())).collect();
+    let kreis = Contour { circle: Some((P::new(60.0, -10.0), 3.25)), ..k(circle_points(P::new(60.0, -10.0), 3.25, 0.005)) };
+    let offen = Contour { closed: false, ..k(vec![P::new(0.0, 50.0), P::new(20.0, 55.0), P::new(40.0, 50.0)]) };
+    let p = Project { contours: vec![k(re), k(lang), k(sechs), kreis, offen], ..Default::default() };
+    let sk = crate::fraes::umzeichnen::skizze(&p, &[0, 1, 2, 3, 4], None);
+    let r5 = sk.pts.iter().filter(|p| matches!(p.corner, Corner::Radius(r) if (r - 5.0).abs() < 1e-9)).count();
+    assert_eq!((r5, sk.edges.iter().filter(|e| e.radius != 0.0).count()), (4, 4), "{:?}", sk.edges);
+    // 4 + (2 + 4) + 6 + 2 Kanten
+    assert_eq!(sk.edges.len(), 18);
+    let neu = contours_from_sketch(&sk);
+    assert_eq!(neu.len(), 5);
+    for a in &p.contours {
+        let n = neu.iter().filter(|b| b.closed == a.closed && b.bbox().min.dist(a.bbox().min) < 0.01 && b.bbox().max.dist(a.bbox().max) < 0.01).collect::<Vec<_>>();
+        assert_eq!(n.len(), 1);
+        if a.closed {
+            assert!((area(&n[0].pts).abs() - area(&a.pts).abs()).abs() < 0.004 * area(&a.pts).abs());
+        }
+    }
+    // breiter ziehen: die Rundungen bleiben rund
+    let mut sk = crate::fraes::umzeichnen::skizze(&p, &[0], None);
+    let e = (0..4).find(|&i| (sk.pts[sk.edges[i].a].r - sk.pts[sk.edges[i].b].r).abs() < 1e-6).unwrap();
+    sk.cons.push(crate::sketch::Con::Len(e, 80.0));
+    assert!(sk.solve(None) < 1e-6);
+    let c = contours_from_sketch(&sk);
+    let (b, a) = (c[0].bbox(), area(&c[0].pts).abs());
+    assert!((b.max.x - b.min.x - 80.0).abs() < 1e-3 && (a - (80.0 * 40.0 - (4.0 - std::f64::consts::PI) * 25.0)).abs() < 0.3, "{a}");
+}
+

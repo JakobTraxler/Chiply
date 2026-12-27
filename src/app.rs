@@ -207,12 +207,16 @@ pub struct App {
     sk_tool_target: Option<usize>,
     /// Skizze für den Fräsbereich (keine Drehachse, X/Y, Kreise und Rechtecke)
     pub sk_mill: bool,
+    /// Frage nach dem Laden: erkannte Gewinde mit Haken
+    gew_frage: Option<Vec<(crate::gewinde::Modelliert, bool)>>,
     /// Ergebnis der Fräs-Skizze für den Fräsbereich: Some(Some) übernommen, Some(None) abgebrochen
     pub mill_result: Option<Option<Sketch>>,
     /// Kreis/Rechteck: erster Klick
     sk_first: Option<P>,
     sk_popup_seq: u64,
     sk_stash: Option<Option<Sketch>>,
+    /// Rückgängig-Schritte des Drehteils, solange eine Fräs-Skizze offen ist (die hat ihre eigenen)
+    sk_undo: Option<(Vec<String>, Vec<String>)>,
     /// Werkzeug vorne (unten) zeichnen
     tool_front: bool,
     /// Rohteil bemaßen
@@ -429,7 +433,9 @@ impl App {
             sk_tool_target: None,
             sk_popup_seq: 0,
             sk_stash: None,
+            sk_undo: None,
             sk_mill: false,
+            gew_frage: None,
             mill_result: None,
             sk_first: None,
             sk_sel: SkSel::Nichts,
@@ -678,6 +684,7 @@ impl App {
                 Ok(text) => match crate::step::import_step(&text) {
                     Ok(r) => {
                         self.set_profile(r.profile, name);
+                        self.gew_frage = (!r.gewinde.is_empty()).then(|| r.gewinde.into_iter().map(|g| (g, true)).collect());
                         self.status = format!(
                             "{} – {}{}",
                             fname,
@@ -692,7 +699,9 @@ impl App {
             "dxf" => match std::fs::read(&path).map(|b| String::from_utf8_lossy(&b).to_string()) {
                 Ok(text) => match crate::profile::profile_from_dxf(&text) {
                     Ok(p) => {
+                        let g = crate::gewinde::finden(&p);
                         self.set_profile(p, name);
+                        self.gew_frage = (!g.is_empty()).then(|| g.into_iter().map(|g| (g, true)).collect());
                         self.status = "DXF-Profil geladen (X der Zeichnung = Drehachse Z, Y = Radius)".into();
                     }
                     Err(e) => self.fail("DXF-Import", e),
@@ -768,6 +777,8 @@ impl App {
     fn set_profile(&mut self, prof: Profile, name: String) {
         self.p.base = prof;
         self.p.sketch = None;
+        self.p.gewinde.clear();
+        self.gew_frage = None;
         self.p.ops.clear();
         self.p.name = name;
         self.p.flipped = false;
@@ -1162,8 +1173,20 @@ impl App {
                 th.name = CUSTOM_THREAD.into();
                 th.major = (d * 100.0).round() / 100.0;
             }
+            // aus dem Modell erkanntes Gewinde auf dieser Fläche: genau dieses
+            let erkannt = self.p.gewinde.iter().find(|g| g.innen == internal && (g.glatt - d).abs() < 0.06 && g.z1 < z1.max(z2) - 0.1 && g.z2 > z1.min(z2) + 0.1).cloned();
+            if let Some(g) = &erkannt {
+                th.name = g.norm().filter(|n| THREADS.iter().any(|t| t.0 == n)).unwrap_or(CUSTOM_THREAD.into());
+                (th.major, th.pitch, th.angle, th.starts, th.right_hand) = (if g.norm().is_some() { g.d.round() } else { g.d }, g.steigung, g.winkel, g.gaenge, !g.links);
+                if g.norm().is_none() {
+                    th.depth = g.tiefe;
+                }
+                (th.z_a, th.z_b) = if m1 > m2 && z1 > z2 || m1 <= m2 && z2 > z1 { (g.z2, g.z1) } else { (g.z1, g.z2) };
+                th.passes = ((g.tiefe / 0.12).ceil() as u32).clamp(3, 30);
+                th.run_in = (2.0 * g.steigung + 2.0).max(4.0);
+            }
             relief_defaults(&mut th, internal);
-            op.name = format!("{} {}", kind.label(), if th.name == CUSTOM_THREAD { "eigen".to_string() } else { guess.0.to_string() });
+            op.name = format!("{} {}", kind.label(), if let Some(g) = &erkannt { g.name() } else if th.name == CUSTOM_THREAD { "eigen".to_string() } else { guess.0.to_string() });
             op.thread = Some(th);
         }
         // Abstechen bleibt der letzte Schritt der Aufspannung
@@ -1224,17 +1247,22 @@ impl App {
             return;
         }
         self.sk_stash = Some(self.p.sketch.take());
-        self.p.sketch = Some(sk.unwrap_or_default());
+        let mut sk = sk.unwrap_or_default();
+        sk.frei = true;
+        let voll = !sk.edges.is_empty() || !sk.cons.is_empty();
+        self.p.sketch = Some(sk);
         self.sk_mill = true;
         self.sk_mode = true;
         self.mode = Mode::Cam;
-        self.sk_tool = SkTool::Linie;
+        self.sk_tool = if voll { SkTool::Auswahl } else { SkTool::Linie };
         self.sk_sel = SkSel::Nichts;
         self.sk_multi.clear();
         self.sk_last = None;
         self.sk_first = None;
         self.sk_popup = None;
         self.view.fitted = false;
+        self.sk_undo = Some((std::mem::take(&mut self.undo), std::mem::take(&mut self.redo)));
+        self.committed = self.snapshot();
         self.status = "Fräs-Skizze: Linien, Bögen, Kreise, Rechtecke zeichnen und bemaßen. Der Nullpunkt ist der Werkstücknullpunkt (X/Y).".into();
     }
 
@@ -1405,6 +1433,10 @@ impl App {
         self.sk_sel = SkSel::Nichts;
         self.sk_multi.clear();
         self.view.fitted = false;
+        if let Some((u, r)) = self.sk_undo.take() {
+            self.undo = u;
+            self.redo = r;
+        }
         self.committed = self.snapshot();
     }
 
@@ -1417,7 +1449,7 @@ impl App {
         }
         let pts: Vec<SkPt> = out.iter().map(|q| SkPt { z: (q.x * 1000.0).round() / 1000.0, r: (q.y * 1000.0).round() / 1000.0, corner: Corner::None }).collect();
         let n = pts.len();
-        let mut sk = Sketch { pts, edges: (0..n).map(|i| SkEdge { a: i, b: (i + 1) % n, radius: 0.0 }).collect(), cons: vec![] };
+        let mut sk = Sketch { pts, edges: (0..n).map(|i| SkEdge { a: i, b: (i + 1) % n, radius: 0.0 }).collect(), cons: vec![], frei: false };
         // Spitze bleibt im Nullpunkt
         let tip = sk.pts.iter().enumerate().min_by(|a, b| a.1.p().len().partial_cmp(&b.1.p().len()).unwrap()).map(|x| x.0).unwrap_or(0);
         if sk.pts[tip].p().len() < 1e-6 {
@@ -2952,6 +2984,7 @@ impl App {
             let mirror: Vec<Pos2> = l.iter().map(|p| v.sc(rect, P::new(p.x, -p.y))).collect();
             painter.add(Shape::closed_line(mirror, Stroke::new(1.0f32, Color32::from_rgb(90, 95, 105))));
         }
+        let (gekuerzt, ecken) = sk.corner_cuts();
         for (i, e) in sk.edges.iter().enumerate() {
             let (a, b) = (sk.pts[e.a].p(), sk.pts[e.b].p());
             let sel = self.sk_sel == SkSel::Kante(i) || self.sk_multi.contains(&SkSel::Kante(i)) || self.sk_dim.contains(&DimRef::Edge(i));
@@ -2968,8 +3001,19 @@ impl App {
                 let pts: Vec<Pos2> = seg.points(0.01).iter().map(|p| v.sc(rect, *p)).collect();
                 painter.add(Shape::line(pts, Stroke::new(2.0f32, col)));
             } else {
-                painter.line_segment([v.sc(rect, a), v.sc(rect, b)], Stroke::new(2.0f32, col));
+                // an Rundungen und Fasen endet die Linie, bis zur gedachten Ecke geht es nur dünn weiter
+                let (p, q) = gekuerzt[i];
+                for (x, y) in [(a, p), (q, b)] {
+                    if x.dist(y) > 1e-9 {
+                        painter.line_segment([v.sc(rect, x), v.sc(rect, y)], Stroke::new(1.0f32, Color32::from_rgba_unmultiplied(120, 140, 170, 110)));
+                    }
+                }
+                painter.line_segment([v.sc(rect, p), v.sc(rect, q)], Stroke::new(2.0f32, col));
             }
+        }
+        for s in ecken.iter().flatten() {
+            let pts: Vec<Pos2> = s.points(0.01).iter().map(|p| v.sc(rect, *p)).collect();
+            painter.add(Shape::line(pts, Stroke::new(2.0f32, Color32::from_rgb(235, 238, 245))));
         }
         // Bedingungs-Symbole
         for c in &sk.cons {

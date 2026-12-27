@@ -118,5 +118,10 @@ test_3d_griffschale.step / test_3d_kuppel.step
     Rundungen, Mulde und Kuppel für „Automatik“ mit 3D-Flächen.
 test_3d_relief.stl
     Relief ohne ebene Oberseite: Die Unterseite ist die Auflage („liegt unten“).
+test_dreh_gewinde_rillen.step / test_dreh_gewinde_wendel.step
+    M20 x 2,5 ausmodelliert, einmal als einzelne Rillen, einmal als echte
+    Gewindegänge. Chiply soll das Gewinde beim Laden vorschlagen.
+test_dreh_gewinde_innen.step
+    Innengewinde M24 x 3 mit echten Gewindegängen.
 test_dreh_bauchige_bohrung.step
     Drehteil mit bauchiger Bohrung.

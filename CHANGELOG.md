@@ -2,6 +2,16 @@
 
 Der Abschnitt zur aktuellen Version erscheint auf GitHub und in Chiply unter „Was ist neu?“.
 
+## 0.17.0 (27.12.2026)
+
+- **Gewinde erkennen (Drehen):** Ist in der STEP ein Gewinde ausmodelliert, erkennt Chiply Durchmesser, Steigung und Flankenwinkel und schlägt zum Beispiel „M20 × 2,5“ vor. Ein Klick übernimmt es als richtiges Gewinde. Das geht mit einzelnen Rillen und mit echten Gewindegängen, außen und innen, auch links, mehrgängig und Trapez. In „G-Code automatisch“ ist es gleich angehakt.
+- **STEP mit echten Gewindegängen** ließ sich beim Drehen bisher nicht öffnen, jetzt schon.
+- **Umzeichnen (Fräsen):** Geladene Konturen aus DXF oder STEP als Skizze öffnen, mit echten Linien, Bögen, Rundungen und Kreisen. Zu finden unter „Zeichnen“ › „Umzeichnen“, im Rechtsklick-Menü und auf der Seite „Skizze“. Die Bearbeitungen bleiben danach an der geänderten Kontur.
+- **Skizze:** Rundungen und Fasen werden so gezeichnet, wie sie gefräst oder gedreht werden. Große Skizzen reagieren flüssig.
+- **Automatik beim Drehen:** Ein Innengewinde wird nur geplant, wenn die Bohrung vorher auf das Kernloch kommt. Sonst steht der Grund im Bericht.
+- Behoben: Doppelt vorhandene Umrisse in STEP-Teilen wurden zweimal geladen.
+- Behoben: Nach einer Fräs-Skizze konnte Strg+Z Teile davon ins Drehteil holen.
+
 ## 0.16.1 (27.12.2026)
 
 - **Wirbelfräsen in Taschen:** Ein Bereich wird fertig geräumt, bevor es zum nächsten geht, und die Reste werden auf kurzem Weg abgefahren. An einer Tasche mit 63 Inseln sind die Leerwege von 16,2 auf 3,5 m gesunken.

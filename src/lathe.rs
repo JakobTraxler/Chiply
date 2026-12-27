@@ -1814,6 +1814,9 @@ pub struct LProject {
     pub name: String,
     #[serde(default)]
     pub sketch: Option<crate::sketch::Sketch>,
+    /// übernommene modellierte Gewinde: gelten, sobald auf der Fläche ein Gewinde-Schritt angelegt wird
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gewinde: Vec<crate::gewinde::Modelliert>,
     #[serde(default)]
     pub chuck: Chuck,
     /// Ausspannlänge (Planfläche bis Backen) je Aufspannung, 0 = nicht begrenzt

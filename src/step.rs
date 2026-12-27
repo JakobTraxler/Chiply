@@ -683,6 +683,8 @@ pub struct StepResult {
     pub profile: Profile,
     pub ignored_faces: usize,
     pub info: String,
+    /// modellierte Gewinde im Profil
+    pub gewinde: Vec<crate::gewinde::Modelliert>,
 }
 
 /// Millimeter je Längeneinheit der Datei
@@ -709,6 +711,85 @@ fn einheit(ents: &HashMap<u64, Ent>) -> f64 {
         }
     }
     scale
+}
+
+/// Zwei Richtungen quer zur Achse (rechtshändig)
+fn quer(axis: &Axis) -> (V3, V3) {
+    let h = if axis.d.x.abs() < 0.9 { V3 { x: 1.0, y: 0.0, z: 0.0 } } else { V3 { x: 0.0, y: 1.0, z: 0.0 } };
+    let ex = h.sub(axis.d.mul(h.dot(axis.d))).norm();
+    (ex, axis.d.cross(ex))
+}
+
+/// Winkel der äußersten Ecke an Schlüsselflächen (Sechskant): dort geschnitten zeigt das Profil das Eckmaß, das gedreht wird
+fn eck_winkel(faces: &[FaceInfo], axis: &Axis) -> Option<f64> {
+    let (ex, ey) = quer(axis);
+    let p = faces.iter().filter(|f| matches!(&f.surf, Surf::Plane(pl) if pl.d.cross(axis.d).len() > 0.99))
+        // zwei achsparallele Kanten auf demselben Radius: Schlüsselfläche, nicht der Auslauf eines Gewindes
+        .filter(|f| {
+            let r: Vec<f64> = f.loops.iter().flatten().filter(|e| e.pts.len() == 2 && e.pts[0].sub(e.pts[1]).cross(axis.d).len() < 1e-4).map(|e| axis.zr(e.pts[0]).y).collect();
+            (1..r.len()).any(|i| r[..i].iter().any(|q| (q - r[i]).abs() < 1e-3))
+        })
+        .flat_map(|f| f.loops.iter().flatten().flat_map(|e| e.pts.iter())).copied().max_by(|a, b| axis.zr(*a).y.total_cmp(&axis.zr(*b).y))?;
+    let v = p.sub(axis.o);
+    Some(v.dot(ey).atan2(v.dot(ex)) + 1e-4)
+}
+
+/// Hat die Fläche einen Rand, der schräg um die Achse läuft (Wendel)?
+fn schraeg(axis: &Axis, f: &FaceInfo) -> bool {
+    f.loops.iter().flatten().any(|e| {
+        let (lo, hi) = e.weg.iter().map(|p| axis.zr(*p).x).fold((f64::INFINITY, f64::NEG_INFINITY), |m, z| (m.0.min(z), m.1.max(z)));
+        hi - lo > 1e-3 && !same_azimuth(axis, &e.weg)
+    })
+}
+
+/// Schnitt mit der Halbebene unter `phi` um die Achse. Flächen, die ganz herumgehen, sind schon bekannt (`fertig`), die anderen
+/// (Gewindeflanken, von der Wendel zerschnittene Zylinder) werden an ihren Rändern geschnitten.
+fn halbschnitt(faces: &[FaceInfo], fertig: &[Option<Vec<PSeg>>], axis: &Axis, phi: f64) -> Profile {
+    let (ex, ey) = quer(axis);
+    let (sn, cs) = phi.sin_cos();
+    // Winkel zur Halbebene
+    let wi = |p: V3| {
+        let v = p.sub(axis.o);
+        let (x, y) = (v.dot(ex), v.dot(ey));
+        (y * cs - x * sn).atan2(x * cs + y * sn)
+    };
+    let mut segs = Vec::new();
+    for (f, fertig) in faces.iter().zip(fertig) {
+        // Stirnfläche am Gewindeauslauf: steht längs zur Achse und wird nur geschnitten
+        let laengs = matches!(&f.surf, Surf::Plane(pl) if pl.d.cross(axis.d).len() >= 1e-4);
+        if let (false, Some(s)) = (laengs || schraeg(axis, f), fertig) {
+            segs.extend(s.iter().copied());
+            continue;
+        }
+        let mut q: Vec<P> = Vec::new();
+        for e in f.loops.iter().flatten() {
+            if e.weg.len() < 2 {
+                if let EdgeGeom::Circle(pl, r) = &e.geom {
+                    if axis.coaxial(pl, 1e-3) {
+                        q.push(P::new(pl.o.sub(axis.o).dot(axis.d), *r));
+                    }
+                }
+                continue;
+            }
+            for w in e.weg.windows(2) {
+                let (a, b) = (wi(w[0]), wi(w[1]));
+                if (a >= 0.0) != (b >= 0.0) && (a - b).abs() < 1.5 {
+                    q.push(axis.zr(w[0]).lerp(axis.zr(w[1]), a / (a - b)));
+                }
+            }
+        }
+        let eben = matches!(&f.surf, Surf::Plane(pl) if pl.d.cross(axis.d).len() < 1e-4);
+        if eben {
+            q.sort_by(|a, b| a.y.total_cmp(&b.y));
+            if q.len() % 2 == 1 {
+                q.insert(0, P::new(q[0].x, 0.0));
+            }
+        } else {
+            q.sort_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
+        }
+        segs.extend(q.chunks_exact(2).map(|w| PSeg::line(w[0], w[1])));
+    }
+    Profile::from_segments(segs)
 }
 
 /// STEP einlesen und Halbprofil bestimmen
@@ -771,8 +852,17 @@ pub fn import_step(text: &str) -> Result<StepResult, String> {
     // --- Profilsegmente je Fläche
     let mut segs: Vec<PSeg> = Vec::new();
     let mut ignored = 0;
+    // Freiform mit schrägem Rand rund um die Achse: vermutlich die Flanke eines Gewindes
+    let wendel = faces.iter().any(|f| matches!(f.surf, Surf::BSpl(_) | Surf::Rev(..) | Surf::Other(_)) && schraeg(&axis, f));
+    // Segmente je Fläche; None = nicht rotationssymmetrisch
+    let mut je_flaeche: Vec<Option<Vec<PSeg>>> = Vec::new();
+    let mut stand = (0, 0);
     let tol = 1e-3;
-    for f in &faces {
+    for (fi, f) in faces.iter().enumerate() {
+        if fi > 0 {
+            je_flaeche.push((ignored == stand.1).then(|| segs[stand.0..].to_vec()));
+            stand = (segs.len(), ignored);
+        }
         // alle Randpunkte in (z, r); Kreise koaxial -> exakter (z, r)
         let mut loop_pts: Vec<Vec<P>> = Vec::new();
         for l in &f.loops {
@@ -1000,7 +1090,19 @@ pub fn import_step(text: &str) -> Result<StepResult, String> {
     if segs.is_empty() {
         return Err("Kein rotationssymmetrisches Profil gefunden".into());
     }
-    let profile = Profile::from_segments(segs);
+    je_flaeche.push((ignored == stand.1).then(|| segs[stand.0..].to_vec()));
+    let mut profile = Profile::from_segments(segs);
+    let mut gewinde = Vec::new();
+    if wendel {
+        // echte Wendel: Schnitt mit einer Halbebene durch die Achse
+        if let Some((p, g)) = crate::gewinde::aus_wendel(&|phi| halbschnitt(&faces, &je_flaeche, &axis, phi), eck_winkel(&faces, &axis)) {
+            profile = p;
+            gewinde = g;
+            ignored = 0;
+        }
+    } else if !profile.loops.is_empty() {
+        gewinde = crate::gewinde::finden(&profile);
+    }
     if profile.loops.is_empty() {
         return Err("Profil konnte nicht geschlossen werden".into());
     }
@@ -1010,6 +1112,7 @@ pub fn import_step(text: &str) -> Result<StepResult, String> {
         info: format!("Drehachse aus {} Flächen erkannt · Länge {:.2} mm · größter Ø {:.2} mm", cnt, len, dmax),
         profile,
         ignored_faces: ignored,
+        gewinde,
     })
 }
 

@@ -51,7 +51,7 @@ Jeder Schritt hat sein eigenes Werkzeug. Taschen, Bohrungen und Außenkontur ble
 
 **G-Code automatisch, Kreise:** Gibt es einen passenden Bohrer, wird gebohrt. Sonst fräst Chiply bis Ø20 ein Loch, darüber eine Tasche oder einen Durchbruch. Weite Durchbrüche werden nur umfahren, Haltestege halten das Mittelstück.
 
-**G-Code automatisch, was es nicht kann:** Bearbeitung von unten oder von der Seite, Gewinde erkennen (im STEP steht nur das Kernloch, darum anhaken). Spannpratzen, Backen und Reitstock kennt das Programm nicht. Immer zuerst die Simulation ansehen.
+**G-Code automatisch, was es nicht kann:** Bearbeitung von unten oder von der Seite, Gewinde beim Fräsen erkennen (im STEP steht nur das Kernloch, darum anhaken). Spannpratzen, Backen und Reitstock kennt das Programm nicht. Immer zuerst die Simulation ansehen.
 
 ## Neu in Version 0.11 (26.12.2026)
 
@@ -234,6 +234,7 @@ Das Programm liest eine STEP-Datei ein, erkennt die Drehachse, erzeugt die Werkz
 - Je Schritt sind eigene Schnittdaten, Drehrichtung M3/M4, Kühlung M8 und eine Begrenzung „nur bis Länge“ möglich.
 
 **Gewinde (G33, spindelsynchron)**
+- **Ausmodellierte Gewinde** in einer STEP erkennt Chiply beim Laden und fragt nach: „Als Gewinde übernehmen“ macht die Zähne glatt und schlägt Größe, Steigung und Bereich vor, „Zähne so lassen“ ändert nichts. Nötig sind mindestens drei Gänge. Rillen mit Keilriemen-Winkel gelten nicht als Gewinde.
 1. Fläche anklicken, dann „Gewinde außen/innen“ wählen. Die Größe wird vorgeschlagen; passt der Ø zu keinem Normgewinde (z. B. Ø27,5), wird ein **eigenes Gewinde** angelegt.
 2. Größen: metrisch Regel/Fein (die **Steigung ist immer änderbar**, z. B. M20×1,5), Zoll (UNC/UNF, BSW) und Rohrgewinde G, oder **Eigenes Gewinde**: Ø, Steigung in mm oder Gänge/Zoll, Flankenwinkel, mehrgängig, Gewindetiefe von Hand.
 3. Start und Ende gibst du als Abstand zur Stirnfläche ein (z. B. nur 30 mm), oder du nimmst die ganze Fläche.
@@ -333,6 +334,8 @@ Projekte bleiben getrennt: `.dcam` für Drehen, `.fcam` für Fräsen. Eine `.fca
 **Fräsen sieht jetzt aus wie Drehen.** Oben ist das Ribbon mit großen Symbolen in den Gruppen Zeichnung, Auswahl, Fräsen, Bohren/Gewinde, Ansicht und Programm. Links steht der Bearbeitungsbaum mit Symbol, Werkzeug und Laufzeit, Entf löscht den gewählten Schritt. Rechts sind die Einstellungen des Schritts. Die Werkzeugbibliothek ist ein eigenes Fenster mit Liste und Zeichnung des Fräsers, die Einstellungen ebenfalls.
 
 **Fräs-Skizze:** Im Fräsen oben „Skizze“ anklicken. Es öffnet sich derselbe Skizzen-Editor wie beim Drehen, nur ohne Drehachse und zusätzlich mit Kreis und Rechteck. Rundungen und Fasen werden mit übernommen. Mit „Skizze übernehmen“ wird jede geschlossene Kontur und jeder Kreis eine Fräskontur, offene Linienzüge eignen sich zum Gravieren. Bearbeitungen bleiben erhalten, wenn du die Skizze später änderst.
+
+**Umzeichnen:** Geladene Konturen (DXF, STEP) lassen sich als Skizze öffnen: „Zeichnen“ › „Umzeichnen“, Rechtsklick auf eine Kontur › „In der Skizze umzeichnen“ oder auf der Seite „Skizze“ die Karte „Frästeil umzeichnen“. Sind Konturen gewählt, kommen nur diese in die Skizze, sonst alle. „Skizze übernehmen“ ersetzt die alten Konturen, die Bearbeitungen bleiben daran. Bei sehr großen Zeichnungen vorher die Konturen wählen, um die es geht.
 
 **Bemaßung wie in Onshape/Fusion** (Drehen und Fräsen): „Bemaßung“ wählen, ein oder zwei Elemente anklicken, ins Leere klicken, Wert tippen (auch `40/2` oder `10+2,5`), Enter. Was angeklickt werden kann: Punkt, Linie, Kreis, Bogen, Nullpunkt (blauer Kreis) und die Achsen.
 - Linie allein = Länge, Kreis allein = Ø, Bogen allein = Radius, beim Drehen Punkt allein = Ø.

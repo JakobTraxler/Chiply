@@ -36,6 +36,11 @@ fn flaechen(p: &LProject) -> Vec<Flaeche> {
             v.push(Flaeche { innen, r, z1, z2, name: t.0.to_string(), an: false });
         }
     }
+    // im Modell erkannte Gewinde: gleich angehakt, statt eines Vorschlags auf derselben Fläche
+    for g in &p.gewinde {
+        v.retain(|f| !(f.innen == g.innen && (2.0 * f.r - g.glatt).abs() < 0.06 && f.z1 < g.z2 && f.z2 > g.z1));
+        v.push(Flaeche { innen: g.innen, r: g.glatt / 2.0, z1: g.z1, z2: g.z2, name: g.name(), an: true });
+    }
     v.sort_by(|a, b| b.z2.total_cmp(&a.z2));
     v
 }
@@ -92,6 +97,16 @@ impl App {
             // Aufspannung, in der diese Fläche gedreht wird
             let tief = -self.p.to_machine(1, z1).min(self.p.to_machine(1, z2));
             self.setup = if tief <= -self.p.z_split(1) + 0.05 { 1 } else { 2 };
+            // ohne fertige Bohrung stößt der Gewindemeißel ins Volle
+            if innen {
+                let eng = !self.p.ops.iter().any(|o| o.enabled && o.setup == self.setup && matches!(o.kind, LOpKind::SchruppenInnen | LOpKind::SchlichtenInnen))
+                    && self.p.stock.bore < 2.0 * r - 0.3
+                    && !self.p.ops.iter().any(|o| o.enabled && o.setup == self.setup && o.kind == LOpKind::Bohren && self.p.tools.iter().any(|t| t.id == o.tool_id && t.diameter >= 2.0 * r - 0.3));
+                if eng {
+                    hin.insert(0, format!("Gewinde {name} innen ausgelassen – die Bohrung wird mit den vorhandenen Werkzeugen nicht auf Kern-Ø{} fertig.", fmtn((20.0 * r).round() / 10.0)));
+                    continue;
+                }
+            }
             self.sel_face = Some((r, z1, z2));
             let vorher = self.p.ops.len();
             self.add_op(if innen { LOpKind::GewindeInnen } else { LOpKind::GewindeAussen });
@@ -119,7 +134,52 @@ impl App {
         self.auto_bericht = Some((format!("{} Schritte · {} · rund {}:{:02} min", n, if auf == 1 { "1 Aufspannung" } else { "2 Aufspannungen" }, min as i64, (min.fract() * 60.0) as i64), hin));
     }
 
+    /// Nach dem Laden: modellierte Zähne als Gewinde übernehmen?
+    fn gewinde_frage(&mut self, ctx: &egui::Context) {
+        let Some(v) = self.gew_frage.as_mut() else { return };
+        let (mut ja, mut nein) = (false, false);
+        egui::Window::new("Gewinde erkannt").id(egui::Id::new("gew_frage")).collapsible(false).resizable(false).default_width(430.0).anchor(egui::Align2::CENTER_CENTER, [0.0, -40.0]).show(ctx, |ui| {
+            ui.label("Im Modell sind Gewindezähne gezeichnet:");
+            ui.add_space(6.0);
+            for (g, an) in v.iter_mut() {
+                ui.checkbox(an, RichText::new(format!("{} {}, {} mm lang", g.name(), if g.innen { "innen" } else { "außen" }, fmtn(((g.z2 - g.z1) * 10.0).round() / 10.0).replace('.', ","))).strong());
+            }
+            ui.add_space(6.0);
+            ui.label(RichText::new("Als Gewinde: Chiply dreht dort einen glatten Zylinder und schneidet das Gewinde danach mit dem Gewindemeißel. Sonst bleiben die Zähne einzelne Rillen in der Kontur.").size(12.0).color(Color32::GRAY));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ja = ui.add_enabled(v.iter().any(|x| x.1), egui::Button::new(RichText::new("Als Gewinde übernehmen").strong().color(crate::theme::ON_ACCENT)).fill(crate::theme::accent())).clicked();
+                nein = ui.button("Zähne so lassen").clicked();
+            });
+        });
+        if ja {
+            self.gewinde_uebernehmen();
+        } else if nein {
+            self.gew_frage = None;
+        }
+    }
+
+    pub(super) fn gewinde_uebernehmen(&mut self) {
+        let mut n = 0;
+        for (g, _) in self.gew_frage.take().unwrap_or_default().into_iter().filter(|x| x.1) {
+            if let Some(p) = crate::gewinde::glaetten(&self.p.base, &g) {
+                self.p.base = p;
+                self.p.gewinde.push(g);
+                n += 1;
+            }
+        }
+        self.sel_face = None;
+        self.view.fitted = false;
+        self.status = format!("{n} Gewinde übernommen. „Gewinde“ auf dieser Fläche (oder „G-Code automatisch“) nimmt die Maße aus dem Modell.");
+        if let Some(a) = self.auto.as_mut() {
+            a.flaechen = flaechen(&self.p);
+        }
+    }
+
     pub(super) fn auto_fenster(&mut self, ctx: &egui::Context) {
+        if self.gew_frage.is_some() {
+            return self.gewinde_frage(ctx);
+        }
         if let Some((kopf, hin)) = &self.auto_bericht {
             let (sim, zu) = crate::uikit::auto_bericht(ctx, "auto_bericht_d", kopf, "Das Programm wurde simuliert und mit dem Drehteil verglichen.", hin, "Backen, Futter und Reitstock prüft Chiply hier nicht. Vor dem Start immer die Simulation ansehen.");
             if sim {
@@ -144,6 +204,7 @@ impl App {
         let l = self.p.length();
         let dmax = 2.0 * self.p.base.bbox().max.y;
         let ersetzt = !self.p.ops.is_empty();
+        let modell = !self.p.gewinde.is_empty();
         let Some(a) = self.auto.as_mut() else { return };
         let (mut offen, mut los, mut zu, mut neu) = (true, false, false, false);
         egui::Window::new("G-Code automatisch").id(egui::Id::new("auto_dreh")).open(&mut offen).collapsible(false).resizable(false).default_width(420.0).anchor(egui::Align2::CENTER_CENTER, [0.0, -40.0]).show(ctx, |ui| {
@@ -179,7 +240,7 @@ impl App {
                 if !a.flaechen.is_empty() {
                     ui.add_space(8.0);
                     ui.label(RichText::new("Gewinde").strong());
-                    ui.label(RichText::new("In der Datei stehen keine Gewinde. Hier anhaken, was eines bekommen soll:").size(12.0).color(Color32::GRAY));
+                    ui.label(RichText::new(if modell { "Im Modell erkannte Gewinde sind schon angehakt. Hier änderbar:" } else { "In der Datei stehen keine Gewinde. Hier anhaken, was eines bekommen soll:" }).size(12.0).color(Color32::GRAY));
                     egui::ScrollArea::vertical().max_height(150.0).show(ui, |ui| {
                         for f in a.flaechen.iter_mut() {
                             ui.checkbox(&mut f.an, format!("{} {} (Ø{}, {} mm lang)", f.name, if f.innen { "innen" } else { "außen" }, fmtn(2.0 * f.r), fmtn(f.z2 - f.z1)));
