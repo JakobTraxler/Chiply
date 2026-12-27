@@ -63,6 +63,7 @@ jobs:
           if ($LASTEXITCODE) { throw 'Installer fehlgeschlagen' }
 
       - name: Installer testen
+        timeout-minutes: 6
         shell: pwsh
         run: |
           $app = "$env:LOCALAPPDATA\Programs\Chiply"
