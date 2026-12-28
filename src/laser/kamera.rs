@@ -25,6 +25,8 @@ pub struct KameraEin {
     pub kalib: Option<Kalib>,
     /// 0 … 100 %
     pub deckkraft: f64,
+    /// Live-Bild im Reiter „Maschine“
+    pub live: bool,
 }
 
 /// lineares Gleichungssystem (Gauß mit Zeilentausch)

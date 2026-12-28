@@ -28,6 +28,8 @@ pub struct Job {
     pub hinweise: Vec<String>,
     /// damit darf nicht gestartet werden
     pub fehler: Vec<String>,
+    /// so schräg liegt das Werkstück: der Rahmen wird ebenso abgefahren
+    pub winkel: f64,
 }
 
 fn zahl(out: &mut String, v: f64, stellen: usize) {
@@ -227,10 +229,38 @@ impl Job {
         (o, satz)
     }
 
-    /// Rahmen ohne Laser abfahren
-    pub fn rahmen_fahren(&self, v: f64) -> Option<Job> {
+    /// Ecken des Rahmens, schräg wie das Werkstück. Ragt er so aus dem Bauraum, gerade.
+    pub fn rahmen_ecken(&self, feld: [f64; 2]) -> Option<[P; 4]> {
         let b = self.rahmen()?;
-        let e = [P::new(b.min.x, b.min.y), P::new(b.max.x, b.min.y), P::new(b.max.x, b.max.y), P::new(b.min.x, b.max.y), P::new(b.min.x, b.min.y)];
+        let gerade = [b.min, P::new(b.max.x, b.min.y), b.max, P::new(b.min.x, b.max.y)];
+        if self.winkel.abs() < 0.01 {
+            return Some(gerade);
+        }
+        let (s, c) = self.winkel.to_radians().sin_cos();
+        let mut r = BBox::empty();
+        let mut pos = P::new(0.0, 0.0);
+        let hin = |q: P| P::new(q.x * c + q.y * s, -q.x * s + q.y * c);
+        for z in &self.saetze {
+            match z {
+                Satz::Fahr(q) => pos = *q,
+                Satz::Linie { nach, s, .. } => {
+                    if *s > 0.0 {
+                        r.add(hin(pos));
+                        r.add(hin(*nach));
+                    }
+                    pos = *nach;
+                }
+                _ => {}
+            }
+        }
+        let e = [r.min, P::new(r.max.x, r.min.y), r.max, P::new(r.min.x, r.max.y)].map(|q| P::new(q.x * c - q.y * s, q.x * s + q.y * c));
+        Some(if e.iter().all(|q| q.x >= 0.0 && q.y >= 0.0 && q.x <= feld[0] && q.y <= feld[1]) { e } else { gerade })
+    }
+
+    /// Rahmen ohne Laser abfahren
+    pub fn rahmen_fahren(&self, v: f64, feld: [f64; 2]) -> Option<Job> {
+        let q = self.rahmen_ecken(feld)?;
+        let e = [q[0], q[1], q[2], q[3], q[0]];
         let mut s = vec![Satz::Aus, Satz::Fahr(e[0])];
         s.extend(e[1..].iter().map(|q| Satz::Linie { nach: *q, s: 0.0, v: v as f32 }));
         Some(Job { saetze: s, ..Default::default() })

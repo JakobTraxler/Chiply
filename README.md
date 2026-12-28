@@ -45,7 +45,7 @@ Teil laden, Bearbeitungen anklicken, Programm speichern. Chiply erzeugt aus STEP
 - **Anordnen:** verschieben (auch mit der Maus), drehen, spiegeln, skalieren, vervielfältigen im Raster oder im Kreis.
 - Laden aus DXF und SVG, ein 3D-Teil (STEP, STL) in eine Zeichnung umwandeln oder selbst zeichnen. Einstellungen als Vorlage speichern.
 - Ausschnitte mit Haltestegen, Bohren, Kreistaschen, Gewindefräsen, Gravuren, Fasen.
-- 2D- und 3D-Ansicht (flache Farbflächen, frei drehbar), Simulation, Übergabe an Estlcam CNC mit einem Knopf (noch in Erprobung).
+- 2D- und 3D-Ansicht (flache Farbflächen, frei drehbar), Simulation, Übergabe an Estlcam CNC, dessen Fenster auf Wunsch im Reiter „Maschine“ liegt (noch in Erprobung).
 
 | Simulation in 3D | Schild mit V-Carving |
 |---|---|

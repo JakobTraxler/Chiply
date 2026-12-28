@@ -93,11 +93,15 @@ pub struct Shell {
     laser: crate::laser::app::App,
     was_sketch: bool,
     // Sicherung
-    bk_dir: Option<PathBuf>,
+    bk: crate::backup::Einst,
     bk_msg: Option<(bool, String)>,
     bk_inspect: Option<(PathBuf, crate::backup::Inspect)>,
     bk_to_orig: bool,
     bk_restart: bool,
+    /// nach dem Beenden wieder starten
+    neustart: bool,
+    /// zuletzt gezeigter Tab je Bereich, fürs Menü links
+    letzter: [Option<u64>; 3],
     frames: u32,
     ui_ms: f64,
     logo: Option<egui::TextureHandle>,
@@ -117,16 +121,32 @@ impl Shell {
         let (mut fraes, mut dreh) = (fraes, dreh);
         // nach einem Update: Projekte von vorher wieder öffnen
         let mut mill_open = false;
+        let mut laser = crate::laser::app::App::new();
+        let mut wieder: Vec<String> = Vec::new();
         let mut offen = std::env::args().nth(1).map_or(false, |a| a.to_lowercase().ends_with(".dcam")) || std::env::var_os("SPANCAM_WS").is_some();
         for (copy, orig) in crate::app::config_path().map(|d| crate::update::take_open(&d)).unwrap_or_default() {
             offen = true;
-            if copy.extension().map_or(false, |e| e == "fcam") {
-                fraes.load_project(copy);
-                mill_open = true;
-            } else {
-                dreh.reopen(copy, orig);
-                mill_open = false;
+            let e = copy.extension().map_or(String::new(), |e| e.to_string_lossy().to_lowercase());
+            // jedes Projekt in seinen eigenen Tab
+            let n = wieder.iter().filter(|w: &&String| **w == e).count();
+            match e.as_str() {
+                "lcam" => laser.reopen(copy, orig),
+                "fcam" => {
+                    if n > 0 {
+                        fraes.blatt_neu();
+                    }
+                    fraes.load_project(copy);
+                    mill_open = true;
+                }
+                _ => {
+                    if n > 0 {
+                        dreh.blatt_neu();
+                    }
+                    dreh.reopen(copy, orig);
+                    mill_open = false;
+                }
             }
+            wieder.push(e);
         }
         let endung = std::env::args().nth(1).unwrap_or_default().rsplit('.').next().unwrap_or_default().to_lowercase();
         let arg_fcam = mill_open || endung == "fcam";
@@ -139,6 +159,7 @@ impl Shell {
             s if s.starts_with("einstellungen") => Page::Einstellungen,
             _ if std::env::args().nth(1).map_or(false, |a| a.to_lowercase().ends_with(".lcam")) => Page::Laser,
             _ if arg_fcam => Page::Fraesen,
+            _ if wieder.iter().any(|w| w == "lcam") && !wieder.iter().any(|w| w == "dcam") => Page::Laser,
             _ if !offen => Page::Start,
             _ => Page::Drehen,
         };
@@ -157,18 +178,14 @@ impl Shell {
             "einstellungen-updates" => SetTab::Updates,
             _ => SetTab::Aussehen,
         };
-        let mut laser = crate::laser::app::App::new();
         let l: Vec<PathBuf> = std::env::args().skip(1).filter(|a| page == Page::Laser || a.to_lowercase().ends_with(".lcam")).map(PathBuf::from).collect();
         if !l.is_empty() {
             laser.laden(l);
         }
-        let bk_dir = crate::backup::config_dirs()
-            .into_iter()
-            .find(|(n, _)| *n == "SpanCAM")
-            .and_then(|(_, p)| std::fs::read_to_string(p.join("sicherung.txt")).ok())
-            .and_then(|s| s.lines().find_map(|l| l.strip_prefix("projektordner=").map(|v| PathBuf::from(v.trim()))))
-            .filter(|p| !p.as_os_str().is_empty());
-        let mut neu = Shell { tabs: Vec::new(), tab_zu: None, zuletzt: None, skizze_fuer: Art::Fraes, wohin: Vec::new(), page, tool_tab, set_tab, dreh, fraes, laser, was_sketch: false, bk_dir, bk_msg: None, bk_inspect: None, bk_to_orig: false, bk_restart: false, frames: 0, ui_ms: 0.0, logo: None, gfx_restart: false };
+        let bk = crate::backup::Einst::laden();
+        let bk_msg = crate::backup::ergebnis();
+        let (page, set_tab) = if bk_msg.is_some() { (Page::Einstellungen, SetTab::Sicherung) } else { (page, set_tab) };
+        let mut neu = Shell { tabs: Vec::new(), tab_zu: None, zuletzt: None, skizze_fuer: Art::Fraes, wohin: Vec::new(), page, tool_tab, set_tab, dreh, fraes, laser, was_sketch: false, bk, bk_msg, letzter: Default::default(), neustart: false, bk_inspect: None, bk_to_orig: false, bk_restart: false, frames: 0, ui_ms: 0.0, logo: None, gfx_restart: false };
         // „Öffnen mit“ aus dem Explorer: alles, was kein Projekt ist
         if sel.is_empty() && !["", "dcam", "fcam", "lcam"].contains(&endung.as_str()) {
             neu.oeffnen(std::env::args().skip(1).map(PathBuf::from).collect());
@@ -176,11 +193,9 @@ impl Shell {
         neu
     }
 
-    fn save_bk_dir(&self) {
-        if let Some((_, p)) = crate::backup::config_dirs().into_iter().find(|(n, _)| *n == "SpanCAM") {
-            let _ = std::fs::create_dir_all(&p);
-            let _ = std::fs::write(p.join("sicherung.txt"), format!("projektordner={}\n", self.bk_dir.as_ref().map(|d| d.display().to_string()).unwrap_or_default()));
-        }
+    /// alle offenen Projekte aus allen Tabs
+    fn offene(&self) -> Vec<(String, Vec<u8>, Option<PathBuf>)> {
+        crate::backup::eindeutig(self.dreh.backup_entries().into_iter().chain(self.fraes.backup_entries()).chain(self.laser.backup_entries()).collect())
     }
 
     /// Seite wechseln (Start, Werkzeuge, Einstellungen). Eine offene Skizze bleibt in ihrem Tab.
@@ -405,6 +420,9 @@ impl Shell {
         let jetzt = self.tab_jetzt();
         if jetzt.is_some() {
             self.zuletzt = jetzt;
+            if let Some((a, nr)) = jetzt {
+                self.letzter[a as usize] = Some(nr);
+            }
         }
         let mut alle: Vec<(Art, crate::uikit::BlattInfo)> = Vec::new();
         for a in [Art::Dreh, Art::Fraes, Art::Laser] {
@@ -434,11 +452,11 @@ impl Shell {
         }).collect();
         let aktiv = jetzt.and_then(|j| self.tabs.iter().position(|t| (t.art, t.nr) == j));
         let leer: Vec<bool> = self.tabs.iter().map(|t| t.skizze.is_none() && !(offen && jetzt == Some((t.art, t.nr))) && alle.iter().any(|(a, b)| (*a, b.nr) == (t.art, t.nr) && b.leer)).collect();
-        use crate::uikit::{blatt_leiste, blatt_schliessen, tbtn, BlattAkt};
+        use crate::uikit::{blatt_leiste, blatt_schliessen, BlattAkt};
         let tid = self.logo(ctx);
         let ziel: std::cell::Cell<Option<Page>> = Default::default();
         let mut upd = false;
-        let (page, neu) = (self.page, self.dreh.update_version());
+        let neu = self.dreh.update_version();
         let akt = blatt_leiste(ctx, &zeilen, aktiv, |ui| {
             let (r, resp) = ui.allocate_exact_size(Vec2::new(86.0, 27.0), Sense::click());
             let b = egui::Rect::from_min_size(r.min + Vec2::new(0.0, 1.0), Vec2::splat(25.0));
@@ -453,16 +471,6 @@ impl Shell {
             }
         }, |ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            if tbtn(ui, Icon::Gear, "", page == Page::Einstellungen, true).on_hover_text(format!("Einstellungen · Version {}", env!("CARGO_PKG_VERSION"))).clicked() {
-                ziel.set(Some(Page::Einstellungen));
-            }
-            let hell = theme::is_light();
-            if tbtn(ui, if hell { Icon::Moon } else { Icon::Sun }, "", false, true).on_hover_text(if hell { "Zur dunklen Ansicht wechseln" } else { "Zur hellen Ansicht wechseln" }).clicked() {
-                theme::set_light(!hell);
-            }
-            if tbtn(ui, Icon::Tools, "Werkzeuge", page == Page::Werkzeuge, true).on_hover_text("Drehwerkzeuge mit Wendeschneidplatten (ISO) und Fräswerkzeuge").clicked() {
-                ziel.set(Some(Page::Werkzeuge));
-            }
             if let Some(v) = &neu {
                 upd = ui.add(egui::Button::new(RichText::new(format!("Update {v}")).size(12.5).strong().color(theme::ON_ACCENT)).fill(theme::accent())).on_hover_text("Neue Version ansehen und installieren").clicked();
             }
@@ -471,18 +479,8 @@ impl Shell {
         if upd {
             self.dreh.upd_open = !self.dreh.upd_open;
         }
-        match ziel.get() {
-            // noch einmal drücken führt zurück
-            Some(p) if p == self.page && p != Page::Start => self.zurueck(),
-            Some(p) => {
-                if p == Page::Werkzeuge && jetzt.map_or(false, |j| j.0 == Art::Fraes) {
-                    self.tool_tab = ToolTab::Fraesen;
-                } else if p == Page::Werkzeuge && jetzt.map_or(false, |j| j.0 == Art::Dreh) {
-                    self.tool_tab = ToolTab::Drehen;
-                }
-                self.goto(p);
-            }
-            None => {}
+        if let Some(p) = ziel.get() {
+            self.goto(p);
         }
         match akt {
             Some(BlattAkt::Wahl(i)) => self.tab_zeigen(i),
@@ -510,6 +508,108 @@ impl Shell {
         }
     }
 
+    /// zum zuletzt gezeigten Teil eines Bereichs, sonst ein neues
+    fn bereich(&mut self, a: Art) {
+        if self.tab_jetzt().map_or(false, |j| j.0 == a) {
+            return;
+        }
+        let i = self.letzter[a as usize].and_then(|n| self.tabs.iter().position(|t| (t.art, t.nr) == (a, n))).or_else(|| self.tabs.iter().rposition(|t| t.art == a));
+        match i {
+            Some(i) => self.tab_zeigen(i),
+            None => self.tab_neu(a, false),
+        }
+    }
+
+    /// Schmales Menü links: Symbole, ausgeklappt mit Namen
+    fn menue(&mut self, ctx: &egui::Context) {
+        let auf = crate::layout::lesen().menue;
+        let jetzt = self.tab_jetzt().map(|j| j.0);
+        let (page, sich) = (self.page, self.page == Page::Einstellungen && self.set_tab == SetTab::Sicherung);
+        let mut klick = None;
+        egui::SidePanel::left("menue").exact_width(if auf { 172.0 } else { 46.0 }).resizable(false).frame(egui::Frame::new().fill(Color32::from_rgb(22, 24, 30)).inner_margin(egui::Margin { left: 5, right: 5, top: 6, bottom: 8 })).show(ctx, |ui| {
+            ui.spacing_mut().item_spacing.y = 3.0;
+            let hell = theme::is_light();
+            let oben = [
+                (0u8, Icon::More, "Einklappen", false),
+                (1, Icon::Home, "Startseite", matches!(page, Page::Start)),
+                (2, Icon::Pocket, "Fräsen", jetzt == Some(Art::Fraes)),
+                (3, Icon::Rough, "Drehen", jetzt == Some(Art::Dreh)),
+                (4, Icon::Laser, "Laser", jetzt == Some(Art::Laser)),
+                (5, Icon::Tools, "Werkzeugliste", page == Page::Werkzeuge),
+            ];
+            let unten = [
+                (8u8, Icon::Gear, "Einstellungen", page == Page::Einstellungen && !sich),
+                (7, if hell { Icon::Moon } else { Icon::Sun }, if hell { "Dunkle Ansicht" } else { "Helle Ansicht" }, false),
+                (6, Icon::Save, "Sicherung", sich),
+            ];
+            let mut zeile = |ui: &mut egui::Ui, (n, ic, t, an): (u8, Icon, &str, bool)| {
+                let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::click());
+                let p = ui.painter();
+                let col = if an { theme::ON_ACCENT } else { TEXT };
+                if an {
+                    p.rect_filled(r, theme::rounding(), theme::accent());
+                } else if resp.hovered() {
+                    p.rect_filled(r, theme::rounding(), Color32::from_rgb(44, 48, 57));
+                }
+                let c = egui::pos2(r.left() + 18.0, r.center().y);
+                if n == 0 {
+                    // Pfeil zum Aus- und Einklappen
+                    let d = if auf { -3.0 } else { 3.0 };
+                    for o in [-3.5f32, 3.5] {
+                        p.add(egui::Shape::line(vec![c + Vec2::new(o - d, -5.0), c + Vec2::new(o + d, 0.0), c + Vec2::new(o - d, 5.0)], Stroke::new(1.8f32, MUTED)));
+                    }
+                } else {
+                    crate::icons::paint(p, egui::Rect::from_center_size(c, Vec2::new(24.0, 19.0)), ic, col);
+                }
+                if auf {
+                    p.text(egui::pos2(r.left() + 40.0, r.center().y), egui::Align2::LEFT_CENTER, t, egui::FontId::proportional(14.0), if n == 0 { MUTED } else { col });
+                }
+                if resp.clicked() {
+                    klick = Some(n);
+                }
+                if !auf {
+                    resp.on_hover_text(if n == 0 { "Menü ausklappen" } else { t });
+                }
+            };
+            for z in oben {
+                zeile(ui, z);
+                if z.0 == 1 || z.0 == 4 {
+                    ui.add_space(6.0);
+                }
+            }
+            ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                for z in unten {
+                    zeile(ui, z);
+                }
+            });
+        });
+        match klick {
+            Some(0) => crate::layout::aendern(|l| l.menue = !auf),
+            Some(1) => self.goto(Page::Start),
+            Some(n @ 2..=4) => self.bereich([Art::Fraes, Art::Dreh, Art::Laser][n as usize - 2]),
+            Some(5) if page == Page::Werkzeuge => self.zurueck(),
+            Some(5) => {
+                match jetzt {
+                    Some(Art::Fraes) => self.tool_tab = ToolTab::Fraesen,
+                    Some(Art::Dreh) => self.tool_tab = ToolTab::Drehen,
+                    _ => {}
+                }
+                self.goto(Page::Werkzeuge);
+            }
+            Some(7) => theme::set_light(!theme::is_light()),
+            Some(n) => {
+                let ziel = if n == 6 { SetTab::Sicherung } else if sich { SetTab::Aussehen } else { self.set_tab };
+                if page == Page::Einstellungen && self.set_tab == ziel {
+                    self.zurueck();
+                } else {
+                    self.goto(Page::Einstellungen);
+                    self.set_tab = ziel;
+                }
+            }
+            None => {}
+        }
+    }
+
     fn logo(&mut self, ctx: &egui::Context) -> egui::TextureId {
         self.logo.get_or_insert_with(|| {
             let img = egui::ColorImage::from_rgba_unmultiplied([64, 64], include_bytes!("../assets/icon_64.rgba"));
@@ -526,6 +626,7 @@ impl Shell {
         }
         let mut neu: Option<(Art, bool)> = None;
         let mut datei = false;
+        let mut bk = None;
         egui::CentralPanel::default().frame(page_frame()).show(ctx, |ui| {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 let acc = theme::accent();
@@ -571,10 +672,23 @@ impl Shell {
                 ]) {
                     neu = Some(([Art::Fraes, Art::Dreh, Art::Laser][i], true));
                 }
+                bk = reihe(ui, "Deine Daten", &[
+                    (Icon::Save, "Sicherung erstellen", "Werkzeuge, Maschinen, Einstellungen und offene Projekte in eine Datei"),
+                    (Icon::Undo, "Wiederherstellen", "Alles aus einer Sicherung zurückholen"),
+                ]);
             });
         });
         if let Some((a, s)) = neu {
             self.tab_neu(a, s);
+        }
+        if let Some(i) = bk {
+            self.goto(Page::Einstellungen);
+            self.set_tab = SetTab::Sicherung;
+            if i == 0 {
+                self.sichern_dialog();
+            } else {
+                self.waehlen_dialog();
+            }
         }
         if datei {
             let mut alle: Vec<&str> = crate::uikit::FRAES_ALLES.to_vec();
@@ -789,52 +903,111 @@ impl Shell {
         });
     }
 
+    fn sichern_dialog(&mut self) {
+        let (y, mo, d, _, _, _) = crate::backup::civil(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0));
+        if let Some(p) = rfd::FileDialog::new().add_filter("Chiply-Sicherung", &["zip"]).set_file_name(format!("Chiply-Sicherung_{:04}-{:02}-{:02}.zip", y, mo, d)).save_file() {
+            self.bk_msg = Some(match crate::backup::create(&p, &self.offene(), self.bk.projekte.as_deref()) {
+                Ok(s) => (true, format!("Gesichert: {} Dateien ({} Projekte, {:.0} kB) in {}", s.files, s.projects, s.bytes as f64 / 1024.0, p.display())),
+                Err(e) => (false, format!("Sicherung fehlgeschlagen: {}", e)),
+            });
+        }
+    }
+
+    fn waehlen_dialog(&mut self) {
+        let mut d = rfd::FileDialog::new().add_filter("Chiply-Sicherung", &["zip"]);
+        if let Some(o) = self.bk.auto.as_ref().filter(|o| o.is_dir()) {
+            d = d.set_directory(o);
+        }
+        if let Some(p) = d.pick_file() {
+            self.pruefen(p);
+        }
+    }
+
+    fn pruefen(&mut self, p: PathBuf) {
+        match crate::backup::inspect(&p) {
+            Ok(i) => {
+                self.bk_inspect = Some((p, i));
+                self.bk_msg = None;
+            }
+            Err(e) => self.bk_msg = Some((false, e)),
+        }
+    }
+
     fn backup_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let acc = theme::accent();
+        let mut wahl: Option<PathBuf> = None;
         card(ui, |ui| {
             section(ui, "Sicherung erstellen", "Eine ZIP-Datei mit allen Einstellungen (Maschinen, Werkzeuge, Werkstoffe, Aussehen), den offenen Projekten und – wenn gewählt – deinem Projektordner.");
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Projektordner").color(MUTED));
-                let txt = self.bk_dir.as_ref().map(|d| d.display().to_string()).unwrap_or_else(|| "– keiner –".into());
+                let txt = self.bk.projekte.as_ref().map(|d| d.display().to_string()).unwrap_or_else(|| "– keiner –".into());
                 ui.label(RichText::new(txt).monospace());
                 if ui.button("Wählen…").on_hover_text("Alle .dcam, .fcam, .dxf, .step und G-Code-Dateien darin werden mitgesichert").clicked() {
                     if let Some(d) = rfd::FileDialog::new().pick_folder() {
-                        self.bk_dir = Some(d);
-                        self.save_bk_dir();
+                        self.bk.projekte = Some(d);
+                        self.bk.sichern();
                     }
                 }
-                if self.bk_dir.is_some() && ui.button("Entfernen").clicked() {
-                    self.bk_dir = None;
-                    self.save_bk_dir();
+                if self.bk.projekte.is_some() && ui.button("Entfernen").clicked() {
+                    self.bk.projekte = None;
+                    self.bk.sichern();
                 }
             });
-            let n = crate::backup::collect(self.bk_dir.as_deref()).len();
-            ui.label(RichText::new(format!("{} Dateien werden gesichert (plus offene Projekte).", n)).small().color(MUTED));
+            let n = crate::backup::collect(self.bk.projekte.as_deref()).len();
+            let o = self.offene().len();
+            ui.label(RichText::new(format!("{n} Dateien und {o} offene {} werden gesichert.", if o == 1 { "Projekt" } else { "Projekte" })).small().color(MUTED));
             ui.add_space(6.0);
-            if accent_button(ui, "⬇  Sicherung erstellen…", acc).clicked() {
-                let (y, mo, d, _, _, _) = crate::backup::civil(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0));
-                if let Some(p) = rfd::FileDialog::new().add_filter("Chiply-Sicherung", &["zip"]).set_file_name(format!("Chiply-Sicherung_{:04}-{:02}-{:02}.zip", y, mo, d)).save_file() {
-                    let open: Vec<_> = [self.dreh.backup_entry(), self.fraes.backup_entry(), self.laser.backup_entry()].into_iter().flatten().collect();
-                    self.bk_msg = Some(match crate::backup::create(&p, &open, self.bk_dir.as_deref()) {
-                        Ok(s) => (true, format!("Gesichert: {} Dateien ({} Projekte, {:.0} kB) → {}", s.files, s.projects, s.bytes as f64 / 1024.0, p.display())),
-                        Err(e) => (false, format!("Sicherung fehlgeschlagen: {}", e)),
-                    });
-                }
+            if accent_button(ui, "Sicherung erstellen…", acc).clicked() {
+                self.sichern_dialog();
             }
         });
         ui.add_space(12.0);
         card(ui, |ui| {
-            section(ui, "Aus Sicherung wiederherstellen", "Stellt Einstellungen und Werkzeuge wieder her. Der aktuelle Stand wird vorher automatisch gesichert (Ordner „Sicherungen“).");
-            if ui.button("📂  Sicherung auswählen…").clicked() {
-                if let Some(p) = rfd::FileDialog::new().add_filter("Chiply-Sicherung", &["zip"]).pick_file() {
-                    match crate::backup::inspect(&p) {
-                        Ok(i) => {
-                            self.bk_inspect = Some((p, i));
-                            self.bk_msg = None;
+            section(ui, "Automatisch sichern", "Beim Beenden sichert Chiply alle Einstellungen und offenen Projekte, wenn sich etwas geändert hat. In OneDrive oder auf einem anderen Laufwerk hast du sie auch auf einem neuen Rechner.");
+            let mut an = self.bk.auto.is_some();
+            ui.horizontal(|ui| {
+                if ui.checkbox(&mut an, "An").changed() {
+                    self.bk.auto = if an { crate::backup::auto_vorschlag() } else { None };
+                    self.bk.sichern();
+                }
+                if let Some(d) = self.bk.auto.clone() {
+                    ui.label(RichText::new(d.display().to_string()).monospace());
+                    if ui.button("Ordner ändern…").clicked() {
+                        if let Some(n) = rfd::FileDialog::new().pick_folder() {
+                            self.bk.auto = Some(n);
+                            self.bk.sichern();
                         }
-                        Err(e) => self.bk_msg = Some((false, e)),
                     }
                 }
+            });
+            if let Some(d) = &self.bk.auto {
+                // nur ab und zu nachsehen, der Ordner kann in der Cloud liegen
+                let id = egui::Id::new("bk_auto_liste");
+                let t = ui.input(|i| i.time);
+                let l: (f64, Vec<PathBuf>) = ui.data(|x| x.get_temp(id)).filter(|x: &(f64, Vec<PathBuf>)| t - x.0 < 5.0).unwrap_or_else(|| (t, crate::backup::automatische(d)));
+                ui.data_mut(|x| x.insert_temp(id, l.clone()));
+                if l.1.is_empty() {
+                    ui.label(RichText::new("Noch keine automatische Sicherung vorhanden.").small().color(MUTED));
+                }
+                ui.horizontal_wrapped(|ui| {
+                    for p in l.1.iter().take(6) {
+                        let n = p.file_stem().unwrap_or_default().to_string_lossy().replace("Chiply-Sicherung_auto_", "");
+                        let n = n.split_once('_').map_or(n.clone(), |(a, b)| { let d: Vec<&str> = a.split('-').collect(); format!("{}.{}.{} {}:{}", d.get(2).unwrap_or(&""), d.get(1).unwrap_or(&""), d[0], b.get(..2).unwrap_or(""), b.get(2..4).unwrap_or("")) });
+                        if ui.button(n).on_hover_text("Diese Sicherung unten zum Wiederherstellen öffnen (Zeit in UTC)").clicked() {
+                            wahl = Some(p.clone());
+                        }
+                    }
+                });
+            }
+        });
+        ui.add_space(12.0);
+        card(ui, |ui| {
+            section(ui, "Aus Sicherung wiederherstellen", "Holt Einstellungen, Maschinen, Werkzeuge, Werkstoffe, Laser-Materialien und die offenen Projekte zurück, auch auf einem neuen Rechner. Der jetzige Stand wird vorher gesichert.");
+            if ui.button("Sicherung auswählen…").clicked() {
+                self.waehlen_dialog();
+            }
+            if let Some(p) = wahl {
+                self.pruefen(p);
             }
             let mut do_restore = false;
             if let Some((p, ins)) = &self.bk_inspect {
@@ -850,30 +1023,19 @@ impl Shell {
                     }
                 });
                 ui.checkbox(&mut self.bk_to_orig, "Projektdateien an den ursprünglichen Ort zurückschreiben").on_hover_text("Vorhandene Dateien dort werden überschrieben. Ohne Haken landen die Projekte im Ordner „Chiply wiederhergestellt“ in deinen Dokumenten – nichts wird überschrieben.");
-                if accent_button(ui, "↺  Jetzt wiederherstellen", acc).clicked() {
+                if accent_button(ui, "Wiederherstellen und neu starten", acc).clicked() {
                     do_restore = true;
                 }
             }
             if do_restore {
-                if let Some((_, ins)) = self.bk_inspect.take() {
-                    let docs = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from).unwrap_or_default().join("Documents").join("Chiply wiederhergestellt");
-                    self.bk_msg = Some(match crate::backup::restore(&ins, self.bk_to_orig, &docs) {
-                        Ok(m) => {
-                            self.bk_restart = true;
-                            (true, m)
+                if let Some((p, _)) = self.bk_inspect.take() {
+                    match crate::backup::vormerken(&p, self.bk_to_orig) {
+                        Ok(()) => {
+                            self.neustart = true;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
-                        Err(e) => (false, format!("Wiederherstellen fehlgeschlagen: {}", e)),
-                    });
-                }
-            }
-            if self.bk_restart {
-                ui.add_space(6.0);
-                ui.label(RichText::new("Damit alle Einstellungen gelten, Chiply neu starten.").color(TEXT));
-                if accent_button(ui, "Chiply neu starten", acc).clicked() {
-                    if let Ok(exe) = std::env::current_exe() {
-                        let _ = std::process::Command::new(exe).spawn();
+                        Err(e) => self.bk_msg = Some((false, format!("Wiederherstellen fehlgeschlagen: {e}"))),
                     }
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             }
         });
@@ -886,7 +1048,7 @@ impl Shell {
         }
         ui.add_space(8.0);
         if let Some(d) = crate::backup::auto_dir() {
-            ui.label(RichText::new(format!("Automatische Sicherungen: {}", d.display())).small().color(MUTED));
+            ui.label(RichText::new(format!("Sicherungen vor jedem Wiederherstellen: {}", d.display())).small().color(MUTED));
         }
     }
 }
@@ -966,11 +1128,16 @@ impl eframe::App for Shell {
 
         ctx.style_mut(|s| s.visuals.panel_fill = PAGE_BG);
         self.tab_leiste(ctx);
+        self.menue(ctx);
         let sk = self.dreh.in_sketch();
         if sk {
             self.page = Page::Skizze;
         }
         self.was_sketch = sk;
+        if self.page != Page::Fraesen {
+            self.fraes.dock_weg();
+        }
+        self.fraes.dock_pause = self.tab_zu.is_some() || self.dreh.upd_open || self.dreh.about_open;
         match self.page {
             Page::Skizze if sk => eframe::App::update(&mut self.dreh, ctx, frame),
             Page::Skizze | Page::Start => self.start_seite(ctx),
@@ -991,7 +1158,7 @@ impl eframe::App for Shell {
             self.page = Page::Laser;
         }
         let machine = self.dreh.machine_connected() || self.fraes.machine_connected() || self.laser.machine_connected();
-        let open: Vec<_> = if self.dreh.update_ready() { [self.dreh.backup_entry(), self.fraes.backup_entry(), self.laser.backup_entry()].into_iter().flatten().collect() } else { Vec::new() };
+        let open: Vec<_> = if self.dreh.update_ready() { self.offene() } else { Vec::new() };
         self.dreh.update_card(ctx, machine, &open);
         // heller Modus: alle Farben dieses Bildes umrechnen
         theme::apply(ctx);
@@ -1006,6 +1173,19 @@ impl eframe::App for Shell {
         eframe::App::on_exit(&mut self.dreh, gl);
         eframe::App::on_exit(&mut self.fraes, gl);
         self.laser.beenden();
+        if !crate::backup::vorgemerkt() {
+            if let Some(d) = &self.bk.auto {
+                match crate::backup::automatisch(d, &self.offene()) {
+                    Ok(_) => {}
+                    Err(e) => crate::log(&format!("Automatische Sicherung: {e}")),
+                }
+            }
+        }
+        if self.neustart {
+            if let Ok(exe) = std::env::current_exe() {
+                let _ = std::process::Command::new(exe).spawn();
+            }
+        }
     }
 }
 

@@ -27,6 +27,159 @@ pub fn auto_dir() -> Option<PathBuf> {
 
 const PROJ_EXT: [&str; 8] = ["dcam", "fcam", "lcam", "dxf", "step", "stp", "nc", "gcode"];
 
+type Offen = [(String, Vec<u8>, Option<PathBuf>)];
+
+/// Gleichnamige offene Projekte auseinanderhalten, damit keines verloren geht
+pub fn eindeutig(l: Vec<(String, Vec<u8>, Option<PathBuf>)>) -> Vec<(String, Vec<u8>, Option<PathBuf>)> {
+    let mut da = std::collections::HashSet::new();
+    l.into_iter().map(|(n, d, p)| {
+        let (stamm, end) = n.rsplit_once('.').map_or((n.clone(), String::new()), |(a, b)| (a.to_string(), format!(".{b}")));
+        let mut neu = n.clone();
+        let mut i = 2;
+        while !da.insert(neu.to_lowercase()) {
+            neu = format!("{stamm} ({i}){end}");
+            i += 1;
+        }
+        (neu, d, p)
+    }).collect()
+}
+
+// ------------------------------------------------------------------ Einstellungen der Sicherung
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct Einst {
+    /// Ordner, dessen Projekte mitgesichert werden
+    pub projekte: Option<PathBuf>,
+    /// Ordner für die automatische Sicherung, None = aus
+    pub auto: Option<PathBuf>,
+}
+
+fn einst_datei() -> Option<PathBuf> {
+    config_dirs().into_iter().find(|(n, _)| *n == "SpanCAM").map(|(_, p)| p.join("sicherung.txt"))
+}
+
+/// OneDrive, wenn es das gibt, sonst Dokumente: dort überlebt die Sicherung auch einen neuen Rechner
+pub fn auto_vorschlag() -> Option<PathBuf> {
+    let one = std::env::var_os("OneDrive").map(PathBuf::from).filter(|p| p.is_dir());
+    one.or_else(|| std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(|h| PathBuf::from(h).join("Documents"))).map(|d| d.join("Chiply-Sicherungen"))
+}
+
+impl Einst {
+    fn aus(s: &str) -> Einst {
+        let f = |k: &str| s.lines().find_map(|l| l.strip_prefix(k)).map(|v| v.trim().to_string());
+        let auto = match f("automatisch=") {
+            Some(v) if v.is_empty() || v == "aus" => None,
+            Some(v) => Some(PathBuf::from(v)),
+            None => auto_vorschlag(),
+        };
+        Einst { projekte: f("projektordner=").filter(|v| !v.is_empty()).map(PathBuf::from), auto }
+    }
+    pub fn laden() -> Einst {
+        Einst::aus(&einst_datei().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default())
+    }
+    pub fn sichern(&self) {
+        if let Some(p) = einst_datei() {
+            let _ = std::fs::create_dir_all(p.parent().unwrap());
+            let t = |o: &Option<PathBuf>| o.as_ref().map(|d| d.display().to_string());
+            let _ = std::fs::write(p, format!("projektordner={}\nautomatisch={}\n", t(&self.projekte).unwrap_or_default(), t(&self.auto).unwrap_or("aus".into())));
+        }
+    }
+}
+
+// ------------------------------------------------------------------ automatische Sicherung
+
+const AUTO: &str = "Chiply-Sicherung_auto_";
+
+/// automatische Sicherungen, neueste zuerst
+pub fn automatische(dir: &Path) -> Vec<PathBuf> {
+    let mut l: Vec<PathBuf> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.file_name().map_or(false, |n| { let n = n.to_string_lossy(); n.starts_with(AUTO) && n.ends_with(".zip") })).collect();
+    l.sort();
+    l.reverse();
+    l
+}
+
+/// was sich nur ändern muss, damit eine neue Sicherung lohnt
+fn abdruck(e: &[(String, Vec<u8>)]) -> Vec<(String, u32)> {
+    let mut l: Vec<(String, u32)> = e.iter().filter(|(n, _)| n != "sicherung.txt" && !n.contains("Vor dem Update/")).map(|(n, d)| (n.clone(), crc32(d))).collect();
+    l.sort();
+    l
+}
+
+/// Beim Beenden: sichern, wenn sich seit dem letzten Mal etwas geändert hat, und alte aufräumen.
+/// Die neuesten 20 bleiben immer, ältere eine je Tag, höchstens 60 Tage.
+pub fn automatisch(dir: &Path, open: &Offen) -> Result<Option<PathBuf>, String> {
+    let alte = automatische(dir);
+    let (y, mo, d, h, mi, s) = civil(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0));
+    let ziel = dir.join(format!("{AUTO}{y:04}-{mo:02}-{d:02}_{h:02}{mi:02}{s:02}.zip"));
+    let tmp = dir.join("Chiply-Sicherung.neu");
+    create(&tmp, open, None)?;
+    let gleich = std::fs::read(&tmp).ok().and_then(|n| read_zip(&n).ok()).zip(alte.first().and_then(|a| std::fs::read(a).ok()).and_then(|a| read_zip(&a).ok())).map_or(false, |(n, a)| abdruck(&n) == abdruck(&a));
+    if gleich {
+        let _ = std::fs::remove_file(&tmp);
+        return Ok(None);
+    }
+    std::fs::rename(&tmp, &ziel).map_err(|e| e.to_string())?;
+    let tag = |p: &Path| p.file_name().unwrap_or_default().to_string_lossy()[AUTO.len()..].chars().take(10).collect::<String>();
+    let mut tage = std::collections::BTreeSet::new();
+    for (i, p) in automatische(dir).iter().enumerate() {
+        let neu = tage.insert(tag(p));
+        if i >= 20 && (!neu || tage.len() > 60) {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+    Ok(Some(ziel))
+}
+
+// ------------------------------------------------------------------ Wiederherstellen beim nächsten Start
+
+/// Beim Beenden schreiben alle Bereiche ihre Daten. Darum wird erst beim nächsten Start eingespielt,
+/// bevor irgendetwas gelesen ist, sonst wäre das Wiederhergestellte gleich wieder überschrieben.
+pub fn vormerken(zip: &Path, to_orig: bool) -> Result<(), String> {
+    let d = auto_dir().ok_or("Kein Einstellungsordner")?;
+    std::fs::create_dir_all(&d).map_err(|e| e.to_string())?;
+    std::fs::copy(zip, d.join("einspielen.zip")).map_err(|e| e.to_string())?;
+    std::fs::write(d.join("einspielen.txt"), if to_orig { "ursprung" } else { "ordner" }).map_err(|e| e.to_string())
+}
+
+pub fn vorgemerkt() -> bool {
+    auto_dir().map_or(false, |d| d.join("einspielen.txt").exists())
+}
+
+fn projekt_ziel() -> PathBuf {
+    std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from).unwrap_or_default().join("Documents").join("Chiply wiederhergestellt")
+}
+
+/// Vorgemerkte Sicherung einspielen (nur einmal). Die offenen Projekte gehen danach wieder auf.
+pub fn einspielen() -> Option<(bool, String)> {
+    let d = auto_dir()?;
+    let art = std::fs::read_to_string(d.join("einspielen.txt")).ok()?;
+    let _ = std::fs::remove_file(d.join("einspielen.txt"));
+    let zip = d.join("einspielen.zip");
+    let r = inspect(&zip).and_then(|i| {
+        let t = restore(&i, art.trim() == "ursprung", &projekt_ziel())?;
+        let offen: Vec<_> = i.entries.iter().filter_map(|(n, d)| n.strip_prefix("projekte/offen/").map(|k| (k.to_string(), d.clone(), i.projects.iter().find(|p| p.0 == *n).and_then(|p| p.1.clone()).filter(|p| p.exists())))).collect();
+        if let (Some(c), false) = (config_dirs().into_iter().find(|c| c.0 == "DrehCAM"), offen.is_empty()) {
+            let _ = crate::update::save_open(&c.1, &offen);
+        }
+        Ok(t)
+    });
+    let _ = std::fs::remove_file(zip);
+    let r = match r {
+        Ok(t) => (true, t),
+        Err(e) => (false, format!("Wiederherstellen fehlgeschlagen: {e}")),
+    };
+    let _ = std::fs::write(d.join("ergebnis.txt"), format!("{}\n{}", r.0, r.1));
+    Some(r)
+}
+
+/// Ergebnis für die Anzeige nach dem Neustart (nur einmal)
+pub fn ergebnis() -> Option<(bool, String)> {
+    let f = auto_dir()?.join("ergebnis.txt");
+    let s = std::fs::read_to_string(&f).ok()?;
+    let _ = std::fs::remove_file(f);
+    s.split_once('\n').map(|(a, b)| (a == "true", b.to_string()))
+}
+
 // ------------------------------------------------------------------ CRC32 / ZIP
 
 fn crc32(data: &[u8]) -> u32 {
@@ -364,6 +517,9 @@ mod tests {
 
     #[test]
     fn backup_and_restore() {
+        let l = eindeutig(vec![("a.dcam".into(), vec![1], None), ("A.dcam".into(), vec![2], None), ("b".into(), vec![3], None)]);
+        assert_eq!(l.iter().map(|x| x.0.as_str()).collect::<Vec<_>>(), ["a.dcam", "A (2).dcam", "b"]);
+        assert_eq!(Einst::aus("projektordner=/x\nautomatisch=aus\n"), Einst { projekte: Some("/x".into()), auto: None });
         let tmp = std::env::temp_dir().join(format!("spancam_bk_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
@@ -385,6 +541,37 @@ mod tests {
         restore(&ins, false, &out).unwrap();
         assert_eq!(std::fs::read_to_string(cfg.join("maschine.json")).unwrap(), "{\"name\":\"Test\"}");
         assert_eq!(std::fs::read_to_string(out.join("offen").join("welle.dcam")).unwrap(), "projekt");
+        // Neuer Rechner: alles weg, beim nächsten Start aus der Sicherung wieder da
+        std::env::set_var("HOME", &tmp);
+        std::env::set_var("USERPROFILE", &tmp);
+        for (_, d) in config_dirs() {
+            let _ = std::fs::remove_dir_all(d);
+        }
+        assert!(einspielen().is_none());
+        vormerken(&zip, false).unwrap();
+        // was beim Beenden noch geschrieben wird, darf nicht gewinnen
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::write(cfg.join("maschine.json"), "alt").unwrap();
+        assert!(vorgemerkt() && einspielen().unwrap().0 && !vorgemerkt());
+        assert_eq!(std::fs::read_to_string(cfg.join("maschine.json")).unwrap(), "{\"name\":\"Test\"}");
+        assert!(ergebnis().unwrap().0 && ergebnis().is_none());
+        assert_eq!(crate::update::take_open(&cfg).len(), 1);
+        // automatische Sicherung: nur, wenn sich etwas geändert hat
+        let auto = tmp.join("auto");
+        assert!(automatisch(&auto, &[]).unwrap().is_some());
+        assert!(automatisch(&auto, &[]).unwrap().is_none());
+        // aufräumen: die neuesten 20 und von älteren Tagen je eine
+        for t in 1..=28 {
+            for h in [10, 11] {
+                std::fs::write(auto.join(format!("{AUTO}2020-01-{t:02}_{h}0000.zip")), "x").unwrap();
+            }
+        }
+        std::fs::write(auto.join("meine Datei.zip"), "x").unwrap();
+        std::fs::write(cfg.join("maschine.json"), "neu").unwrap();
+        assert!(automatisch(&auto, &[]).unwrap().is_some());
+        let l = automatische(&auto);
+        assert!(l.len() >= 28 && l.len() < 45, "{}", l.len());
+        assert!(auto.join("meine Datei.zip").exists());
         // Sicherheitskopie wurde angelegt
         assert!(auto_dir().unwrap().read_dir().unwrap().count() >= 1);
         let _ = std::fs::remove_dir_all(&tmp);

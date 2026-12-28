@@ -71,9 +71,9 @@ impl KameraUi {
     }
 
     /// neues Kamerabild abholen, wenn die Kamera gebraucht wird
-    pub fn bild_holen(&mut self, ctx: &egui::Context, g: &Geraet) {
+    pub fn bild_holen(&mut self, ctx: &egui::Context, g: &Geraet, live: bool) {
         let k = &g.kamera;
-        let braucht = !k.name.is_empty() && (k.an && k.kalib.is_some() || self.punkte.is_some());
+        let braucht = !k.name.is_empty() && (k.an && k.kalib.is_some() || self.punkte.is_some() || live);
         if !braucht {
             self.quelle = None;
             return;
@@ -96,7 +96,7 @@ impl KameraUi {
             Some(t) => t.set(im, egui::TextureOptions::LINEAR),
             None => *t = Some(ctx.load_texture(n, im, egui::TextureOptions::LINEAR)),
         };
-        if self.punkte.is_some() {
+        if self.punkte.is_some() || live {
             setzen(&mut self.roh_tex, "kamera_roh", farbe(b.w, b.h, &b.rgb));
         }
         if let (Some(c), true) = (k.kalib, k.an) {
@@ -122,6 +122,37 @@ impl KameraUi {
 }
 
 impl App {
+    /// Live-Bild der Webcam, unentzerrt. Geht auch ohne Einmessen.
+    pub(super) fn live_fenster(&mut self, ctx: &egui::Context, platz: Rect) {
+        if !self.g().kamera.live {
+            return;
+        }
+        let mut offen = true;
+        let v = self.kamera.roh.as_ref().map_or(0.75, |b| b.h as f32 / b.w.max(1) as f32);
+        egui::Window::new("Live-Bild").id(Id::new("kamera_live")).open(&mut offen).collapsible(true).resizable(true).default_width(360.0).default_pos(platz.right_top() + Vec2::new(-390.0, 10.0)).constrain_to(platz).show(ctx, |ui| {
+            let b = ui.available_width().max(160.0);
+            let (r, _) = ui.allocate_exact_size(Vec2::new(b, b * v), Sense::hover());
+            crate::theme::protect(r);
+            let p = ui.painter();
+            p.rect_filled(r, 0.0, Color32::BLACK);
+            let alt = self.kamera.letzte.map_or(true, |t| t.elapsed() > Duration::from_secs(3));
+            if let Some(t) = self.kamera.roh_tex.as_ref().filter(|_| !alt || self.kamera.fehler.is_none()) {
+                p.image(t.id(), r, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+                if alt {
+                    p.text(r.left_top() + Vec2::splat(8.0), Align2::LEFT_TOP, "kein neues Bild", FontId::proportional(14.0), Color32::from_rgb(255, 200, 80));
+                }
+            } else {
+                let t = self.kamera.fehler.clone().unwrap_or_else(|| "Kamera wird geöffnet …".into());
+                let g = p.layout(t, FontId::proportional(14.0), Color32::from_gray(210), r.width() - 20.0);
+                p.galley(r.center() - g.size() / 2.0, g, Color32::from_gray(210));
+            }
+        });
+        ctx.request_repaint_after(Duration::from_millis(500));
+        if !offen {
+            self.g_mut().kamera.live = false;
+        }
+    }
+
     /// Abschnitt in den Geräteeinstellungen
     pub(super) fn kamera_ein(&mut self, ui: &mut egui::Ui) {
         if self.kamera.liste.is_none() {

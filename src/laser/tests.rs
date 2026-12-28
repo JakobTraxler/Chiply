@@ -277,7 +277,7 @@ fn test_programs() {
 #[test]
 fn frame_runs_without_laser() {
     let g = Geraet::default();
-    let j = test::fuge(P::new(10.0, 20.0), 20.0, &wert(50.0, 10.0, 1), &g, None).rahmen_fahren(100.0).unwrap();
+    let j = test::fuge(P::new(10.0, 20.0), 20.0, &wert(50.0, 10.0, 1), &g, None).rahmen_fahren(100.0, g.feld).unwrap();
     let c = j.gcode(&g, "Rahmen");
     assert!(!c.contains("M3") && !c.contains("M4"));
     assert!(lesen(&c).iter().all(|l| l.2 == 0.0));
@@ -411,4 +411,38 @@ fn camera_formats() {
     o.extend(&b[i..]);
     let f = umrechnen("MJPG", 16, 16, &o).expect("JPEG ohne Tabellen");
     assert!((f.rgb[0] as i32 - 200).abs() < 8 && (f.rgb[1] as i32 - 60).abs() < 8);
+}
+
+#[test]
+fn skewed_workpiece() {
+    let (g, m) = (Geraet::default(), Material::default());
+    // Kante 7° schräg, in beide Richtungen und auch senkrecht angeklickt
+    let (s, c) = 7f64.to_radians().sin_cos();
+    let o = P::new(100.0, 60.0);
+    for d in [P::new(c, s), P::new(-c, -s), P::new(-s, c), P::new(s, -c)] {
+        assert!((Lage::aus_kante(o, o.add(d.mul(80.0))).unwrap().w - 7.0).abs() < 1e-9);
+    }
+    assert!(Lage::aus_kante(o, o).is_none());
+    let recht = |x: f64, y: f64| Teil::vektor("r", vec![crate::fraes::dxf::RawPath { pts: vec![P::new(x, y), P::new(x + 40.0, y), P::new(x + 40.0, y + 20.0), P::new(x, y + 20.0)], closed: true, circle: None }], Art::Linie).unwrap();
+    let mut p = Projekt { teile: vec![recht(10.0, 10.0), recht(60.0, 10.0)], ..Default::default() };
+    p.umlegen(Lage { p: o, w: 7.0, abstand: 5.0 });
+    // vordere linke Ecke 5 mm von beiden Kanten, zweites Teil 50 mm weiter entlang der Kante
+    let e = p.teile[0].ecken()[0];
+    assert!(e.dist(P::new(100.0 + 5.0 * c - 5.0 * s, 60.0 + 5.0 * s + 5.0 * c)) < 1e-9);
+    assert!(p.teile[1].ecken()[0].dist(e.add(P::new(50.0 * c, 50.0 * s))) < 1e-9);
+    // der G-Code liegt genauso schräg
+    let j = p.job(&m, &g, &|| true).unwrap();
+    let w = lesen(&j.gcode(&g, "x"));
+    assert!(w.iter().filter(|l| l.2 > 0.0 && l.0.dist(l.1) > 30.0).all(|l| { let a = l.1.sub(l.0).angle().to_degrees().rem_euclid(180.0); (a - 7.0).abs() < 0.05 }));
+    assert!(w.iter().any(|l| l.2 > 0.0 && l.0.dist(l.1) > 30.0));
+    // der Rahmen auch
+    let q = j.rahmen_ecken(g.feld).unwrap();
+    assert!(q[0].dist(e) < 0.01 && (q[0].dist(q[1]) - 90.0).abs() < 0.01 && (q[1].dist(q[2]) - 20.0).abs() < 0.01);
+    // am Rand gerade, damit nichts aus dem Bauraum fährt
+    p.umlegen(Lage { p: P::new(3.0, 1.0), w: 7.0, abstand: 0.0 });
+    let q = p.job(&m, &g, &|| true).unwrap().rahmen_ecken(g.feld).unwrap();
+    assert!(q.iter().all(|q| q.x >= 0.0 && q.y >= 0.0));
+    // und wieder zurück
+    p.umlegen(Lage { p: P::new(10.0, 10.0), w: 0.0, abstand: 0.0 });
+    assert!(p.teile[0].ecken()[0].dist(P::new(10.0, 10.0)) < 1e-9 && p.teile[1].ecken()[0].dist(P::new(60.0, 10.0)) < 1e-9);
 }

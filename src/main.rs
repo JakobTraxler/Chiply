@@ -18,6 +18,7 @@ mod gl3d;
 #[cfg(not(test))]
 mod icons;
 mod laser;
+mod layout;
 mod lathe;
 mod profile;
 mod sender;
@@ -74,6 +75,10 @@ fn main() -> eframe::Result<()> {
             log("Nächster Start mit OpenGL");
         }
     }));
+    // eine vorgemerkte Sicherung einspielen, bevor irgendetwas gelesen wird
+    if let Some(m) = backup::einspielen() {
+        log(&m.1);
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Chiply – Drehen & Fräsen")

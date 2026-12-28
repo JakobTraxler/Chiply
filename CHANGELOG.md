@@ -2,6 +2,20 @@
 
 Der Abschnitt zur aktuellen Version erscheint auf GitHub und in Chiply unter „Was ist neu?“.
 
+## 0.19.0 (28.12.2026)
+
+- **Layout selbst einrichten:** Gruppen im Menüband mit der Maus verschieben. Baum und Einstellungen am Griff oben auf die andere Seite ziehen, an der Kante breiter oder schmäler machen. Zurücksetzen geht unter „Ansicht“.
+- **Menü links** zum Ausklappen: Startseite, Fräsen, Drehen, Laser, Werkzeugliste, Sicherung und Einstellungen.
+- **Sicherung mit allem:** Werkzeuge, Maschinen, Werkstoffe, Laser-Materialien, Layout und die Projekte aus allen offenen Tabs. Nach dem Wiederherstellen startet Chiply neu und öffnet die Projekte wieder, auch auf einem neuen Rechner.
+- **Automatische Sicherung** beim Beenden, wenn sich etwas geändert hat. Gibt es OneDrive, liegt sie dort, sonst in Dokumente. Ordner ändern oder abschalten: Einstellungen › Sicherung.
+- **Behoben:** Wiederhergestellte Daten konnten beim Neustart gleich wieder überschrieben werden. Gesichert und nach einem Update geöffnet wurde nur das Projekt im sichtbaren Tab.
+- **Estlcam im Reiter „Maschine“ (Fräsen):** Das Estlcam-CNC-Fenster liegt genau in diesem Reiter und wandert mit. Estlcam bleibt ein eigenes Programm und läuft weiter, wenn Chiply geschlossen wird. Noch in Erprobung. Umschalten auf den eingebauten Sender mit „Chiply (grblHAL)“.
+- **Laser, Nullpunkt im Kamerabild:** Punkt anklicken, alle Teile wandern dorthin. „Schief ausrichten“: Ecke und einen zweiten Punkt auf der Kante anklicken, Teile und G-Code drehen sich mit. „Rahmen abfahren“ folgt der schrägen Lage.
+- **Laser, Live-Bild** der Webcam im Reiter „Maschine“, auch ohne Einmessen.
+- **Laser, Spiegel einstellen:** Schritt für Schritt mit Bild. Der Kopf fährt an die Prüfstellen, dort löst du einen Puls aus.
+- **Laser freigeben und Testpuls** stehen jetzt oben im Reiter „Maschine“.
+- Weiterhin gilt: Der Laser-Bereich ist noch nicht an einem echten Laser getestet. Mit kleiner Leistung und einem Reststück anfangen.
+
 ## 0.18.0 (28.12.2026)
 
 - **Neue Oberfläche:** Oben stehen große Reiter (Datei, Skizze, CAM, Simulation, Maschine, Ansicht), darunter die Knöpfe in benannten Gruppen. Links zeigt ein Baum das Teil und alle Bearbeitungen, rechts stehen Werkzeuge und Einstellungen der Auswahl. Die beiden alten Leisten links und die Leiste unten sind weg.

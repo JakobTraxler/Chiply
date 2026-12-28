@@ -271,7 +271,7 @@ pub struct App {
     /// von Hand gesucht: auch „aktuell“ und Fehler melden, übersprungene Version zeigen
     upd_manual: bool,
     upd_notes: bool,
-    about_open: bool,
+    pub about_open: bool,
     lib_sel: usize,
     lib_draw: bool,
     /// Reiter im Werkzeug-Editor: 0 Allgemein, 1 Platte, 2 Halter, 3 Schnittdaten
@@ -1399,6 +1399,10 @@ impl App {
 
     /// Aktuelles Projekt für die Sicherung (Dateiname, Inhalt, Pfad)
     pub fn backup_entry(&self) -> Option<(String, Vec<u8>, Option<PathBuf>)> {
+        // das leere Beispielteil vom Programmstart ist nichts wert
+        if self.p.name == "Skizze" && self.p.ops.is_empty() && self.undo.is_empty() && self.proj_path.is_none() {
+            return None;
+        }
         if self.p.ops.is_empty() && self.p.base.segs.is_empty() && self.p.sketch.is_none() {
             return None;
         }
@@ -6972,6 +6976,7 @@ impl App {
         let (hu, hr, ist3) = (!self.undo.is_empty(), !self.redo.is_empty(), self.d3);
         let zeichnung = self.mode != Mode::Maschine;
         let verb = if st.connected { (Color32::from_rgb(70, 200, 120), format!("{} {}", st.port, st.state)) } else { (Color32::from_rgb(110, 116, 128), "Nicht verbunden".to_string()) };
+        crate::band::bereich(if self.sk_mode && self.sk_mill { "Zeichnen" } else { "Drehen" });
         let neu = leiste(ctx, jetzt, |ui| {
             if !skizze {
                 verbindung(ui, verb.0, &verb.1);
@@ -7111,7 +7116,10 @@ impl App {
                     }
                 });
             }
-            Reiter::Ansicht => self.band_ansicht(ui),
+            Reiter::Ansicht => {
+                self.band_ansicht(ui);
+                crate::band::layout_gruppe(ui);
+            }
         });
         if undo {
             self.do_undo();

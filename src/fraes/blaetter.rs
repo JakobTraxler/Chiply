@@ -131,6 +131,14 @@ impl App {
         }).collect()
     }
 
+    /// alle offenen Projekte für Sicherung und Update
+    pub fn backup_entries(&self) -> Vec<(String, Vec<u8>, Option<std::path::PathBuf>)> {
+        let andere = self.blaetter.alle.iter().flatten().filter(|b| !b.project.contours.is_empty() || !b.project.ops.is_empty()).filter_map(|b| {
+            Some((format!("{}.fcam", name(&b.project)), super::super::relief::projekt_text(&b.project).ok()?.into_bytes(), None))
+        });
+        self.backup_entry().into_iter().chain(andere).collect()
+    }
+
     /// Projekt zeigen; false, wenn das gerade nicht geht
     pub fn blatt_zeigen(&mut self, nr: u64) -> bool {
         let Some(i) = self.blaetter.nr.iter().position(|n| *n == nr) else { return false };

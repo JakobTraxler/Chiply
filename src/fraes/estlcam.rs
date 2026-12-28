@@ -59,10 +59,19 @@ pub fn write_numbered(dir: &Path, name: &str, code: &str) -> Result<PathBuf, Str
     Err("Keine freie Nummer für den Dateinamen".into())
 }
 
+/// Estlcam ohne Programm starten
+pub fn oeffnen(exe: &Path) -> Result<(), String> {
+    starten(exe, None)
+}
+
 /// Estlcam mit der Datei starten
 pub fn launch(exe: &Path, file: &Path) -> Result<(), String> {
+    starten(exe, Some(file))
+}
+
+fn starten(exe: &Path, file: Option<&Path>) -> Result<(), String> {
     let mut c = std::process::Command::new(exe);
-    c.arg(file);
+    c.args(file);
     if let Some(d) = exe.parent() {
         c.current_dir(d);
     }
@@ -73,7 +82,7 @@ pub fn launch(exe: &Path, file: &Path) -> Result<(), String> {
             // Programm verlangt Administratorrechte → über die Windows-Shell starten (fragt nach)
             use std::os::windows::process::CommandExt;
             std::process::Command::new("cmd")
-                .raw_arg(format!("/C start \"\" \"{}\" \"{}\"", exe.display(), file.display()))
+                .raw_arg(format!("/C start \"\" \"{}\"{}", exe.display(), file.map_or(String::new(), |f| format!(" \"{}\"", f.display()))))
                 .creation_flags(0x0800_0000)
                 .spawn()
                 .map(|_| ())

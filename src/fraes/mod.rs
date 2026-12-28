@@ -7,6 +7,7 @@ pub mod anordnen;
 pub mod auto;
 pub mod cam;
 pub mod dxf;
+pub mod dock;
 pub mod estlcam;
 pub mod flach;
 pub mod gcode;

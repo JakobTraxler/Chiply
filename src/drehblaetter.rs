@@ -147,6 +147,15 @@ impl App {
         }).collect()
     }
 
+    /// alle offenen Projekte für Sicherung und Update
+    pub fn backup_entries(&self) -> Vec<(String, Vec<u8>, Option<std::path::PathBuf>)> {
+        let andere = self.blaetter.alle.iter().flatten().filter(|b| !(b.p.ops.is_empty() && b.p.base.segs.is_empty() && b.p.sketch.is_none())).filter_map(|b| {
+            let n = b.proj_path.as_ref().and_then(|p| p.file_name()).map_or_else(|| format!("{}.dcam", name(&b.p)), |n| n.to_string_lossy().to_string());
+            Some((n, serde_json::to_vec(&b.p).ok()?, b.proj_path.clone()))
+        });
+        self.backup_entry().into_iter().chain(andere).collect()
+    }
+
     /// Projekt zeigen; false, wenn das gerade nicht geht
     pub fn blatt_zeigen(&mut self, nr: u64) -> bool {
         let Some(i) = self.blaetter.nr.iter().position(|n| *n == nr) else { return false };

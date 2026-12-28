@@ -270,6 +270,11 @@ pub struct App {
     dialog: Option<Dialog>,
     status: String,
     /// letzte Übergabe an Estlcam (Fenster mit den nächsten Schritten)
+    /// Estlcam-Fenster im Reiter „Maschine“
+    dock: super::dock::Dock,
+    dock_an: bool,
+    /// im Rahmen ist ein Fenster offen, das sonst unter Estlcam läge
+    pub dock_pause: bool,
     est_info: Option<EstInfo>,
     est_req: bool,
     box_start: Option<Pos2>,
@@ -331,6 +336,7 @@ fn save_tools(tools: &[Tool]) -> Result<PathBuf, String> {
 }
 
 /// Ergebnis von „Mit Estlcam CNC fräsen“
+#[derive(Clone)]
 struct EstInfo {
     file: PathBuf,
     ok: bool,
@@ -417,6 +423,9 @@ impl App {
             reiter: None,
             prog: None,
             dialog: None,
+            dock: Default::default(),
+            dock_pause: false,
+            dock_an: config_path().and_then(|d| std::fs::read_to_string(d.join("steuerung.txt")).ok()).map_or_else(|| estlcam_exe().is_some(), |s| s.trim() == "estlcam"),
             est_info: None,
             est_req: false,
             status: "DXF-Datei öffnen oder hineinziehen, Konturen anklicken, Bearbeitung zuweisen.".into(),
@@ -1079,7 +1088,10 @@ impl App {
             }
             Some(e)
         });
+        // läuft Estlcam schon, darf kein zweites dazukommen: Nur eines kann mit der Maschine reden
+        let schon = super::dock::Dock::laeuft();
         let res = match &exe {
+            _ if schon => Ok(()),
             Some(e) => super::estlcam::launch(e, &file),
             None => Err("Estlcam12_CNC.exe nicht gefunden".into()),
         };
@@ -1090,10 +1102,110 @@ impl App {
         if let Err(e) = &res {
             lines.push(format!("Estlcam wurde nicht gestartet: {}", e));
         }
+        if schon {
+            lines.insert(0, "Estlcam ist schon offen. Dort die Datei öffnen und mit Strg+V den Pfad einfügen, er liegt in der Zwischenablage.".into());
+        }
         self.est_info = Some(EstInfo { file, ok: res.is_ok(), lines });
+        if self.dock_an {
+            self.mode = Mode::Maschine;
+        }
+    }
+
+    fn dock_setzen(&mut self, an: bool) {
+        self.dock_an = an;
+        if !an {
+            self.dock.loesen();
+        }
+        if let Some(d) = config_path() {
+            let _ = std::fs::create_dir_all(&d);
+            let _ = std::fs::write(d.join("steuerung.txt"), if an { "estlcam" } else { "chiply" });
+        }
+    }
+
+    /// eine andere Seite ist offen
+    pub fn dock_weg(&mut self) {
+        self.dock.weg();
+    }
+
+    fn estlcam_oeffnen(&mut self) {
+        let exe = estlcam_exe().or_else(|| {
+            let e = rfd::FileDialog::new().set_title("Estlcam-Steuerung wählen (Estlcam12_CNC.exe)").add_filter("Estlcam CNC", &["exe"]).pick_file()?;
+            if let Some(d) = config_path() {
+                let _ = std::fs::create_dir_all(&d);
+                let _ = std::fs::write(d.join("estlcam.txt"), e.display().to_string());
+            }
+            Some(e)
+        });
+        if let Some(e) = exe.filter(|_| !super::dock::Dock::laeuft()) {
+            self.status = match super::estlcam::oeffnen(&e) {
+                Ok(_) => "Estlcam wird geöffnet …".into(),
+                Err(e) => format!("Estlcam nicht gestartet: {e}"),
+            };
+        }
+    }
+
+    /// Reiter „Maschine“ mit dem Estlcam-Fenster
+    fn dock_seite(&mut self, ctx: &egui::Context) {
+        use super::dock::{Lage, Zustand};
+        if let Some(i) = self.est_info.clone() {
+            // Hinweise zur Übergabe stehen darüber, ein Fenster läge unter Estlcam
+            egui::TopBottomPanel::top("est_hinweis").show(ctx, |ui| {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(if i.ok { "Programm übergeben" } else { "Programm gespeichert, Estlcam bitte selbst öffnen" }).strong());
+                    ui.label(RichText::new(i.file.display().to_string()).monospace().small());
+                    if ui.button("Pfad kopieren").clicked() {
+                        ui.ctx().copy_text(i.file.display().to_string());
+                    }
+                    if ui.button("Ausblenden").clicked() {
+                        self.est_info = None;
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    for l in &i.lines {
+                        ui.label(RichText::new(format!("•  {l}   ")).size(12.5));
+                    }
+                });
+                ui.add_space(4.0);
+            });
+        }
+        let r = egui::CentralPanel::default().frame(egui::Frame::NONE.fill(Color32::from_rgb(24, 26, 30))).show(ctx, |ui| ui.max_rect()).inner;
+        let k = ctx.pixels_per_point();
+        let px = |v: f32| (v * k).round() as i32;
+        let frei = Lage { x: px(r.left()), y: px(r.top()), b: px(r.right()) - px(r.left()), h: px(r.bottom()) - px(r.top()) };
+        // ein offenes Chiply-Fenster hat Vorrang
+        let z = if self.settings_open || self.dock_pause || egui::Popup::is_any_open(ctx) { self.dock.weg(); return } else { self.dock.zeigen(frei) };
+        ctx.request_repaint_after(std::time::Duration::from_millis(if z == Zustand::Weg { 700 } else { 60 }));
+        let mut los = false;
+        match z {
+            Zustand::Da => {}
+            Zustand::ZuGross => self.status = "Estlcam braucht mehr Platz. Chiply größer machen oder die Knöpfe oben mit Doppelklick auf den Reiter einklappen.".into(),
+            Zustand::Weg | Zustand::Gesperrt => {
+                egui::Area::new(egui::Id::new("est_leer")).order(egui::Order::Middle).pivot(egui::Align2::CENTER_CENTER).fixed_pos(r.center()).show(ctx, |ui| {
+                    ui.set_width(460.0);
+                    ui.vertical_centered(|ui| {
+                        if z == Zustand::Gesperrt {
+                            ui.label(RichText::new("Windows lässt das Andocken nicht zu").size(18.0).strong());
+                            ui.label("Estlcam läuft vermutlich mit Administratorrechten. Starte es ohne, dann legt Chiply es hierher. Du kannst es auch einfach als eigenes Fenster benutzen.");
+                        } else {
+                            ui.label(RichText::new("Estlcam ist nicht offen").size(18.0).strong());
+                            ui.label("Sein Fenster erscheint hier, sobald es läuft. Nullpunkt, Start, Pause und Handrad bleiben in Estlcam.");
+                            ui.add_space(8.0);
+                            los = ui.add(egui::Button::new(RichText::new("Estlcam öffnen").strong().color(crate::theme::ON_ACCENT)).fill(crate::theme::accent()).min_size(egui::vec2(150.0, 34.0))).clicked();
+                        }
+                    });
+                });
+            }
+        }
+        if los {
+            self.estlcam_oeffnen();
+        }
     }
 
     fn est_window(&mut self, ctx: &egui::Context) {
+        if self.dock_an && self.mode == Mode::Maschine {
+            return;
+        }
         let Some(info) = &self.est_info else { return };
         let mut open = true;
         let mut close = false;
@@ -1130,6 +1242,11 @@ impl App {
     }
 
     fn send_to_machine(&mut self) {
+        if self.dock_an {
+            // im Reiter „Maschine“ liegt Estlcam, also geht das Programm dorthin
+            self.est_req = true;
+            return;
+        }
         if self.noch_am_rechnen() {
             return;
         }
@@ -3765,6 +3882,9 @@ impl eframe::App for App {
         }
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| self.fusszeile(ui));
 
+        if !(self.dock_an && self.mode == Mode::Maschine) {
+            self.dock.weg();
+        }
         match self.mode {
             Mode::Cam => {
                 if self.sim_on {
@@ -3785,6 +3905,7 @@ impl eframe::App for App {
                     self.overlays(ctx, r.inner);
                 }
             }
+            Mode::Maschine if self.dock_an => self.dock_seite(ctx),
             Mode::Maschine => {
                 egui::SidePanel::left("mleft").resizable(true).default_width(300.0).show(ctx, |ui| {
                     egui::ScrollArea::vertical().id_salt("mleftscroll").show(ui, |ui| self.machine_left(ui, &st));
@@ -3935,6 +4056,7 @@ impl App {
         let (mut undo, mut redo, mut d3, mut fit) = (false, false, None, false);
         let (hu, hr, ist3, cam) = (!self.undo.is_empty(), !self.redo.is_empty(), self.view.d3, self.mode == Mode::Cam);
         let verb = if st.connected { (Color32::from_rgb(70, 200, 120), format!("{} {}", st.port, st.state)) } else { (Color32::from_rgb(110, 116, 128), "Nicht verbunden".to_string()) };
+        crate::band::bereich("Fräsen");
         let neu = leiste(ctx, jetzt, |ui| {
             verbindung(ui, verb.0, &verb.1);
             ui.add_space(6.0);
@@ -4041,11 +4163,20 @@ impl App {
                 self.band_ansicht(ui);
             }
             Reiter::Maschine => {
+                let est = self.dock_an;
+                gruppe(ui, "Steuerung", |ui| {
+                    if gross(ui, Icon::Machine, "Estlcam", "Das Estlcam-CNC-Programm liegt in diesem Reiter", est, true) && !est {
+                        self.dock_setzen(true);
+                    }
+                    if gross(ui, Icon::Control, "Chiply\n(grblHAL)", "Eingebauter Sender für grblHAL. Das Estlcam-Fenster wird dabei wieder frei, es läuft weiter.", !est, true) && est {
+                        self.dock_setzen(false);
+                    }
+                });
                 gruppe(ui, "Programm", |ui| {
-                    if gross(ui, Icon::Control, "Aus dem CAM\nladen", "Das jetzige Fräsprogramm in den Sender laden", false, !self.project.ops.is_empty()) {
+                    if !est && gross(ui, Icon::Control, "Aus dem CAM\nladen", "Das jetzige Fräsprogramm in den Sender laden", false, !self.project.ops.is_empty()) {
                         self.send_to_machine();
                     }
-                    if gross(ui, Icon::Machine, "Mit Estlcam\nfräsen", "Programm in der Estlcam-Steuerung öffnen", false, !self.project.ops.is_empty()) {
+                    if gross(ui, Icon::GCode, "An Estlcam\nübergeben", "Programm für Estlcam speichern und dort öffnen. Es fährt nichts von selbst los.", false, !self.project.ops.is_empty()) {
                         self.est_req = true;
                     }
                 });
@@ -4055,7 +4186,10 @@ impl App {
                     }
                 });
             }
-            Reiter::Ansicht => self.band_ansicht(ui),
+            Reiter::Ansicht => {
+                self.band_ansicht(ui);
+                crate::band::layout_gruppe(ui);
+            }
         });
         if undo {
             self.do_undo();

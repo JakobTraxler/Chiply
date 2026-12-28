@@ -4,6 +4,7 @@ use crate::icons::{self, Icon};
 use crate::theme;
 use crate::uikit::{BTN, HOVER, LINE, MUTED, TXT};
 use egui::{Align2, Color32, FontId, Pos2, Rect, Response, RichText, Sense, Shape, Stroke, StrokeKind, Ui, Vec2};
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -56,6 +57,75 @@ fn einklappen(zu: bool) {
     if let Some(p) = datei() {
         let _ = std::fs::create_dir_all(p.parent().unwrap());
         let _ = std::fs::write(p, if zu { "zu" } else { "auf" });
+    }
+}
+
+/// Anordnung der Gruppen, solange der Inhalt gezeichnet wird
+struct Reihe {
+    schluessel: String,
+    /// Gruppen vom letzten Bild in Zeichenreihenfolge mit Breite
+    alt: Vec<(String, f32)>,
+    neu: Vec<(String, f32)>,
+    /// linke Kante jeder Gruppe
+    x: Vec<(String, f32)>,
+    links: Pos2,
+    zieht: Option<String>,
+    los: bool,
+}
+
+thread_local! {
+    static REIHE: RefCell<Option<Reihe>> = const { RefCell::new(None) };
+    static BEREICH: RefCell<&'static str> = const { RefCell::new("") };
+}
+
+/// Bereich, für den die eigene Reihenfolge gilt
+pub fn bereich(b: &'static str) {
+    BEREICH.with(|x| *x.borrow_mut() = b);
+}
+
+fn reihe_anfang(ui: &Ui, jetzt: Reiter) {
+    let schluessel = format!("{} {}", BEREICH.with(|b| *b.borrow()), jetzt.name());
+    let alt: Vec<(String, f32)> = ui.data(|d| d.get_temp(egui::Id::new(("band_breiten", &schluessel)))).unwrap_or_default();
+    let namen: Vec<String> = alt.iter().map(|a| a.0.clone()).collect();
+    let links = ui.cursor().min;
+    let mut x = links.x;
+    let lage = crate::layout::ordnen(&namen, crate::layout::lesen().gruppen.get(&schluessel).map_or(&[], |v| v)).into_iter().map(|n| {
+        let w = alt.iter().find(|a| a.0 == n).map_or(0.0, |a| a.1);
+        x += w;
+        (n, x - w)
+    }).collect();
+    REIHE.with(|r| *r.borrow_mut() = Some(Reihe { schluessel, alt, neu: Vec::new(), x: lage, links, zieht: None, los: false }));
+}
+
+fn reihe_ende(ui: &mut Ui) {
+    let Some(r) = REIHE.with(|r| r.borrow_mut().take()) else { return };
+    let ganz: f32 = r.neu.iter().map(|n| n.1).sum();
+    ui.allocate_rect(Rect::from_min_size(r.links, Vec2::new(ganz, 84.0)), Sense::hover());
+    if r.neu != r.alt {
+        // andere Knöpfe als im letzten Bild: gleich noch einmal, jetzt mit den richtigen Breiten
+        ui.data_mut(|d| d.insert_temp(egui::Id::new(("band_breiten", &r.schluessel)), r.neu.clone()));
+        ui.ctx().request_discard("Menüband");
+        ui.ctx().request_repaint();
+        return;
+    }
+    let (Some(n), Some(m)) = (r.zieht, ui.input(|i| i.pointer.interact_pos())) else { return };
+    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+    let breite = |n: &str| r.alt.iter().find(|a| a.0 == n).map_or(0.0, |a| a.1);
+    let ziel = r.x.iter().filter(|(k, x)| m.x > x + breite(k) / 2.0).count();
+    let strich = r.x.get(ziel).map_or(r.links.x + ganz, |g| g.1) - 5.0;
+    let p = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("band_zug")));
+    p.vline(strich.max(r.links.x), r.links.y..=r.links.y + 84.0, Stroke::new(3.0f32, theme::accent()));
+    let g = p.layout_no_wrap(n.clone(), FontId::proportional(13.0), theme::ON_ACCENT);
+    let q = Rect::from_min_size(m + Vec2::new(12.0, 10.0), g.size() + Vec2::new(16.0, 8.0));
+    p.rect_filled(q, 6.0, theme::accent());
+    p.galley(q.min + Vec2::new(8.0, 4.0), g, theme::ON_ACCENT);
+    if r.los {
+        let namen: Vec<String> = r.x.iter().map(|x| x.0.clone()).collect();
+        crate::layout::aendern(|l| {
+            let v = l.gruppen.entry(r.schluessel.clone()).or_default();
+            *v = crate::layout::verschieben(&namen, v, &n, ziel);
+        });
+        ui.ctx().request_repaint();
     }
 }
 
@@ -112,7 +182,9 @@ pub fn leiste(ctx: &egui::Context, jetzt: Reiter, rechts: impl FnOnce(&mut Ui), 
                 }
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = 3.0;
+                    reihe_anfang(ui, jetzt);
                     inhalt(ui);
+                    reihe_ende(ui);
                 });
             });
             // schmales Fenster: Pfeile zu den Knöpfen, die keinen Platz haben
@@ -138,8 +210,41 @@ pub fn leiste(ctx: &egui::Context, jetzt: Reiter, rechts: impl FnOnce(&mut Ui), 
     neu
 }
 
-/// Gruppe mit Namen darunter und Trennstrich rechts
+/// Gruppe mit Namen darunter und Trennstrich rechts. Lässt sich im Menüband mit der Maus verschieben.
 pub fn gruppe(ui: &mut Ui, name: &str, f: impl FnOnce(&mut Ui)) {
+    let lage = REIHE.with(|r| r.borrow().as_ref().map(|r| {
+        let neu: f32 = r.alt.iter().map(|a| a.1).sum();
+        (r.x.iter().find(|x| x.0 == name).map_or(r.links.x + neu, |x| x.1), r.links.y, r.alt.iter().find(|a| a.0 == name).map_or(0.0, |a| a.1))
+    }));
+    let Some((x, y, w)) = lage else {
+        gruppe_malen(ui, name, f);
+        return;
+    };
+    let platz = Rect::from_min_size(Pos2::new(x, y), Vec2::new(w, 84.0));
+    // liegt unter den Knöpfen: Klicks gehen an sie, Ziehen verschiebt die ganze Gruppe
+    let zug = ui.interact(platz, ui.id().with(("gruppe", name)), Sense::drag());
+    if zug.dragged() || zug.drag_stopped() {
+        ui.painter().rect_filled(platz.shrink2(Vec2::new(3.0, 0.0)), theme::rounding(), HOVER);
+    } else if zug.hovered() && ui.input(|i| i.pointer.hover_pos()).map_or(false, |m| m.y > y + 68.0) {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+        zug.clone().on_hover_text("Ziehen verschiebt die Gruppe");
+    }
+    let mut c = ui.new_child(egui::UiBuilder::new().id_salt(("gruppe_ui", name)).max_rect(Rect::from_min_size(platz.min, Vec2::new(4000.0, 84.0))).layout(egui::Layout::left_to_right(egui::Align::Min)));
+    c.spacing_mut().item_spacing.x = 3.0;
+    gruppe_malen(&mut c, name, f);
+    let w = c.min_rect().width();
+    REIHE.with(|r| {
+        if let Some(r) = r.borrow_mut().as_mut() {
+            r.neu.push((name.into(), w));
+            if zug.dragged() || zug.drag_stopped() {
+                r.zieht = Some(name.into());
+                r.los = zug.drag_stopped();
+            }
+        }
+    });
+}
+
+fn gruppe_malen(ui: &mut Ui, name: &str, f: impl FnOnce(&mut Ui)) {
     let oben = ui.cursor().min;
     let r = ui.allocate_ui_with_layout(Vec2::new(0.0, 68.0), egui::Layout::left_to_right(egui::Align::Min), |ui| {
         ui.spacing_mut().item_spacing.x = 3.0;
@@ -153,6 +258,33 @@ pub fn gruppe(ui: &mut Ui, name: &str, f: impl FnOnce(&mut Ui)) {
     ui.painter().galley(Pos2::new(oben.x + (w - g.size().x) / 2.0, oben.y + 70.0), g, MUTED);
     let (q, _) = ui.allocate_exact_size(Vec2::new(9.0, 84.0), Sense::hover());
     ui.painter().vline(q.center().x, q.y_range().shrink(4.0), Stroke::new(1.0f32, LINE));
+}
+
+/// Knöpfe zum Anordnen im Reiter „Ansicht“
+pub fn layout_gruppe(ui: &mut Ui) {
+    gruppe(ui, "Layout", |ui| {
+        let l = crate::layout::lesen();
+        if gross(ui, Icon::Flip, "Seiten\ntauschen", "Baum und Einstellungen tauschen die Seite. Einzeln geht es mit Ziehen am Griff über dem Feld.", l.baum_rechts && l.feld_links, true) {
+            crate::layout::aendern(|l| {
+                let r = !l.baum_rechts;
+                (l.baum_rechts, l.feld_links) = (r, r);
+            });
+        }
+        if gross(ui, Icon::Undo, "Layout\nzurücksetzen", "Alles wieder anordnen wie am Anfang", false, l != crate::layout::Layout { menue: l.menue, ..Default::default() }) {
+            crate::layout::aendern(|l| *l = crate::layout::Layout { menue: l.menue, ..Default::default() });
+            zuruecksetzen(ui.ctx());
+        }
+    });
+}
+
+/// gezogene Breiten vergessen
+fn zuruecksetzen(ctx: &egui::Context) {
+    for i in ["baum", "feld"] {
+        for id in ["mill_baum", "cam_baum", "laser_baum", "mill_rechts", "cam_rechts", "laser_rechts"] {
+            ctx.data_mut(|d| d.remove::<egui::containers::panel::PanelState>(egui::Id::new((i, id))));
+        }
+    }
+    ctx.request_repaint();
 }
 
 /// großer Knopf: Symbol oben, Name darunter (höchstens zwei Zeilen)
@@ -211,25 +343,64 @@ pub fn verbindung(ui: &mut Ui, c: Color32, t: &str) {
 
 // ------------------------------------------------------------------ Baum
 
-/// Rahmen für den Baum links
+/// Rahmen für den Baum
 pub fn baum(ctx: &egui::Context, id: &str, f: impl FnOnce(&mut Ui)) {
-    let w = ctx.viewport_rect().width();
-    egui::SidePanel::left(id.to_string()).resizable(true).default_width(if w < 1250.0 { 190.0 } else { 250.0 }).width_range(150.0..=420.0).frame(egui::Frame::new().fill(FELD).inner_margin(egui::Margin { left: 6, right: 6, top: 8, bottom: 6 })).show(ctx, |ui| {
-        egui::ScrollArea::vertical().id_salt(id.to_string()).auto_shrink([false, false]).show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 1.0;
-            f(ui);
-        });
-    });
+    let w = if ctx.viewport_rect().width() < 1250.0 { 190.0 } else { 250.0 };
+    feld(ctx, "baum", id, crate::layout::lesen().baum_rechts, w, 160.0..=420.0, FELD, 1.0, f);
 }
 
-/// Feld rechts für die Einstellungen
+/// Feld für die Einstellungen
 pub fn rechts(ctx: &egui::Context, id: &str, w: f32, f: impl FnOnce(&mut Ui)) {
-    egui::SidePanel::right(id.to_string()).resizable(false).exact_width(w).frame(egui::Frame::new().fill(ZEILE).inner_margin(egui::Margin { left: 8, right: 6, top: 8, bottom: 6 })).show(ctx, |ui| {
+    feld(ctx, "feld", id, !crate::layout::lesen().feld_links, w, (w - 40.0)..=(w + 220.0), ZEILE, 6.0, f);
+}
+
+/// Feld am Rand: die Kante zieht die Breite, der Griff oben zieht es auf die andere Seite
+fn feld(ctx: &egui::Context, was: &'static str, id: &str, rechts: bool, w: f32, von_bis: std::ops::RangeInclusive<f32>, farbe: Color32, abstand: f32, f: impl FnOnce(&mut Ui)) {
+    let pid = egui::Id::new((was, id));
+    let eigen = crate::layout::lesen().breiten.get(id).copied();
+    let start = eigen.unwrap_or(w).clamp(*von_bis.start(), *von_bis.end());
+    let zieht = ctx.read_response(pid.with("__resize")).map_or((false, false), |r| (r.dragged(), r.drag_stopped()));
+    // ohne eigene Breite folgt das Feld der Fenstergröße
+    if eigen.is_none() && !zieht.0 && !zieht.1 && egui::containers::panel::PanelState::load(ctx, pid).map_or(false, |s| (s.rect.width() - start).abs() > 1.0) {
+        ctx.data_mut(|d| d.remove::<egui::containers::panel::PanelState>(pid));
+    }
+    let p = if rechts { egui::SidePanel::right(pid) } else { egui::SidePanel::left(pid) };
+    let out = p.resizable(true).default_width(start).width_range(von_bis).frame(egui::Frame::new().fill(farbe).inner_margin(egui::Margin { left: 8, right: 6, top: 0, bottom: 6 })).show(ctx, |ui| {
+        let (r, zug) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 13.0), Sense::drag());
+        let zug = zug.on_hover_text("Ziehen setzt das Feld auf die andere Seite");
+        let c = if zug.hovered() || zug.dragged() { TXT } else { LINE };
+        for i in -3..=3 {
+            for j in [-1.5f32, 2.5] {
+                ui.painter().circle_filled(r.center() + Vec2::new(i as f32 * 5.0, j), 1.2, c);
+            }
+        }
+        if zug.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+        }
+        if let (true, Some(m)) = (zug.dragged() || zug.drag_stopped(), ui.input(|i| i.pointer.interact_pos())) {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+            let s = ui.ctx().viewport_rect();
+            let nach = m.x > s.center().x;
+            let b = ui.max_rect().width() + 14.0;
+            let z = Rect::from_min_max(Pos2::new(if nach { s.right() - b } else { s.left() }, r.top()), Pos2::new(if nach { s.right() } else { s.left() + b }, s.bottom()));
+            let p = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("feld_zug")));
+            p.rect(z, 8.0, theme::accent().gamma_multiply(0.18), Stroke::new(2.0f32, theme::accent()), StrokeKind::Inside);
+            if zug.drag_stopped() {
+                crate::layout::aendern(|l| if was == "baum" { l.baum_rechts = nach } else { l.feld_links = !nach });
+            }
+        }
         egui::ScrollArea::vertical().id_salt(id.to_string()).auto_shrink([false, false]).show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 6.0;
+            ui.spacing_mut().item_spacing.y = abstand;
             f(ui);
         });
     });
+    // gezogene Breite merken
+    let b = out.response.rect.width();
+    if zieht.1 {
+        crate::layout::aendern(|l| {
+            l.breiten.insert(id.to_string(), b.round());
+        });
+    }
 }
 
 /// Breite des Felds rechts

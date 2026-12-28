@@ -264,7 +264,7 @@ impl App {
             if gross(ui, Icon::Machine, "Mit Estlcam\nfräsen", "Speichert das Programm im Estlcam-Format und öffnet es in der Estlcam-Steuerung (Estlcam12_CNC). Es fährt nichts von selbst los.", false, has) {
                 self.est_req = true;
             }
-            if gross(ui, Icon::Control, "An\nMaschine", "Programm in den eingebauten grblHAL-Sender laden", false, has) {
+            if !self.dock_an && gross(ui, Icon::Control, "An\nMaschine", "Programm in den eingebauten grblHAL-Sender laden", false, has) {
                 self.send_to_machine();
             }
         });

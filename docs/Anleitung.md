@@ -2,9 +2,23 @@
 
 CAM-Programm für die eigene CNC-Drehmaschine (grblHAL) und Fräse (grblHAL oder Estlcam als Sender).
 
+## Neu in Version 0.19 (28.12.2026)
+
+**Layout einrichten.** Eine Gruppe im Menüband mit der Maus packen und an die gewünschte Stelle ziehen. Jeder Bereich und jeder Reiter merkt sich seine eigene Reihenfolge. Baum und Einstellungen haben oben einen Griff aus Punkten: Ziehen setzt das Feld auf die andere Seite. An der Kante lässt sich die Breite ändern. „Ansicht“ › „Layout zurücksetzen“ stellt alles wieder her.
+
+**Menü links.** Der Doppelpfeil klappt es aus und ein.
+
+**Sicherung.** Einstellungen › Sicherung oder die Startseite. Zum Wiederherstellen eine Sicherung wählen und „Wiederherstellen und neu starten“ drücken. Auf einem neuen Rechner: Chiply installieren, „Wiederherstellen“ auf der Startseite. Projekte landen in `Dokumente\Chiply wiederhergestellt`, außer du wählst den ursprünglichen Ort. Projekte, die nicht offen sind, kommen nur mit, wenn ein Projektordner eingetragen ist, und nur in die Sicherung von Hand.
+
+**Estlcam im Reiter „Maschine“.** Oben „Estlcam“ wählen. Läuft Estlcam-CNC, legt Chiply sein Fenster in den Reiter, sonst „Estlcam öffnen“ drücken. „An Estlcam übergeben“ speichert das Programm und öffnet es dort. Läuft Estlcam schon, die Datei in Estlcam öffnen und den Pfad mit Strg+V einfügen. In einem anderen Reiter liegt Estlcam hinter Chiply und bleibt über die Taskleiste erreichbar. Beim Fräsen darum im Reiter „Maschine“ bleiben.
+
+**Laser am Werkstück ausrichten.** CAM › „Nullpunkt“: Punkt anklicken. „Schief ausrichten“: vordere linke Ecke anklicken, dann einen weit entfernten Punkt auf derselben Kante. Winkel, Ecke und Abstand zur Kante lassen sich rechts nachstellen. Das Kamerabild stimmt nur, wenn das Material so hoch liegt wie beim Einmessen. Vor dem Lasern „Rahmen abfahren“.
+
+**Spiegel einstellen.** Maschine › „Spiegel einstellen“, vorher verbinden und Referenzfahrt machen. Nach jedem Puls sperrt Chiply den Laser wieder.
+
 ## Neu in Version 0.18: Oberfläche und Laser (28.12.2026)
 
-**Aufbau.** Ganz oben liegen die offenen Teile als Tabs. „+“ legt ein Frästeil, Drehteil, einen Laserauftrag oder eine Skizze an. Ein Klick auf das Logo öffnet die Startseite. Rechts oben sind Werkzeuge, Hell/Dunkel und das Zahnrad für die Einstellungen.
+**Aufbau.** Ganz oben liegen die offenen Teile als Tabs. „+“ legt ein Frästeil, Drehteil, einen Laserauftrag oder eine Skizze an. Ein Klick auf das Logo öffnet die Startseite. Werkzeuge, Hell/Dunkel und Einstellungen stehen im Menü links.
 
 * **Reiter:** Datei, Skizze, CAM, Simulation, Maschine, Ansicht. Darunter stehen die Knöpfe in Gruppen. Doppelklick auf einen Reiter klappt die Knöpfe ein, noch einer klappt sie aus. In schmalen Fenstern blättern Pfeile oder das Mausrad.
 * **Baum links:** Rohteil, Nullpunkt und alle Bearbeitungen. Klick wählt, Ziehen ändert die Reihenfolge, das Auge überspringt, Rechtsklick kopiert oder löscht.
@@ -12,7 +26,7 @@ CAM-Programm für die eigene CNC-Drehmaschine (grblHAL) und Fräse (grblHAL oder
 
 **Laser.** Für CO2-Laser mit GRBL-Board (zum Beispiel K40 mit MKS DLC32).
 
-1. Zahnrad › Laser: Bauraum, Geschwindigkeiten, Endschalter, größte erlaubte Leistung, wenn vorhanden motorischer Tisch, Wächter und Kamera.
+1. Einstellungen › Laser: Bauraum, Geschwindigkeiten, Endschalter, größte erlaubte Leistung, wenn vorhanden motorischer Tisch, Wächter und Kamera.
 2. CAM: DXF, SVG oder Bild hinzufügen, Material und Stärke wählen. Oben festlegen, was geschnitten und was graviert wird. Doppelklick auf eine Linie wählt einzelne Konturen.
 3. Testlaserung: Raster lasern, das beste Feld anklicken, der Wert kommt in die Materialliste.
 4. Schnittfuge messen: Quadrat ausschneiden, nachmessen, Maß eintragen. Danach stimmen die Teile.
@@ -205,7 +219,7 @@ Fräsen CAM, blauer Knopf oben rechts (auch im Menü Datei): speichert das Progr
 * **Werkzeugliste:** Werkzeug anklicken → rechts die bemaßte Wendeschneidplatte (IC, l, rε, ε, s, Freiwinkel), alle Werte änderbar. Im Reiter „📦 ISO-Katalog“ liegen CNMG, CCMT, DNMG, DCMT, VNMG, VCMT, VBMT, TNMG, TCMT, WNMG, SNMG, SCMT, RCMT, MGMN/MRMN und Gewindeplatten 16ER/16IR/11IR mit passendem Halter – anklicken legt das Werkzeug an. Änderungen an der Drehwerkzeugliste werden automatisch als Standard gespeichert.
 * **Simulation** im neuen Stil: Positionsanzeige oben links (X, Z, S, Vc, F), farbiges Schild mit dem aktuellen Schritt und Werkzeugcode oben rechts, Rohteil kupferbraun, bearbeitete Fläche golden schraffiert, orange Wendeplatte auf dunklem Halter, Schritt-Karten links (aktiv gefüllt, erledigt mit Haken, anklicken springt hin), G-Code farbig mit gelb markierter aktueller Zeile.
 * **Schlichten außen – Materialabtrag:** *Stufen parallel zur Kontur* (wie bisher), *Stufen parallel zur Achse* (Längsschnitte bis knapp über die Kontur) oder *nur Kontur*. Die Kontur kommt immer zum Schluss.
-* **Sicherung:** Einstellungen → Sicherung → „Sicherung erstellen…“ schreibt eine ZIP-Datei mit allen Einstellungen, Werkzeugen, Werkstoffen, den offenen Projekten und optional einem Projektordner. „Sicherung auswählen…“ zeigt den Inhalt, „Jetzt wiederherstellen“ spielt sie zurück – der aktuelle Stand wird vorher automatisch in `%APPDATA%\SpanCAM\Sicherungen` gesichert. Projektdateien landen ohne Haken in `Dokumente\SpanCAM wiederhergestellt` (nichts wird überschrieben).
+* **Sicherung:** Einstellungen → Sicherung → „Sicherung erstellen…“ schreibt eine ZIP-Datei mit allen Einstellungen, Werkzeugen, Werkstoffen, den offenen Projekten und optional einem Projektordner. „Sicherung auswählen…“ zeigt den Inhalt, „Wiederherstellen und neu starten“ spielt sie zurück – der aktuelle Stand wird vorher automatisch in `%APPDATA%\SpanCAM\Sicherungen` gesichert. Projektdateien landen ohne Haken in `Dokumente\SpanCAM wiederhergestellt` (nichts wird überschrieben).
 * **Testdateien:** Ordner `Testdateien` mit Dreh- und Frästeilen, STEP/DXF-Dateien und einem Beispiel für „Stufen parallel zur Achse“.
 
 

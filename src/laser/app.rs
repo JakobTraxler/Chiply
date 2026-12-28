@@ -5,7 +5,7 @@ use super::geraet_ui::{Maschine, Prog};
 use super::job::{Job, Satz};
 use super::kamera_ui::KameraUi;
 use super::material::{self, Material, Quelle, Wert};
-use super::projekt::{Art, Inhalt, Pixel, Projekt, Start, Teil};
+use super::projekt::{Art, Inhalt, Lage, Pixel, Projekt, Start, Teil};
 use super::raster::BildArt;
 use super::sim_ui::SimUi;
 use super::test::{self, TestArt};
@@ -198,6 +198,13 @@ fn letzter_stand() -> Option<Projekt> {
     datei("laser_letztes.lcam").and_then(|p| std::fs::read_to_string(p).ok()).and_then(|s| serde_json::from_str(&s).ok())
 }
 
+/// was gerade im Bauraum angeklickt wird
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Zeigen {
+    Punkt,
+    Kante(Option<P>),
+}
+
 /// Projekt in einem Tab, der gerade nicht zu sehen ist
 struct Blatt {
     nr: u64,
@@ -262,6 +269,7 @@ pub struct App {
     /// Reihenfolge der letzten Sicherung des offenen Projekts
     gemerkt: Projekt,
     pub zu_einstellungen: bool,
+    zeigen: Option<Zeigen>,
     blaetter: Vec<Blatt>,
     nr: u64,
     reiter: Option<crate::band::Reiter>,
@@ -331,6 +339,7 @@ impl App {
             kamera: KameraUi::default(),
             zu_einstellungen: false,
             zur_seite: false,
+            zeigen: None,
             blaetter: Vec::new(),
             nr: uikit::neue_nummer(),
             reiter: None,
@@ -363,6 +372,21 @@ impl App {
         }
         let n = self.pfad.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or("Laser.lcam".into());
         Some((n, serde_json::to_vec(&self.p).ok()?, self.pfad.clone()))
+    }
+
+    /// alle offenen Projekte für Sicherung und Update
+    pub fn backup_entries(&self) -> Vec<(String, Vec<u8>, Option<PathBuf>)> {
+        let andere = self.blaetter.iter().filter(|b| !b.p.teile.is_empty()).filter_map(|b| {
+            let n = b.pfad.as_ref().and_then(|p| p.file_name()).map_or_else(|| format!("{}.lcam", name_von(&b.pfad, &b.p)), |n| n.to_string_lossy().to_string());
+            Some((n, serde_json::to_vec(&b.p).ok()?, b.pfad.clone()))
+        });
+        self.backup_entry().into_iter().chain(andere).collect()
+    }
+
+    /// Projekt nach Update oder Wiederherstellen öffnen
+    pub fn reopen(&mut self, kopie: PathBuf, original: Option<PathBuf>) {
+        self.laden(vec![kopie]);
+        self.pfad = original;
     }
 
     pub fn beenden(&mut self) {
@@ -586,7 +610,7 @@ impl App {
         self.masch_hintergrund(ctx);
         self.modus = m;
         if self.kamera.offen() {
-            self.kamera.bild_holen(ctx, &self.daten.geraete[self.daten.aktiv]);
+            self.kamera.bild_holen(ctx, &self.daten.geraete[self.daten.aktiv], false);
             self.kamera_fenster(ctx);
         }
         self.meldung_zeigen(ctx);
@@ -635,7 +659,8 @@ impl App {
             }
         }
         self.rechnen(ctx);
-        self.kamera.bild_holen(ctx, &self.daten.geraete[self.daten.aktiv]);
+        let live = self.modus == Modus::Geraet && self.g().kamera.live;
+        self.kamera.bild_holen(ctx, &self.daten.geraete[self.daten.aktiv], live);
         self.band(ctx);
         match self.modus {
             Modus::Cam => self.cam(ctx),
@@ -685,7 +710,7 @@ impl App {
         if weg {
             self.loeschen();
         }
-        if esc {
+        if esc && self.zeigen.take().is_none() {
             if self.konturen.take().is_none() {
                 self.sel.clear();
             }
@@ -801,6 +826,7 @@ impl App {
         let (mut undo, mut redo, mut fit) = (false, false, false);
         let (hu, hr) = (!self.undo.is_empty(), !self.redo.is_empty());
         let (c, t) = self.masch.kurz();
+        crate::band::bereich("Laser");
         let neu = leiste(ctx, jetzt, |ui| {
             verbindung(ui, c, &t);
             ui.add_space(6.0);
@@ -877,9 +903,13 @@ impl App {
                         self.gcode_laden();
                     }
                 });
+                self.band_laser(ui);
                 gruppe(ui, "Einrichten", |ui| {
                     if gross(ui, Icon::Fit, "Brennpunkt-\nTest", "Nummerierte Linien in verschiedenen Höhen lasern, die dünnste ist der Brennpunkt", false, true) {
                         self.fokus_start();
+                    }
+                    if gross(ui, Icon::Flip, "Spiegel\neinstellen", "Schritt für Schritt: Der Kopf fährt an die Prüfstellen, du löst dort einen Puls aus und siehst, welcher Spiegel zu drehen ist", self.masch.spiegel_offen(), true) {
+                        self.spiegel_start();
                     }
                     if gross(ui, Icon::Gear, "Laser\neinstellen", "Bauraum, Geschwindigkeiten, Endschalter, Leistung, Tisch, Kamera", false, true) {
                         self.zu_einstellungen = true;
@@ -887,7 +917,10 @@ impl App {
                 });
                 self.band_ansicht(ui);
             }
-            Reiter::Ansicht => self.band_ansicht(ui),
+            Reiter::Ansicht => {
+                self.band_ansicht(ui);
+                crate::band::layout_gruppe(ui);
+            }
         });
         if undo {
             self.zurueck();
@@ -938,6 +971,13 @@ impl App {
             let an = self.g().kamera.an && da;
             if gross(ui, Icon::Camera, "Kamera", if da { "Draufsicht der Webcam im Bauraum zeigen" } else { "Zuerst in den Laser-Einstellungen eine Webcam einmessen" }, an, da) {
                 self.g_mut().kamera.an = !an;
+            }
+            if self.modus == Modus::Geraet {
+                let k = &self.g().kamera;
+                let (da, an) = (!k.name.is_empty(), k.live);
+                if gross(ui, Icon::Play, "Live-\nBild", if da { "Bild der Webcam in einem eigenen Fenster zeigen, auch ohne Einmessen" } else { "Zuerst in den Laser-Einstellungen eine Webcam wählen" }, an && da, da) {
+                    self.g_mut().kamera.live = !an;
+                }
             }
         });
     }
@@ -1006,6 +1046,15 @@ impl App {
                 self.nachzeichnen_start(bild.unwrap());
             }
         });
+        gruppe(ui, "Werkstück", |ui| {
+            let z = self.zeigen;
+            if gross(ui, Icon::Zero, "Null-\npunkt", "Einen Punkt im Bauraum oder Kamerabild anklicken, dorthin wandert die Ecke vorne links von allen Teilen", z == Some(Zeigen::Punkt), !self.p.teile.is_empty()) {
+                self.zeigen = if z == Some(Zeigen::Punkt) { None } else { Some(Zeigen::Punkt) };
+            }
+            if gross(ui, Icon::Tangent, "Schief\nausrichten", "Ecke des Werkstücks und einen zweiten Punkt auf seiner Kante anklicken. Alle Teile drehen und schieben sich passend dazu.", matches!(z, Some(Zeigen::Kante(_))), !self.p.teile.is_empty()) {
+                self.zeigen = if matches!(z, Some(Zeigen::Kante(_))) { None } else { Some(Zeigen::Kante(None)) };
+            }
+        });
         self.band_teil(ui);
         self.band_gcode(ui);
     }
@@ -1032,6 +1081,7 @@ impl App {
     /// das sichtbare Projekt ablegen und ein anderes hernehmen
     fn blatt_tausch(&mut self, b: Blatt) -> Blatt {
         self.griff = None;
+        self.zeigen = None;
         self.sel.clear();
         self.konturen = None;
         self.test = None;
@@ -1110,6 +1160,18 @@ impl App {
             let g = self.g().clone();
             bauraum(&painter, rect, &self.ansicht, &g, self.kamera.draufsicht(&g));
             self.zeichnen(ctx, &painter, rect);
+            self.lage_zeichnen(&painter, rect);
+            let t = match self.zeigen {
+                Some(Zeigen::Punkt) => "Nullpunkt anklicken: Dorthin kommt die Ecke vorne links",
+                Some(Zeigen::Kante(None)) => "Vordere linke Ecke des Werkstücks anklicken",
+                Some(Zeigen::Kante(Some(_))) => "Weit entfernten Punkt auf derselben Kante anklicken",
+                None => "",
+            };
+            if !t.is_empty() {
+                crate::band::hinweis(ctx, "laser_zeigen", rect, |ui| {
+                    ui.label(RichText::new(format!("{t}  ·  Rad zoomt, Esc bricht ab")).size(14.0).color(theme::ON_ACCENT));
+                });
+            }
             if self.p.teile.is_empty() {
                 let c = self.ansicht.pos(rect, P::new(g.feld[0] / 2.0, g.feld[1] / 2.0));
                 painter.text(c, Align2::CENTER_CENTER, "Zeichnung (DXF, SVG) oder Bild (PNG, JPG) laden oder hier hineinziehen", FontId::proportional(17.0), MUTED);
@@ -1242,9 +1304,92 @@ impl App {
         }).map(|(i, _)| (i, None))
     }
 
+    /// Teile an die Lage des Werkstücks legen
+    fn lage_setzen(&mut self, l: Lage) {
+        self.p.umlegen(l);
+        // eingemessen ist im Bauraum, nicht am Kopf
+        self.p.start = Start::Feld;
+        self.konturen = None;
+    }
+
+    /// Nullpunkt, Kanten und was gerade angeklickt wird
+    fn lage_zeichnen(&self, p: &egui::Painter, rect: Rect) {
+        let a = &self.ansicht;
+        let rot = Color32::from_rgb(235, 70, 60);
+        let gruen = Color32::from_rgb(40, 180, 90);
+        if let Some(l) = &self.p.lage {
+            let o = a.pos(rect, l.p);
+            let (s, c) = (l.w.to_radians().sin() as f32, l.w.to_radians().cos() as f32);
+            for (d, f, n) in [(Vec2::new(c, -s), rot, "X"), (Vec2::new(-s, -c), gruen, "Y")] {
+                p.arrow(o, d * 46.0, Stroke::new(2.2f32, f));
+                p.text(o + d * 58.0, Align2::CENTER_CENTER, n, FontId::proportional(13.0), f);
+            }
+            p.circle_filled(o, 4.0, theme::accent());
+        }
+        if let (Some(Zeigen::Kante(Some(q))), Some(m)) = (self.zeigen, self.zeiger) {
+            let (u, v) = (a.pos(rect, q), a.pos(rect, m));
+            let d = (v - u).normalized() * 4000.0;
+            p.line_segment([u - d, u + d], Stroke::new(1.0f32, theme::accent().gamma_multiply(0.6)));
+            p.line_segment([u, v], Stroke::new(2.5f32, theme::accent()));
+            p.circle_filled(u, 5.0, theme::accent());
+        }
+    }
+
+    fn karte_lage(&mut self, ui: &mut Ui) {
+        let Some(mut l) = self.p.lage else { return };
+        titel(ui, "Lage des Werkstücks");
+        let alt = l;
+        ui.horizontal(|ui| {
+            lab(ui, "X", "Ecke des Werkstücks");
+            fld(ui, dvk(&mut l.p.x).speed(0.1).suffix(" mm").max_decimals(2), false, "Ecke des Werkstücks im Bauraum");
+            lab(ui, "Y", "Ecke des Werkstücks");
+            fld(ui, dvk(&mut l.p.y).speed(0.1).suffix(" mm").max_decimals(2), false, "Ecke des Werkstücks im Bauraum");
+        });
+        ui.horizontal(|ui| {
+            lab(ui, "Winkel", "so schräg liegt die Kante");
+            fld(ui, dvk(&mut l.w).speed(0.05).range(-180.0..=180.0).suffix("°").max_decimals(2), false, "Winkel der Kante gegen den Uhrzeigersinn");
+            lab(ui, "Abstand", "zu beiden Kanten");
+            fld(ui, dvk(&mut l.abstand).speed(0.1).range(-500.0..=500.0).suffix(" mm").max_decimals(1), false, "So weit bleibt die Zeichnung von beiden Kanten weg");
+        });
+        if l != alt {
+            self.lage_setzen(l);
+        }
+        ui.horizontal(|ui| {
+            if ui.button("Wieder gerade").on_hover_text("Alle Teile zurückdrehen, die Ecke bleibt").clicked() {
+                self.lage_setzen(Lage { w: 0.0, ..l });
+            }
+            if ui.button("Vergessen").on_hover_text("Die Teile bleiben liegen, nur der eingemessene Nullpunkt wird gelöscht").clicked() {
+                self.p.lage = None;
+            }
+        });
+        ui.label(RichText::new("Vor dem Lasern „Rahmen abfahren“ und nachsehen, ob es passt. Das Kamerabild stimmt nur, wenn das Material so hoch liegt wie beim Einmessen.").size(12.0).color(MUTED));
+    }
+
     fn maus(&mut self, ui: &Ui, resp: &egui::Response, rect: Rect) {
         let Some(pos) = resp.interact_pointer_pos().or(resp.hover_pos()) else { return };
         let q = self.ansicht.feld(rect, pos);
+        if let Some(z) = self.zeigen {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+            if resp.clicked() {
+                self.zeigen = match z {
+                    Zeigen::Punkt => {
+                        let l = self.p.lage.unwrap_or_default();
+                        self.lage_setzen(Lage { p: q, ..l });
+                        None
+                    }
+                    Zeigen::Kante(None) => Some(Zeigen::Kante(Some(q))),
+                    Zeigen::Kante(Some(a)) => match Lage::aus_kante(a, q) {
+                        Some(l) => {
+                            let abstand = self.p.lage.map_or(0.0, |l| l.abstand);
+                            self.lage_setzen(Lage { abstand, ..l });
+                            None
+                        }
+                        None => Some(z),
+                    },
+                };
+            }
+            return;
+        }
         let strg = ui.input(|i| i.modifiers.command || i.modifiers.shift);
         if resp.double_clicked() {
             if let Some((i, Some(k))) = self.treffer(q) {
@@ -1487,6 +1632,9 @@ impl App {
         karte(ui, &mut |ui| self.karte_material(ui));
         if !self.sel.is_empty() {
             karte(ui, &mut |ui| self.karte_auswahl(ui));
+        }
+        if self.p.lage.is_some() {
+            karte(ui, &mut |ui| self.karte_lage(ui));
         }
         karte(ui, &mut |ui| self.karte_job(ui));
     }

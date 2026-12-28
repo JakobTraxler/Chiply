@@ -134,6 +134,8 @@ pub struct Maschine {
     lauf: Option<Lauf>,
     frage: Option<Frage>,
     fokus: Option<(Fokus, usize, bool)>,
+    /// Spiegel einstellen: Schritt
+    spiegel: Option<usize>,
     zielen: bool,
     aendern: std::collections::BTreeMap<u32, String>,
     kal: [f64; 2],
@@ -165,6 +167,32 @@ fn zustand(s: &str) -> (&'static str, Color32) {
     }
 }
 
+/// Strahlengang von oben, der gerade wichtige Spiegel ist hervorgehoben
+fn strahl_bild(ui: &mut Ui, an: usize) {
+    let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 132.0), Sense::hover());
+    let p = ui.painter().with_clip_rect(r);
+    p.rect_filled(r, 6.0, Color32::from_rgb(24, 26, 30));
+    let q = |x: f32, y: f32| r.left_top() + Vec2::new(x, y);
+    let (m1, m2, m3) = (q(70.0, 24.0), q(70.0, 84.0), q(250.0, 84.0));
+    p.rect_filled(egui::Rect::from_min_max(q(110.0, 14.0), q(r.width() - 90.0, 34.0)), 4.0, uikit::BTN);
+    p.text(q(200.0, 24.0), Align2::CENTER_CENTER, "Röhre (hinten)", FontId::proportional(12.0), MUTED);
+    let s = |a: bool| Stroke::new(if a { 3.0f32 } else { 1.5 }, ROT.gamma_multiply(if a { 1.0 } else { 0.55 }));
+    p.line_segment([q(110.0, 24.0), m1], s(false));
+    p.line_segment([m1, m2], s(an <= 1));
+    p.line_segment([m2, m3], s(an == 2 || an == 0));
+    p.line_segment([q(50.0, 100.0), q(r.width() - 60.0, 100.0)], Stroke::new(4.0f32, uikit::LINE));
+    p.text(q(r.width() - 56.0, 100.0), Align2::LEFT_CENTER, "Wagen", FontId::proportional(12.0), MUTED);
+    for (i, m, t, d) in [(1, m1, "1", Vec2::new(-22.0, 0.0)), (2, m2, "2", Vec2::new(-22.0, 0.0)), (3, m3, "3 Kopf", Vec2::new(34.0, 0.0))] {
+        let a = i == an || an == 0;
+        let c = if a { theme::accent() } else { MUTED };
+        // Spiegel 1 und 2 lenken in die Gegenrichtung um
+        let k = if i == 1 { Vec2::new(-9.0, 9.0) } else { Vec2::new(-9.0, -9.0) };
+        p.line_segment([m + k, m - k], Stroke::new(if a { 5.0f32 } else { 3.0 }, c));
+        p.text(m + d, Align2::CENTER_CENTER, t, FontId::proportional(14.0), c);
+    }
+    p.text(q(12.0, 118.0), Align2::LEFT_CENTER, "vorne", FontId::proportional(12.0), MUTED);
+}
+
 fn eilt(g: &Geraet) -> f64 {
     (g.v_max[0].min(g.v_max[1]) * 0.6).max(1.0)
 }
@@ -190,6 +218,7 @@ impl Maschine {
             verlauf_i: 0,
             lauf: None,
             frage: None,
+            spiegel: None,
             fokus: None,
             zielen: false,
             aendern: Default::default(),
@@ -199,6 +228,9 @@ impl Maschine {
             war_verbunden: false,
             suchen: None,
         }
+    }
+    pub fn spiegel_offen(&self) -> bool {
+        self.spiegel.is_some()
     }
     pub fn verbunden(&self) -> bool {
         self.sender.shared.lock().map_or(false, |s| s.connected)
@@ -561,7 +593,7 @@ impl App {
                 _ => return,
             };
             if rahmen {
-                let Some(r) = j.rahmen_fahren(eilt(&g).min(100.0)) else { return };
+                let Some(r) = j.rahmen_fahren(eilt(&g).min(100.0), if self.masch.referiert { g.feld } else { [0.0; 2] }) else { return };
                 j = r;
                 g.parken = false;
             }
@@ -613,6 +645,7 @@ impl App {
         egui::CentralPanel::default().frame(egui::Frame::new().fill(Color32::from_rgb(24, 26, 30))).show(ctx, |ui| self.g_mitte(ui, &st));
         self.g_fragen(ctx, &st);
         self.fokus_fenster(ctx);
+        self.spiegel_fenster(ctx, &st);
     }
 
     fn g_links(&mut self, ui: &mut Ui, st: &Shared) {
@@ -797,9 +830,7 @@ impl App {
         ui.horizontal(|ui| {
             let an = geht && self.masch.frei;
             if ui.add_enabled(an && self.masch.halten.is_none(), egui::Button::new("Testpuls").min_size(Vec2::new(0.0, 30.0))).clicked() {
-                for l in test::puls(&g, self.masch.puls[0], self.masch.puls[1]) {
-                    self.masch.sender.line(&l);
-                }
+                self.puls_senden();
             }
             let r = ui.add_enabled(an, egui::Button::new(RichText::new(if self.masch.halten.is_some() { "Laser an" } else { "Halten = Laser an" }).color(if self.masch.halten.is_some() { theme::ON_ACCENT } else if an { TXT } else { MUTED })).fill(if self.masch.halten.is_some() { ROT } else { uikit::BTN }).min_size(Vec2::new(0.0, 30.0)).sense(Sense::click_and_drag())).on_hover_text("Brennt mit höchstens 25 %, solange du drückst, aber nie länger als 3 Sekunden. Zum Beispiel zum Einstellen der Spiegel.");
             if !ui.input(|i| i.pointer.primary_down()) {
@@ -856,6 +887,115 @@ impl App {
         }
     }
 
+    fn puls_senden(&mut self) {
+        let g = self.g().clone();
+        for l in test::puls(&g, self.masch.puls[0].clamp(1.0, g.grenze), self.masch.puls[1]) {
+            self.masch.sender.line(&l);
+        }
+    }
+
+    /// darf der Laser von Hand brennen?
+    fn puls_geht(&self, st: &Shared) -> bool {
+        st.connected && st.state.starts_with("Idle") && !st.stream.running && self.masch.halten.is_none()
+    }
+
+    /// Laser im Menüband: freigeben und kurzer Puls
+    pub(super) fn band_laser(&mut self, ui: &mut Ui) {
+        use crate::band::{gross, gruppe};
+        let st = self.masch.sender.snapshot();
+        let geht = self.puls_geht(&st);
+        gruppe(ui, "Laser", |ui| {
+            let f = self.masch.frei;
+            let tip = if !st.connected { "Zuerst links mit der Maschine verbinden" } else if f { "Laser ist freigegeben. Noch einmal drücken sperrt ihn wieder." } else { "Freigeben, damit Testpuls und Dauerfeuer gehen. Erst, wenn der Deckel zu ist." };
+            if gross(ui, Icon::Laser, if f { "Frei-\ngegeben" } else { "Laser\nfreigeben" }, tip, f, st.connected && !st.stream.running) {
+                self.masch.frei = !f;
+            }
+            let t = format!("Laser kurz einschalten: {} % für {} ms, einstellbar rechts unter „Laser von Hand“", komma(self.masch.puls[0], 0), komma(self.masch.puls[1], 0));
+            if gross(ui, Icon::Flame, "Test-\npuls", if f { &t } else { "Zuerst den Laser freigeben" }, false, geht && f) {
+                self.puls_senden();
+            }
+        });
+    }
+
+    pub(super) fn spiegel_start(&mut self) {
+        self.masch.spiegel = if self.masch.spiegel.is_some() { None } else { Some(0) };
+    }
+
+    /// Schritt für Schritt durch die Spiegel eines CO2-Lasers mit fester Röhre hinten
+    fn spiegel_fenster(&mut self, ctx: &egui::Context, st: &Shared) {
+        let Some(mut n) = self.masch.spiegel else { return };
+        let g = self.g().clone();
+        let (r, w, h) = (5.0f64, g.feld[0], g.feld[1]);
+        let (l, re, v, hi) = (r.min(w / 2.0), (w - r).max(w / 2.0), r.min(h / 2.0), (h - r).max(h / 2.0));
+        // Spiegel, Überschrift, Erklärung, Stellen zum Anfahren
+        let s: [(usize, &str, &str, Vec<(&str, P)>); 4] = [
+            (1, "Spiegel 1 (fest, hinten bei der Röhre)", "Kreppband vor die Öffnung von Spiegel 2 am Wagen kleben. Hinten einen Puls auslösen, dann vorne einen. Liegen die Punkte nicht übereinander, an Spiegel 1 drehen, bis der vordere Punkt den hinteren trifft. Neues Band nehmen und wiederholen.", vec![("Hinten", P::new(l, hi)), ("Vorne", P::new(l, v))]),
+            (2, "Spiegel 2 (fährt mit dem Wagen)", "Kreppband jetzt auf die Öffnung am Laserkopf kleben. Links und rechts je einen Puls auslösen. An Spiegel 2 drehen, bis der rechte Punkt den linken trifft.", vec![("Links", P::new(l, h / 2.0)), ("Rechts", P::new(re, h / 2.0))]),
+            (0, "Kontrolle in allen Ecken", "Kreppband auf die Öffnung am Kopf. In jeder Ecke einen Puls auslösen. Alle Punkte müssen auf derselben Stelle liegen und möglichst mittig in der Öffnung. Weicht nur vorne etwas ab, zurück zu Spiegel 1, weicht nur rechts etwas ab, zu Spiegel 2.", vec![("Hinten links", P::new(l, hi)), ("Hinten rechts", P::new(re, hi)), ("Vorne rechts", P::new(re, v)), ("Vorne links", P::new(l, v))]),
+            (3, "Spiegel 3 (im Kopf)", "Der Strahl soll senkrecht durch die Linse gehen. Reststück unter den Kopf legen, einen Puls auslösen, das Stück auf gleicher Stelle etwa 1 cm höher oder tiefer legen und noch einen. Wandert der Punkt, an Spiegel 3 drehen.", vec![("Mitte", P::new(w / 2.0, h / 2.0))]),
+        ];
+        n = n.min(s.len() - 1);
+        let (mut offen, mut hin, mut puls) = (true, None, false);
+        let geht = self.puls_geht(st);
+        egui::Window::new("Spiegel einstellen").id(Id::new("lg_spiegel")).open(&mut offen).collapsible(true).resizable(false).default_pos([400.0, 170.0]).show(ctx, |ui| {
+            ui.set_width(440.0);
+            let (spiegel, t, text, stellen) = &s[n];
+            ui.label(RichText::new(format!("Schritt {} von {}", n + 1, s.len())).size(12.5).color(MUTED));
+            ui.label(RichText::new(*t).size(17.0).strong().color(TXT));
+            strahl_bild(ui, *spiegel);
+            ui.label(*text);
+            ui.add_space(6.0);
+            if !st.connected {
+                ui.label(RichText::new("Zuerst links mit der Maschine verbinden.").color(GELB));
+            } else if !self.masch.referiert {
+                ui.label(RichText::new("Zuerst die Referenzfahrt machen, damit Chiply die Stellen anfahren kann.").color(GELB));
+            }
+            ui.horizontal(|ui| {
+                ui.label("Hinfahren:");
+                for (n, q) in stellen {
+                    if ui.add_enabled(geht && self.masch.referiert, egui::Button::new(*n).min_size(Vec2::new(0.0, 28.0))).clicked() {
+                        hin = Some(*q);
+                    }
+                }
+            });
+            ui.add_space(4.0);
+            zeile(ui, "Leistung", "So wenig, dass gerade ein Punkt zu sehen ist", dvk(&mut self.masch.puls[0]).speed(0.5).range(1.0..=g.grenze).suffix(" %").max_decimals(1));
+            zeile(ui, "Dauer", "Länge des Pulses", dvk(&mut self.masch.puls[1]).speed(5.0).range(5.0..=5000.0).suffix(" ms").max_decimals(0));
+            ui.horizontal(|ui| {
+                ui.add_enabled(st.connected && !st.stream.running, egui::Checkbox::new(&mut self.masch.frei, "Deckel ist zu, Laser freigeben"));
+                puls = knopf(ui, "Puls", geht && self.masch.frei).clicked();
+            });
+            ui.label(RichText::new("Nach jedem Puls ist der Laser wieder gesperrt. Zum Kleben und Drehen zusätzlich den Laser am Gerät ausschalten. Der Strahl ist unsichtbar: Schutzbrille für CO2-Laser (10 600 nm) tragen. Nicht in die Nähe der Röhre greifen, dort liegt Hochspannung an.").size(12.0).color(GELB));
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui.add_enabled(n > 0, egui::Button::new("Zurück")).clicked() {
+                    n -= 1;
+                }
+                if n + 1 < s.len() {
+                    if knopf(ui, "Weiter", true).clicked() {
+                        n += 1;
+                    }
+                } else if knopf(ui, "Fertig", true).clicked() {
+                    n = usize::MAX;
+                }
+            });
+        });
+        if let Some(q) = hin {
+            self.masch.frei = false;
+            self.hinfahren(q);
+        }
+        if puls {
+            self.puls_senden();
+            self.masch.frei = false;
+        }
+        if !offen || n == usize::MAX {
+            self.masch.frei = false;
+            self.masch.spiegel = None;
+        } else {
+            self.masch.spiegel = Some(n);
+        }
+    }
+
     fn eingriff(&mut self, ui: &mut Ui, st: &Shared) {
         // höchstens so weit hinauf, dass die Leistungsgrenze der Röhre nicht überschritten wird
         let max = self.masch.prog.as_ref().filter(|p| p.fertig.is_some()).map(|p| p.max);
@@ -895,6 +1035,7 @@ impl App {
             self.masch.ansicht.einpassen(b, r, [24.0, 24.0, 24.0, 40.0]);
         }
         self.masch.ansicht.bedienen(ui, &resp, r);
+        self.live_fenster(ui.ctx(), r);
         let a = self.masch.ansicht;
         bauraum(&p, r, &a, &g, self.kamera.draufsicht(&g));
         let w = st.wpos();
@@ -907,7 +1048,9 @@ impl App {
             };
             let s: Vec<Shape> = pr.wege.iter().map(|(x, y, _)| Shape::line_segment([a.pos(r, x.add(d)), a.pos(r, y.add(d))], Stroke::new(1.3f32, ROT.gamma_multiply(0.8)))).collect();
             p.extend(s);
-            if let Some(b) = pr.rahmen {
+            if let Some(e) = pr.fertig.as_ref().and_then(|f| f.job.rahmen_ecken(g.feld)) {
+                p.add(Shape::closed_line(e.iter().map(|q| a.pos(r, q.add(d))).collect(), Stroke::new(1.0f32, MUTED)));
+            } else if let Some(b) = pr.rahmen {
                 p.rect_stroke(egui::Rect::from_two_pos(a.pos(r, b.min.add(d)), a.pos(r, b.max.add(d))), 0.0, Stroke::new(1.0f32, MUTED), StrokeKind::Outside);
             }
         }

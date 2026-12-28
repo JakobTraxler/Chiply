@@ -182,6 +182,35 @@ impl Teil {
     }
 }
 
+/// Lage des Werkstücks im Bauraum: Ecke, Winkel der Kante und Abstand der Zeichnung von beiden Kanten
+#[derive(Clone, Copy, PartialEq, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Lage {
+    pub p: P,
+    /// Grad gegen den Uhrzeigersinn
+    pub w: f64,
+    pub abstand: f64,
+}
+
+impl Lage {
+    /// Nullpunkt der Zeichnung
+    fn null(&self) -> P {
+        let (s, c) = self.w.to_radians().sin_cos();
+        self.p.add(P::new(self.abstand * (c - s), self.abstand * (s + c)))
+    }
+
+    /// aus zwei Punkten entlang einer Kante. Die Zeichnung dreht sich dabei höchstens 45°,
+    /// egal, ob die Kante waagrecht oder senkrecht liegt und in welche Richtung man klickt.
+    pub fn aus_kante(p: P, q: P) -> Option<Lage> {
+        let d = q.sub(p);
+        if d.len() < 2.0 {
+            return None;
+        }
+        let w = d.angle().to_degrees();
+        Some(Lage { p, w: w - (w / 90.0).round() * 90.0, abstand: 0.0 })
+    }
+}
+
 /// Ecke oder Mitte des Rahmens, die beim Start unter dem Kopf liegt
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum Start {
@@ -194,6 +223,8 @@ pub enum Start {
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Projekt {
+    /// Lage des Werkstücks, wenn sie eingemessen ist
+    pub lage: Option<Lage>,
     pub teile: Vec<Teil>,
     pub material: String,
     pub staerke: f64,
@@ -205,11 +236,32 @@ pub struct Projekt {
 
 impl Default for Projekt {
     fn default() -> Self {
-        Projekt { teile: Vec::new(), material: "Pappelsperrholz".into(), staerke: 3.0, start: Start::Feld, fuge_an: true, eigen: [None; 4] }
+        Projekt { lage: None, teile: Vec::new(), material: "Pappelsperrholz".into(), staerke: 3.0, start: Start::Feld, fuge_an: true, eigen: [None; 4] }
     }
 }
 
 impl Projekt {
+    /// Alles zusammen an die neue Lage schieben und drehen. Ohne bisherige Lage zählt die Ecke vorne links aller Teile.
+    pub fn umlegen(&mut self, neu: Lage) {
+        let alt = self.lage.unwrap_or_else(|| {
+            let mut b = BBox::empty();
+            for t in &self.teile {
+                let r = t.rahmen();
+                b.add(r.min);
+                b.add(r.max);
+            }
+            Lage { p: if b.is_valid() { b.min } else { neu.p }, w: 0.0, abstand: 0.0 }
+        });
+        let (von, nach, dw) = (alt.null(), neu.null(), neu.w - alt.w);
+        let (s, c) = dw.to_radians().sin_cos();
+        for t in &mut self.teile {
+            let d = t.mitte.sub(von);
+            t.mitte = nach.add(P::new(d.x * c - d.y * s, d.x * s + d.y * c));
+            t.dreh = (t.dreh + dw).rem_euclid(360.0);
+        }
+        self.lage = Some(neu);
+    }
+
     /// Werte für Schneiden, Linie, Fläche, Bild und woher der Schnittwert kommt
     pub fn werte(&self, m: &Material) -> ([Wert; 4], Quelle) {
         let (s, q) = m.schnitt(self.staerke);
@@ -239,7 +291,7 @@ impl Projekt {
             return Projekt { teile: self.teile.iter().filter(|t| !t.aus).cloned().collect(), ..self.clone() }.job(m, g, weiter);
         }
         let (w, quelle) = self.werte(m);
-        let mut j = Job::default();
+        let mut j = Job { winkel: self.lage.map_or(0.0, |l| l.w), ..Default::default() };
         let mut hin: Vec<String> = Vec::new();
         for (i, v) in w.iter().enumerate() {
             if v.leistung > g.grenze + 1e-9 && self.braucht(i) {
