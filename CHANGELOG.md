@@ -2,6 +2,11 @@
 
 Der Abschnitt zur aktuellen Version erscheint auf GitHub und in Chiply unter „Was ist neu?“.
 
+## 0.19.1 (28.12.2026)
+
+- **Behoben: Estlcam andocken.** Der Reiter „Maschine“ blieb leer und das Estlcam-Fenster kam nie hinein.
+- Das Estlcam-Fenster schließt jetzt ohne Lücke an die Fläche an und bleibt vorne, wenn du in Chiply klickst.
+
 ## 0.19.0 (28.12.2026)
 
 - **Layout selbst einrichten:** Gruppen im Menüband mit der Maus verschieben. Baum und Einstellungen am Griff oben auf die andere Seite ziehen, an der Kante breiter oder schmäler machen. Zurücksetzen geht unter „Ansicht“.

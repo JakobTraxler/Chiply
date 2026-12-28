@@ -100,6 +100,8 @@ pub struct Shell {
     bk_restart: bool,
     /// nach dem Beenden wieder starten
     neustart: bool,
+    /// Update-Fenster über den Knopf geöffnet
+    upd_klick: bool,
     /// zuletzt gezeigter Tab je Bereich, fürs Menü links
     letzter: [Option<u64>; 3],
     frames: u32,
@@ -185,7 +187,7 @@ impl Shell {
         let bk = crate::backup::Einst::laden();
         let bk_msg = crate::backup::ergebnis();
         let (page, set_tab) = if bk_msg.is_some() { (Page::Einstellungen, SetTab::Sicherung) } else { (page, set_tab) };
-        let mut neu = Shell { tabs: Vec::new(), tab_zu: None, zuletzt: None, skizze_fuer: Art::Fraes, wohin: Vec::new(), page, tool_tab, set_tab, dreh, fraes, laser, was_sketch: false, bk, bk_msg, letzter: Default::default(), neustart: false, bk_inspect: None, bk_to_orig: false, bk_restart: false, frames: 0, ui_ms: 0.0, logo: None, gfx_restart: false };
+        let mut neu = Shell { tabs: Vec::new(), tab_zu: None, zuletzt: None, skizze_fuer: Art::Fraes, wohin: Vec::new(), page, tool_tab, set_tab, dreh, fraes, laser, was_sketch: false, bk, bk_msg, letzter: Default::default(), neustart: false, upd_klick: false, bk_inspect: None, bk_to_orig: false, bk_restart: false, frames: 0, ui_ms: 0.0, logo: None, gfx_restart: false };
         // „Öffnen mit“ aus dem Explorer: alles, was kein Projekt ist
         if sel.is_empty() && !["", "dcam", "fcam", "lcam"].contains(&endung.as_str()) {
             neu.oeffnen(std::env::args().skip(1).map(PathBuf::from).collect());
@@ -477,7 +479,9 @@ impl Shell {
             ui.add_space(4.0);
         });
         if upd {
-            self.dreh.upd_open = !self.dreh.upd_open;
+            // die Meldung von selbst darf Estlcam nie verdecken, nur der Druck auf den Knopf
+            self.dreh.upd_open = !(self.dreh.upd_open && self.upd_klick);
+            self.upd_klick = self.dreh.upd_open;
         }
         if let Some(p) = ziel.get() {
             self.goto(p);
@@ -1137,7 +1141,7 @@ impl eframe::App for Shell {
         if self.page != Page::Fraesen {
             self.fraes.dock_weg();
         }
-        self.fraes.dock_pause = self.tab_zu.is_some() || self.dreh.upd_open || self.dreh.about_open;
+        self.fraes.dock_pause = self.tab_zu.is_some() || self.dreh.about_open || self.upd_klick && self.dreh.upd_open;
         match self.page {
             Page::Skizze if sk => eframe::App::update(&mut self.dreh, ctx, frame),
             Page::Skizze | Page::Start => self.start_seite(ctx),
