@@ -21,6 +21,8 @@ type Fertig = Result<(Arc<Grau>, Wahl, Bahnen), String>;
 pub struct Bild {
     pub pfad: PathBuf,
     dazu: bool,
+    /// für den Laser: nur übernehmen, keine Skizze
+    pub laser: bool,
     rest: usize,
     rx: Option<Receiver<Fertig>>,
     grau: Option<Arc<Grau>>,
@@ -56,7 +58,7 @@ impl Bild {
             });
             let _ = tx.send(r.unwrap_or_else(|_| Err("Das Bild lässt sich nicht nachzeichnen".into())));
         });
-        Bild { pfad, dazu, rest, rx: Some(rx), grau: None, wahl: None, stand: None, vorgabe: None, b: Bahnen::default(), fehler: None, tex: None, zeig_bild: true, gr: [0.0; 2], gekoppelt: true, mitte: P::new(0.0, 0.0), zoom: 0.0 }
+        Bild { pfad, dazu, laser: false, rest, rx: Some(rx), grau: None, wahl: None, stand: None, vorgabe: None, b: Bahnen::default(), fehler: None, tex: None, zeig_bild: true, gr: [0.0; 2], gekoppelt: true, mitte: P::new(0.0, 0.0), zoom: 0.0 }
     }
 
     /// Größe der Zeichnung in Bildpunkten
@@ -282,12 +284,12 @@ impl Bild {
         }
         ui.add_space(6.0);
         let da = masse.filter(|_| self.rx.is_none() && self.wahl == self.stand).map(|m| (self.gr[0] / m[0], self.gr[1] / m[1]));
-        let b = egui::Button::new(RichText::new(if self.dazu { "Zur Zeichnung dazu" } else { "In Fräsen übernehmen" }).strong().color(crate::theme::ON_ACCENT)).fill(crate::theme::accent());
+        let b = egui::Button::new(RichText::new(if self.laser { "In den Laser übernehmen" } else if self.dazu { "Zur Zeichnung dazu" } else { "In Fräsen übernehmen" }).strong().color(crate::theme::ON_ACCENT)).fill(crate::theme::accent());
         if ui.add_enabled(da.is_some(), b).clicked() {
             *LETZTE.lock().unwrap_or_else(|e| e.into_inner()) = self.gr[0].max(self.gr[1]);
             erg = da.map(|(x, y)| Ergebnis::Nehmen(self.b.zeichnung(x, y), false));
         }
-        if auf > 0 {
+        if auf > 0 && !self.laser {
             let b = ui.add_enabled(da.is_some(), egui::Button::new("Übernehmen und in der Skizze schließen"));
             if b.on_hover_text("Öffnet die Konturen gleich als Skizze. Dort ziehst du die Enden zusammen oder zeichnest das fehlende Stück als Linie oder Bogen.").clicked() {
                 *LETZTE.lock().unwrap_or_else(|e| e.into_inner()) = self.gr[0].max(self.gr[1]);

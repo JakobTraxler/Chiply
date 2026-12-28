@@ -25,7 +25,7 @@ pub fn auto_dir() -> Option<PathBuf> {
     config_dirs().into_iter().find(|(n, _)| *n == "SpanCAM").map(|(_, p)| p.join("Sicherungen"))
 }
 
-const PROJ_EXT: [&str; 7] = ["dcam", "fcam", "dxf", "step", "stp", "nc", "gcode"];
+const PROJ_EXT: [&str; 8] = ["dcam", "fcam", "lcam", "dxf", "step", "stp", "nc", "gcode"];
 
 // ------------------------------------------------------------------ CRC32 / ZIP
 

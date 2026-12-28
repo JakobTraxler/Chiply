@@ -2,8 +2,15 @@
 
 Der Abschnitt zur aktuellen Version erscheint auf GitHub und in Chiply unter „Was ist neu?“.
 
-## 0.17.2 (27.12.2026)
+## 0.18.0 (28.12.2026)
 
+- **Neue Oberfläche:** Oben stehen große Reiter (Datei, Skizze, CAM, Simulation, Maschine, Ansicht), darunter die Knöpfe in benannten Gruppen. Links zeigt ein Baum das Teil und alle Bearbeitungen, rechts stehen Werkzeuge und Einstellungen der Auswahl. Die beiden alten Leisten links und die Leiste unten sind weg.
+- **Baum:** Ziehen ändert die Reihenfolge, das Auge überspringt einen Schritt, Rechtsklick kopiert oder löscht. Beim Fräsen ist er nach Werkzeug geordnet, beim Drehen nach Aufspannung. Schritte lassen sich in die andere Aufspannung ziehen.
+- **Startseite und Tabs:** Drehteile, Frästeile, Laseraufträge und Skizzen liegen als Tabs nebeneinander. „+“ legt etwas Neues an. Bei einer DXF fragt Chiply, ob gefräst, gedreht oder gelasert wird.
+- **Neu: Laser.** Ausschneiden und Gravieren aus DXF, SVG und eigener Skizze, Fotos und Zeichnungen gravieren. Gedacht für CO2-Laser wie den K40 mit GRBL-Board, zum Beispiel MKS DLC32.
+- **Laser, Material:** Liste mit Leistung und Geschwindigkeit je Material und Stärke, Testlaserung mit Raster zum Anklicken, Schnittfuge messen und ausgleichen.
+- **Laser, Maschine:** direkt aus Chiply verbinden, Referenzfahrt, von Hand fahren, eigene G-Code-Befehle und Knöpfe, Rahmen abfahren, Testpuls, Brennpunkt-Test, Tempo und Leistung während des Laserns ändern. Optional motorischer Tisch, Wächter für Kühlwasser und Webcam von oben zum Ausrichten.
+- **Noch nicht an einem echten Laser getestet.** Bitte mit kleiner Leistung und einem Reststück anfangen. STOPP in Chiply ersetzt keinen Not-Aus-Schalter.
 - **Bild nachzeichnen (Fräsen):** PNG, JPG, BMP, GIF und WebP lassen sich wie eine Zeichnung öffnen, zum Beispiel vom iPad. Aus jedem Stiftstrich wird eine einzige Linie, nicht zwei Kanten. Kleine Lücken werden geschlossen.
 - **Vorschau vor dem Übernehmen:** mit Zoom, Breite und Höhe in mm, Schwelle zwischen Hell und Dunkel, Glätten, Flecken und Lücken. Auf Wunsch nur der Außenrand oder gefüllte Flächen. Das Ergebnis lässt sich auch als DXF speichern.
 - **Bleibt der Umriss offen,** kommt nur ein Hinweis. Die Linien lassen sich trotzdem übernehmen oder gleich in der Skizze öffnen und dort schließen.

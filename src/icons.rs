@@ -89,6 +89,14 @@ pub enum Icon {
     Swap,
     Cancel,
     CornerCut,
+    Laser,
+    Camera,
+    Layers,
+    Home,
+    Flame,
+    Grid,
+    FilePlus,
+    Save,
 }
 
 fn data(i: Icon) -> &'static [(char, &'static str)] {
@@ -171,11 +179,19 @@ fn data(i: Icon) -> &'static [(char, &'static str)] {
         Icon::Moon => &[('F', "M20.985 12.486a9 9 0 1 1-9.473-9.472c.405-.022.617.46.402.803a6 6 0 0 0 8.268 8.268c.344-.215.825-.004.803.401"), ('S', "M20.985 12.486a9 9 0 1 1-9.473-9.472c.405-.022.617.46.402.803a6 6 0 0 0 8.268 8.268c.344-.215.825-.004.803.401")],
         Icon::Swap => &[('S', "M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8 M21 3v5h-5 M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16 M8 16H3v5")],
         Icon::Cancel => &[('S', "M18 6 6 18 M6 6l12 12")],
+        Icon::Laser => &[('F', "M3 17h18v4H3z"), ('W', "M3 17h18v4H3z"), ('S', "M9 3h6v4.5l-3 3-3-3zM12 10.5V17M7.6 13.2l1.7 1.3M16.4 13.2l-1.7 1.3M5.6 16.4h2M16.4 16.4h2")],
+        Icon::Camera => &[('S', "M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z M9 13A3 3 0 0 1 15 13A3 3 0 0 1 9 13z")],
+        Icon::Layers => &[('S', "M12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83z M2 12a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 12 M2 17a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 17")],
+        Icon::Home => &[('S', "M15 21v-8a1 1 0 0 0-1-1h-4a1 1 0 0 0-1 1v8 M3 10a2 2 0 0 1 .709-1.528l7-5.999a2 2 0 0 1 2.582 0l7 5.999A2 2 0 0 1 21 10v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z")],
+        Icon::Flame => &[('F', "M8.5 14.5A2.5 2.5 0 0 0 11 12c0-1.38-.5-2-1-3-1.072-2.143-.224-4.054 2-6 .5 2.5 2 4.9 4 6.5 2 1.6 3 3.5 3 5.5a7 7 0 1 1-14 0c0-1.153.433-2.294 1-3a2.5 2.5 0 0 0 2.5 2.5z"), ('S', "M8.5 14.5A2.5 2.5 0 0 0 11 12c0-1.38-.5-2-1-3-1.072-2.143-.224-4.054 2-6 .5 2.5 2 4.9 4 6.5 2 1.6 3 3.5 3 5.5a7 7 0 1 1-14 0c0-1.153.433-2.294 1-3a2.5 2.5 0 0 0 2.5 2.5z")],
+        Icon::Grid => &[('S', "M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z M3 9h18 M3 15h18 M9 3v18 M15 3v18")],
+        Icon::FilePlus => &[('S', "M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z M14 2v5a1 1 0 0 0 1 1h5 M9 15h6 M12 18v-6")],
+        Icon::Save => &[('S', "M15.2 3a2 2 0 0 1 1.4.6l3.8 3.8a2 2 0 0 1 .6 1.4V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z M17 21v-7a1 1 0 0 0-1-1H8a1 1 0 0 0-1 1v7 M7 3v4a1 1 0 0 0 1 1h7")],
         Icon::CornerCut => &[('S', "M4 20.5V8.2M8.2 4h12.3"), ('D', "M3.4 6A2.6 2.6 0 0 1 8.6 6A2.6 2.6 0 0 1 3.4 6z"), ('S', "M3.4 6A2.6 2.6 0 0 1 8.6 6A2.6 2.6 0 0 1 3.4 6z")],
     }
 }
 
-pub const ALL: &[Icon] = &[Icon::Step, Icon::Sketch, Icon::Dxf, Icon::Flip, Icon::Plan, Icon::Rough, Icon::Finish, Icon::RoughIn, Icon::FinishIn, Icon::Groove, Icon::PartOff, Icon::Drill, Icon::ThreadOut, Icon::ThreadIn, Icon::Relief, Icon::GCode, Icon::Machine, Icon::Select, Icon::Line, Icon::Arc, Icon::Corner, Icon::Dimension, Icon::Done, Icon::Trash, Icon::Perp, Icon::Parallel, Icon::Equal, Icon::Pause, Icon::Measure, Icon::Tangent, Icon::MillOut, Icon::MillIn, Icon::Engrave, Icon::Pocket, Icon::DrillTop, Icon::ThreadMillIn, Icon::ThreadMillOut, Icon::Circle, Icon::Rect, Icon::Tools, Icon::Gear, Icon::Cube, Icon::Width, Icon::SelAll, Icon::SameCircles, Icon::CirclePocket, Icon::Chamfer, Icon::Zero, Icon::Play, Icon::Copy, Icon::Paste, Icon::Fit, Icon::Drop, Icon::Wrench, Icon::Text, Icon::Arrange, Icon::VCarve, Icon::Rough3d, Icon::Fine3d, Icon::Stock, Icon::Chuck, Icon::Tab, Icon::Troch, Icon::More, Icon::Auto, Icon::Skip, Icon::Range, Icon::Undo, Icon::Redo, Icon::First, Icon::Last, Icon::Halt, Icon::Pen, Icon::Control, Icon::Sun, Icon::Moon, Icon::Swap, Icon::Cancel, Icon::CornerCut];
+pub const ALL: &[Icon] = &[Icon::Step, Icon::Sketch, Icon::Dxf, Icon::Flip, Icon::Plan, Icon::Rough, Icon::Finish, Icon::RoughIn, Icon::FinishIn, Icon::Groove, Icon::PartOff, Icon::Drill, Icon::ThreadOut, Icon::ThreadIn, Icon::Relief, Icon::GCode, Icon::Machine, Icon::Select, Icon::Line, Icon::Arc, Icon::Corner, Icon::Dimension, Icon::Done, Icon::Trash, Icon::Perp, Icon::Parallel, Icon::Equal, Icon::Pause, Icon::Measure, Icon::Tangent, Icon::MillOut, Icon::MillIn, Icon::Engrave, Icon::Pocket, Icon::DrillTop, Icon::ThreadMillIn, Icon::ThreadMillOut, Icon::Circle, Icon::Rect, Icon::Tools, Icon::Gear, Icon::Cube, Icon::Width, Icon::SelAll, Icon::SameCircles, Icon::CirclePocket, Icon::Chamfer, Icon::Zero, Icon::Play, Icon::Copy, Icon::Paste, Icon::Fit, Icon::Drop, Icon::Wrench, Icon::Text, Icon::Arrange, Icon::VCarve, Icon::Rough3d, Icon::Fine3d, Icon::Stock, Icon::Chuck, Icon::Tab, Icon::Troch, Icon::More, Icon::Auto, Icon::Skip, Icon::Range, Icon::Undo, Icon::Redo, Icon::First, Icon::Last, Icon::Halt, Icon::Pen, Icon::Control, Icon::Sun, Icon::Moon, Icon::Swap, Icon::Cancel, Icon::CornerCut, Icon::Laser, Icon::Camera, Icon::Layers, Icon::Home, Icon::Flame, Icon::Grid, Icon::FilePlus, Icon::Save];
 
 struct Layer {
     kind: char,

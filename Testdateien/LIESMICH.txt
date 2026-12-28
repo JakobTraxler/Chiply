@@ -1,7 +1,7 @@
 Chiply – Beispielteile zum Testen
 =================================
 
-Alle Teile mit Datei > Öffnen laden (.dcam = Drehen, .fcam = Fräsen).
+Alle Teile mit Datei > Öffnen laden (.dcam = Drehen, .fcam = Fräsen, .lcam = Laser).
 Die Programme sind fertig eingerichtet und ohne Fehler berechnet.
 Einfach Schritte ändern, neue hinzufügen, simulieren und G-Code speichern.
 
@@ -44,6 +44,16 @@ drehteil_duese.dcam           Messing, Ø30, 1 Aufspannung + Abstechen
   zusätzliche kleine Bohrstange (T10) in der Werkzeugliste.
 
 
+LASER
+-----
+
+laser_haus.dxf                         Haus 80 × 90, Umriss, Fenster, Tür
+  Zum Ausschneiden. Die gerade Linie unter dem Dach einzeln anwählen
+  (Doppelklick) und als „Linie gravieren“ einstellen.
+
+laser_herz.svg                         Herz zum Ausschneiden
+
+
 FRÄSEN
 ------
 
@@ -54,7 +64,7 @@ fraesteil_komplett.fcam (+ .dxf)       Platte 120 × 80 × 10
 
 fraesteil_halter_skizze.fcam           Winkelhalter 100 × 60 × 8
   Komplett in der FRÄS-SKIZZE gezeichnet und bemaßt: „Skizze“ anklicken,
-  Maße ändern, „Skizze übernehmen“ – die Bearbeitungen bleiben erhalten.
+  Maße ändern, „In CAM übernehmen“ – die Bearbeitungen bleiben erhalten.
   L-Form mit Rundungen (auch innen), Tasche mit Rundungen und Fase,
   Langloch aus Bögen, Kreise Ø6,6 und Ø22, offener Linienzug als Gravur.
 

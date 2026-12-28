@@ -1,9 +1,7 @@
-//! Programmrahmen: linke Leiste mit den großen Bereichen (wie in Quittly)
+//! Programmrahmen: oben die Tabs aller offenen Teile, darunter der Bereich, der zum Tab gehört
 //!
-//!   Skizze · Drehen CAM · Fräsen CAM · Werkzeugliste · Einstellungen
-//!
-//! Drehen und Fräsen sind eigene Apps (crate::app / crate::fraes::app); der Skizzen-Editor gehört
-//! zum Drehen und wird auch für Fräs-Skizzen und Werkzeugformen benutzt.
+//! Drehen, Fräsen und Laser sind eigene Apps (crate::app / crate::fraes::app / crate::laser::app); der
+//! Skizzen-Editor gehört zum Drehen und wird auch für Fräs- und Laser-Skizzen und Werkzeugformen benutzt.
 
 use crate::icons::{self, Icon};
 use crate::theme::{self, ThemeMode};
@@ -16,9 +14,11 @@ pub const LOGO_BLUE: Color32 = Color32::from_rgb(52, 92, 255);
 
 #[derive(PartialEq, Clone, Copy, Debug)]
 pub enum Page {
+    Start,
     Skizze,
     Drehen,
     Fraesen,
+    Laser,
     Werkzeuge,
     Einstellungen,
 }
@@ -37,20 +37,38 @@ enum SetTab {
     Updates,
     Drehmaschine,
     Fraese,
+    Laser,
     Sicherung,
 }
 
 // Grundfarben (dunkel; im hellen Modus rechnet theme.rs sie um)
-pub const NAV_BG: Color32 = Color32::from_rgb(19, 21, 26);
 pub const PAGE_BG: Color32 = Color32::from_rgb(27, 30, 36);
 pub const CARD: Color32 = Color32::from_rgb(35, 39, 47);
 pub const CARD_LINE: Color32 = Color32::from_rgb(48, 53, 63);
 pub const TEXT: Color32 = Color32::from_rgb(232, 235, 240);
 pub const MUTED: Color32 = Color32::from_rgb(140, 147, 160);
 
+/// Bereich, zu dem ein Tab gehört
+#[derive(PartialEq, Clone, Copy, Debug)]
+enum Art {
+    Fraes,
+    Dreh,
+    Laser,
+}
+
+impl Art {
+    fn page(self) -> Page {
+        match self {
+            Art::Fraes => Page::Fraesen,
+            Art::Dreh => Page::Drehen,
+            Art::Laser => Page::Laser,
+        }
+    }
+}
+
 /// Tab in der gemeinsamen Leiste
 struct Tab {
-    dreh: bool,
+    art: Art,
     nr: u64,
     /// mit „+“ angelegt: bleibt auch leer stehen
     fest: bool,
@@ -60,12 +78,19 @@ struct Tab {
 
 pub struct Shell {
     tabs: Vec<Tab>,
-    tab_zu: Option<(bool, u64)>,
+    tab_zu: Option<(Art, u64)>,
+    /// zuletzt gezeigter Tab: dorthin führt „Zurück“ aus Werkzeugen und Einstellungen
+    zuletzt: Option<(Art, u64)>,
+    /// wohin die offene Skizze gehört, wenn sie nicht zum Drehen ist
+    skizze_fuer: Art,
+    /// Dateien, für die noch der Bereich zu wählen ist
+    wohin: Vec<PathBuf>,
     page: Page,
     tool_tab: ToolTab,
     set_tab: SetTab,
     dreh: crate::app::App,
     fraes: crate::fraes::app::App,
+    laser: crate::laser::app::App,
     was_sketch: bool,
     // Sicherung
     bk_dir: Option<PathBuf>,
@@ -92,7 +117,9 @@ impl Shell {
         let (mut fraes, mut dreh) = (fraes, dreh);
         // nach einem Update: Projekte von vorher wieder öffnen
         let mut mill_open = false;
+        let mut offen = std::env::args().nth(1).map_or(false, |a| a.to_lowercase().ends_with(".dcam")) || std::env::var_os("SPANCAM_WS").is_some();
         for (copy, orig) in crate::app::config_path().map(|d| crate::update::take_open(&d)).unwrap_or_default() {
+            offen = true;
             if copy.extension().map_or(false, |e| e == "fcam") {
                 fraes.load_project(copy);
                 mill_open = true;
@@ -101,13 +128,18 @@ impl Shell {
                 mill_open = false;
             }
         }
-        let arg_fcam = mill_open || std::env::args().nth(1).map_or(false, |a| crate::uikit::nur_fraesen(&a) || a.to_lowercase().ends_with(".stl"));
+        let endung = std::env::args().nth(1).unwrap_or_default().rsplit('.').next().unwrap_or_default().to_lowercase();
+        let arg_fcam = mill_open || endung == "fcam";
         let page = match std::env::var("SPANCAM_SEITE").or_else(|_| std::env::var("SPANCAM_WS")).unwrap_or_default().as_str() {
             "fraesen" => Page::Fraesen,
-            "skizze" => Page::Skizze,
+            "drehen" => Page::Drehen,
+            "start" => Page::Start,
+            "laser" => Page::Laser,
             "werkzeuge" | "werkzeuge-fraesen" | "werkzeug-erstellen" => Page::Werkzeuge,
             s if s.starts_with("einstellungen") => Page::Einstellungen,
+            _ if std::env::args().nth(1).map_or(false, |a| a.to_lowercase().ends_with(".lcam")) => Page::Laser,
             _ if arg_fcam => Page::Fraesen,
+            _ if !offen => Page::Start,
             _ => Page::Drehen,
         };
         let sel = std::env::var("SPANCAM_SEITE").unwrap_or_default();
@@ -120,17 +152,28 @@ impl Shell {
             "einstellungen-bedienung" => SetTab::Bedienung,
             "einstellungen-dreh" => SetTab::Drehmaschine,
             "einstellungen-fraese" => SetTab::Fraese,
+            "einstellungen-laser" => SetTab::Laser,
             "einstellungen-sicherung" => SetTab::Sicherung,
             "einstellungen-updates" => SetTab::Updates,
             _ => SetTab::Aussehen,
         };
+        let mut laser = crate::laser::app::App::new();
+        let l: Vec<PathBuf> = std::env::args().skip(1).filter(|a| page == Page::Laser || a.to_lowercase().ends_with(".lcam")).map(PathBuf::from).collect();
+        if !l.is_empty() {
+            laser.laden(l);
+        }
         let bk_dir = crate::backup::config_dirs()
             .into_iter()
             .find(|(n, _)| *n == "SpanCAM")
             .and_then(|(_, p)| std::fs::read_to_string(p.join("sicherung.txt")).ok())
             .and_then(|s| s.lines().find_map(|l| l.strip_prefix("projektordner=").map(|v| PathBuf::from(v.trim()))))
             .filter(|p| !p.as_os_str().is_empty());
-        Shell { tabs: Vec::new(), tab_zu: None, page, tool_tab, set_tab, dreh, fraes, was_sketch: false, bk_dir, bk_msg: None, bk_inspect: None, bk_to_orig: false, bk_restart: false, frames: 0, ui_ms: 0.0, logo: None, gfx_restart: false }
+        let mut neu = Shell { tabs: Vec::new(), tab_zu: None, zuletzt: None, skizze_fuer: Art::Fraes, wohin: Vec::new(), page, tool_tab, set_tab, dreh, fraes, laser, was_sketch: false, bk_dir, bk_msg: None, bk_inspect: None, bk_to_orig: false, bk_restart: false, frames: 0, ui_ms: 0.0, logo: None, gfx_restart: false };
+        // „Öffnen mit“ aus dem Explorer: alles, was kein Projekt ist
+        if sel.is_empty() && !["", "dcam", "fcam", "lcam"].contains(&endung.as_str()) {
+            neu.oeffnen(std::env::args().skip(1).map(PathBuf::from).collect());
+        }
+        neu
     }
 
     fn save_bk_dir(&self) {
@@ -140,47 +183,126 @@ impl Shell {
         }
     }
 
-    /// Bereich wechseln. Eine offene Skizze wird dabei übernommen.
+    /// Seite wechseln (Start, Werkzeuge, Einstellungen). Eine offene Skizze bleibt in ihrem Tab.
     fn goto(&mut self, p: Page) {
-        if p == self.page {
+        if p != self.page && self.skizze_weg() {
+            self.page = p;
+        }
+    }
+
+    /// aus Werkzeugen und Einstellungen zum letzten Teil
+    fn zurueck(&mut self) {
+        match self.zuletzt.and_then(|j| self.tabs.iter().position(|t| (t.art, t.nr) == j)) {
+            Some(i) => self.tab_zeigen(i),
+            None => self.goto(Page::Start),
+        }
+    }
+
+    // -------------------------------------------------------------- Dateien
+
+    /// Dateien von der Startseite: Wenn die Endung es nicht sagt, wird gefragt, was damit passieren soll
+    fn oeffnen(&mut self, l: Vec<PathBuf>) {
+        let e = |p: &PathBuf| p.extension().unwrap_or_default().to_string_lossy().to_lowercase();
+        for (end, a) in [("fcam", Art::Fraes), ("stl", Art::Fraes), ("dcam", Art::Dreh), ("lcam", Art::Laser)] {
+            let t: Vec<PathBuf> = l.iter().filter(|p| e(p) == end).cloned().collect();
+            if !t.is_empty() {
+                self.oeffnen_als(t, a);
+            }
+        }
+        self.wohin = l.into_iter().filter(|p| !["fcam", "stl", "dcam", "lcam"].contains(&e(p).as_str())).collect();
+    }
+
+    fn oeffnen_als(&mut self, l: Vec<PathBuf>, a: Art) {
+        self.tab_neu(a, false);
+        if self.page != a.page() {
             return;
         }
-        // liegt im sichtbaren Projekt dieses Bereichs noch eine offene Skizze, geht es dort weiter
-        if let Page::Drehen | Page::Fraesen = p {
-            let dreh = p == Page::Drehen;
-            let nr = if dreh { self.dreh.blatt_liste() } else { self.fraes.blatt_liste() }.into_iter().find(|b| b.aktiv).map(|b| b.nr);
-            if let Some(i) = self.tabs.iter().position(|t| t.dreh == dreh && Some(t.nr) == nr && t.skizze.is_some()) {
-                self.tab_zeigen(i);
-                return;
-            }
-        }
-        if self.dreh.in_sketch() && p != Page::Skizze {
-            self.dreh.finish_any_sketch();
-            if self.dreh.in_sketch() {
-                // Skizze nicht übernehmbar (Fehler steht in der Statuszeile) → bleiben
-                return;
-            }
-            if let Some(r) = self.dreh.mill_result.take() {
-                if let Some(sk) = r {
-                    self.fraes.apply_sketch(sk);
+        match a {
+            Art::Fraes => self.fraes.laden(l, None),
+            Art::Laser => self.laser.laden(l),
+            Art::Dreh => {
+                for (i, p) in l.into_iter().enumerate() {
+                    if i > 0 {
+                        self.tab_neu(a, false);
+                    }
+                    self.dreh.open_path(p);
                 }
             }
         }
-        self.page = p;
+    }
+
+    fn wohin_frage(&mut self, ctx: &egui::Context) {
+        if self.wohin.is_empty() {
+            return;
+        }
+        let e: Vec<String> = self.wohin.iter().map(|p| p.extension().unwrap_or_default().to_string_lossy().to_lowercase()).collect();
+        let kann = |a: Art| {
+            e.iter().all(|e| {
+                let e = e.as_str();
+                match a {
+                    Art::Fraes => crate::uikit::FRAES_ALLES.contains(&e) || e == "heic",
+                    Art::Dreh => crate::uikit::DREH_ALLES.contains(&e),
+                    Art::Laser => crate::uikit::BILDER.contains(&e) || ["dxf", "svg", "heic", "nc", "gcode", "ngc", "tap"].contains(&e),
+                }
+            })
+        };
+        let mut wahl = None;
+        let mut zu = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        egui::Window::new("Datei öffnen").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, -40.0]).show(ctx, |ui| {
+            let n = self.wohin[0].file_name().unwrap_or_default().to_string_lossy().to_string();
+            ui.label(RichText::new(if self.wohin.len() == 1 { n } else { format!("{n} und {} weitere", self.wohin.len() - 1) }).strong().size(15.0));
+            ui.add_space(8.0);
+            let acc = theme::accent();
+            let l = [(Art::Fraes, Icon::Pocket, "Fräsen", "Konturen, Taschen, Bohrungen, 3D-Flächen"), (Art::Dreh, Icon::Rough, "Drehen", "Rundes Teil auf der Drehmaschine"), (Art::Laser, Icon::Laser, "Lasern", "Ausschneiden und gravieren")];
+            if !l.iter().any(|x| kann(x.0)) {
+                ui.label("Diese Dateiart kennt Chiply nicht.");
+            }
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                for (a, ic, n, t) in l {
+                    if kann(a) && big_card(ui, ic, n, t, acc, true).clicked() {
+                        wahl = Some(a);
+                    }
+                }
+            });
+            ui.add_space(8.0);
+            zu |= ui.button("Abbrechen").clicked();
+        });
+        if let Some(a) = wahl {
+            let l = std::mem::take(&mut self.wohin);
+            self.oeffnen_als(l, a);
+        } else if zu {
+            self.wohin.clear();
+        }
     }
 
     // -------------------------------------------------------------- Tabs
 
+    fn liste(&mut self, a: Art) -> Vec<crate::uikit::BlattInfo> {
+        match a {
+            Art::Fraes => self.fraes.blatt_liste(),
+            Art::Dreh => self.dreh.blatt_liste(),
+            Art::Laser => self.laser.blatt_liste(),
+        }
+    }
+
     /// Welcher Tab ist gerade zu sehen?
-    fn tab_jetzt(&mut self) -> Option<(bool, u64)> {
-        let dreh = match self.page {
-            Page::Drehen => true,
-            Page::Fraesen => false,
-            Page::Skizze if self.dreh.in_sketch() => !self.dreh.ist_fraes_skizze(),
+    fn tab_jetzt(&mut self) -> Option<(Art, u64)> {
+        let a = match self.page {
+            Page::Drehen => Art::Dreh,
+            Page::Fraesen => Art::Fraes,
+            Page::Laser => Art::Laser,
+            Page::Skizze if self.dreh.ist_werkzeug_skizze() => return None,
+            Page::Skizze if self.dreh.in_sketch() => if self.dreh.ist_fraes_skizze() { self.skizze_fuer } else { Art::Dreh },
             _ => return None,
         };
-        let l = if dreh { self.dreh.blatt_liste() } else { self.fraes.blatt_liste() };
-        l.into_iter().find(|b| b.aktiv).map(|b| (dreh, b.nr))
+        self.liste(a).into_iter().find(|b| b.aktiv).map(|b| (a, b.nr))
+    }
+
+    /// Skizze für ein Fräs- oder Laserteil öffnen
+    fn skizze_auf(&mut self, a: Art, sk: Option<crate::sketch::Sketch>) {
+        self.skizze_fuer = a;
+        self.dreh.begin_mill_sketch(sk);
     }
 
     /// Offene Skizze beim Tab ablegen; false, wenn sie sich nicht verlassen lässt
@@ -193,7 +315,7 @@ impl Shell {
         let Ok(sk) = self.dreh.skizze_parken() else { return false };
         self.was_sketch = false;
         if !werkzeug {
-            if let Some(t) = jetzt.and_then(|j| self.tabs.iter_mut().find(|t| (t.dreh, t.nr) == j)) {
+            if let Some(t) = jetzt.and_then(|j| self.tabs.iter_mut().find(|t| (t.art, t.nr) == j)) {
                 t.skizze = Some(sk);
             }
         }
@@ -201,104 +323,172 @@ impl Shell {
     }
 
     fn tab_zeigen(&mut self, i: usize) {
-        let Some((dreh, nr)) = self.tabs.get(i).map(|t| (t.dreh, t.nr)) else { return };
-        if self.tab_jetzt() == Some((dreh, nr)) || !self.skizze_weg() {
+        let Some((art, nr)) = self.tabs.get(i).map(|t| (t.art, t.nr)) else { return };
+        if self.tab_jetzt() == Some((art, nr)) || !self.skizze_weg() {
             return;
         }
-        self.page = if dreh { Page::Drehen } else { Page::Fraesen };
-        if !(if dreh { self.dreh.blatt_zeigen(nr) } else { self.fraes.blatt_zeigen(nr) }) {
-            return;
-        }
-        // war dort eine Skizze offen, geht es mit ihr weiter
-        if let Some(sk) = self.tabs.iter_mut().find(|t| (t.dreh, t.nr) == (dreh, nr)).and_then(|t| t.skizze.take()) {
-            if !dreh {
-                self.dreh.begin_mill_sketch(sk);
-            } else {
-                self.dreh.edit_lathe_sketch();
-            }
-        }
-    }
-
-    fn tab_neu(&mut self, art: u8) {
-        if !self.skizze_weg() {
-            return;
-        }
-        let dreh = art % 2 == 1;
-        self.page = if dreh { Page::Drehen } else { Page::Fraesen };
-        // ein leeres Projekt, das noch keinen Tab hat, zuerst nehmen
-        let l = if dreh { self.dreh.blatt_liste() } else { self.fraes.blatt_liste() };
-        let frei = l.iter().find(|b| b.leer && !self.tabs.iter().any(|t| (t.dreh, t.nr) == (dreh, b.nr))).map(|b| b.nr);
-        let ok = match (frei, dreh) {
-            (Some(nr), true) => self.dreh.blatt_zeigen(nr),
-            (Some(nr), false) => self.fraes.blatt_zeigen(nr),
-            // aus der Maschinenansicht kommt man nur getrennt heraus
-            (None, true) => self.dreh.blatt_frei() && { self.dreh.blatt_neu(); true },
-            (None, false) => self.fraes.blatt_frei() && { self.fraes.blatt_neu(); true },
+        self.page = art.page();
+        let ok = match art {
+            Art::Fraes => self.fraes.blatt_zeigen(nr),
+            Art::Dreh => self.dreh.blatt_zeigen(nr),
+            Art::Laser => self.laser.blatt_zeigen(nr),
         };
         if !ok {
             return;
         }
-        if let Some((d, nr)) = self.tab_jetzt() {
-            self.tabs.push(Tab { dreh: d, nr, fest: true, skizze: None });
-        }
-        match art {
-            2 => self.dreh.begin_mill_sketch(None),
-            3 => self.dreh.new_lathe_sketch(),
-            _ => {}
-        }
-    }
-
-    fn tab_schliessen(&mut self, dreh: bool, nr: u64) {
-        let jetzt = self.tab_jetzt() == Some((dreh, nr));
-        if jetzt && !self.skizze_weg() {
-            return;
-        }
-        if !(if dreh { self.dreh.blatt_schliessen(nr) } else { self.fraes.blatt_schliessen(nr) }) {
-            return;
-        }
-        let i = self.tabs.iter().position(|t| (t.dreh, t.nr) == (dreh, nr));
-        if let Some(i) = i {
-            self.tabs.remove(i);
-            if jetzt && !self.tabs.is_empty() {
-                // der Nachbar rückt nach, egal welcher Art
-                self.page = Page::Einstellungen;
-                self.tab_zeigen(i.saturating_sub(1).min(self.tabs.len() - 1));
+        // war dort eine Skizze offen, geht es mit ihr weiter
+        if let Some(sk) = self.tabs.iter_mut().find(|t| (t.art, t.nr) == (art, nr)).and_then(|t| t.skizze.take()) {
+            if art == Art::Dreh {
+                self.dreh.edit_lathe_sketch();
+            } else {
+                self.skizze_auf(art, sk);
             }
         }
     }
 
-    /// Eine Leiste für alles: Frästeile, Drehteile und Skizzen
+    fn tab_neu(&mut self, art: Art, skizze: bool) {
+        if !self.skizze_weg() {
+            return;
+        }
+        self.page = art.page();
+        // ein leeres Projekt, das noch keinen Tab hat, zuerst nehmen
+        let frei = self.liste(art).iter().find(|b| b.leer && !self.tabs.iter().any(|t| (t.art, t.nr) == (art, b.nr))).map(|b| b.nr);
+        let ok = match (frei, art) {
+            (Some(nr), Art::Dreh) => self.dreh.blatt_zeigen(nr),
+            (Some(nr), Art::Fraes) => self.fraes.blatt_zeigen(nr),
+            (Some(nr), Art::Laser) => self.laser.blatt_zeigen(nr),
+            // aus der Maschinenansicht kommt man nur getrennt heraus
+            (None, Art::Dreh) => self.dreh.blatt_frei() && { self.dreh.blatt_neu(); true },
+            (None, Art::Fraes) => self.fraes.blatt_frei() && { self.fraes.blatt_neu(); true },
+            (None, Art::Laser) => { self.laser.blatt_neu(); true }
+        };
+        if !ok {
+            return;
+        }
+        if let Some((art, nr)) = self.tab_jetzt() {
+            self.tabs.push(Tab { art, nr, fest: true, skizze: None });
+        }
+        if skizze {
+            match art {
+                Art::Dreh => self.dreh.new_lathe_sketch(),
+                a => self.skizze_auf(a, None),
+            }
+        }
+    }
+
+    fn tab_schliessen(&mut self, art: Art, nr: u64) {
+        let jetzt = self.tab_jetzt() == Some((art, nr));
+        if jetzt && !self.skizze_weg() {
+            return;
+        }
+        if !match art {
+            Art::Fraes => self.fraes.blatt_schliessen(nr),
+            Art::Dreh => self.dreh.blatt_schliessen(nr),
+            Art::Laser => self.laser.blatt_schliessen(nr),
+        } {
+            return;
+        }
+        if let Some(i) = self.tabs.iter().position(|t| (t.art, t.nr) == (art, nr)) {
+            self.tabs.remove(i);
+            if jetzt {
+                // der Nachbar rückt nach, egal welcher Art; ohne Nachbar die Startseite
+                self.page = Page::Start;
+                if !self.tabs.is_empty() {
+                    self.tab_zeigen(i.saturating_sub(1).min(self.tabs.len() - 1));
+                }
+            }
+        }
+    }
+
+    /// Eine Leiste für alles: Frästeile, Drehteile, Laseraufträge und Skizzen
     fn tab_leiste(&mut self, ctx: &egui::Context) {
         let jetzt = self.tab_jetzt();
-        let (d, f) = (self.dreh.blatt_liste(), self.fraes.blatt_liste());
-        let alle: Vec<(bool, &crate::uikit::BlattInfo)> = d.iter().map(|b| (true, b)).chain(f.iter().map(|b| (false, b))).collect();
+        if jetzt.is_some() {
+            self.zuletzt = jetzt;
+        }
+        let mut alle: Vec<(Art, crate::uikit::BlattInfo)> = Vec::new();
+        for a in [Art::Dreh, Art::Fraes, Art::Laser] {
+            alle.extend(self.liste(a).into_iter().map(|b| (a, b)));
+        }
         // geschlossene und verlassene leere weg, neu geöffnete dazu
-        self.tabs.retain(|t| alle.iter().any(|(dr, b)| (*dr, b.nr) == (t.dreh, t.nr) && (!b.leer || t.fest || t.skizze.is_some() || jetzt == Some((t.dreh, t.nr)))));
-        for (dr, b) in &alle {
-            if (!b.leer || jetzt == Some((*dr, b.nr))) && !self.tabs.iter().any(|t| (t.dreh, t.nr) == (*dr, b.nr)) {
-                self.tabs.push(Tab { dreh: *dr, nr: b.nr, fest: false, skizze: None });
+        let zuletzt = self.zuletzt;
+        self.tabs.retain(|t| alle.iter().any(|(a, b)| (*a, b.nr) == (t.art, t.nr) && (!b.leer || t.fest || t.skizze.is_some() || jetzt.or(zuletzt) == Some((t.art, t.nr)))));
+        for (a, b) in &alle {
+            if (!b.leer || jetzt == Some((*a, b.nr))) && !self.tabs.iter().any(|t| (t.art, t.nr) == (*a, b.nr)) {
+                self.tabs.push(Tab { art: *a, nr: b.nr, fest: false, skizze: None });
             }
         }
         let offen = self.dreh.in_sketch() && !self.dreh.ist_werkzeug_skizze();
         let zeilen: Vec<(Icon, &'static str, String)> = self.tabs.iter().map(|t| {
-            let n = alle.iter().find(|(dr, b)| (*dr, b.nr) == (t.dreh, t.nr)).map(|x| x.1);
-            let skizze = t.skizze.is_some() || offen && jetzt == Some((t.dreh, t.nr));
+            let n = alle.iter().find(|(a, b)| (*a, b.nr) == (t.art, t.nr)).map(|x| &x.1);
+            let skizze = t.skizze.is_some() || offen && jetzt == Some((t.art, t.nr));
             let name = n.map_or(String::new(), |n| if skizze && (n.leer || n.name == "Drehteil") { "Skizze".into() } else { n.name.clone() });
-            match (skizze, t.dreh) {
-                (true, true) => (Icon::Sketch, "Skizze für ein Drehteil", name),
-                (true, false) => (Icon::Sketch, "Skizze für ein Frästeil", name),
-                (false, true) => (Icon::Rough, "Drehteil", name),
-                (false, false) => (Icon::Pocket, "Frästeil", name),
+            match (skizze, t.art) {
+                (true, Art::Dreh) => (Icon::Sketch, "Skizze für ein Drehteil", name),
+                (true, Art::Fraes) => (Icon::Sketch, "Skizze für ein Frästeil", name),
+                (true, Art::Laser) => (Icon::Sketch, "Skizze für einen Laserauftrag", name),
+                (false, Art::Dreh) => (Icon::Rough, "Drehteil", name),
+                (false, Art::Fraes) => (Icon::Pocket, "Frästeil", name),
+                (false, Art::Laser) => (Icon::Laser, "Laserauftrag", name),
             }
         }).collect();
-        let aktiv = jetzt.and_then(|j| self.tabs.iter().position(|t| (t.dreh, t.nr) == j));
-        let leer: Vec<bool> = self.tabs.iter().map(|t| t.skizze.is_none() && !(offen && jetzt == Some((t.dreh, t.nr))) && alle.iter().any(|(dr, b)| (*dr, b.nr) == (t.dreh, t.nr) && b.leer)).collect();
-        use crate::uikit::{blatt_leiste, blatt_schliessen, BlattAkt};
-        match blatt_leiste(ctx, &zeilen, aktiv) {
+        let aktiv = jetzt.and_then(|j| self.tabs.iter().position(|t| (t.art, t.nr) == j));
+        let leer: Vec<bool> = self.tabs.iter().map(|t| t.skizze.is_none() && !(offen && jetzt == Some((t.art, t.nr))) && alle.iter().any(|(a, b)| (*a, b.nr) == (t.art, t.nr) && b.leer)).collect();
+        use crate::uikit::{blatt_leiste, blatt_schliessen, tbtn, BlattAkt};
+        let tid = self.logo(ctx);
+        let ziel: std::cell::Cell<Option<Page>> = Default::default();
+        let mut upd = false;
+        let (page, neu) = (self.page, self.dreh.update_version());
+        let akt = blatt_leiste(ctx, &zeilen, aktiv, |ui| {
+            let (r, resp) = ui.allocate_exact_size(Vec2::new(86.0, 27.0), Sense::click());
+            let b = egui::Rect::from_min_size(r.min + Vec2::new(0.0, 1.0), Vec2::splat(25.0));
+            theme::protect(b);
+            ui.painter_at(b).image(tid, b, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+            let g = ui.painter().layout_no_wrap("Chip".into(), egui::FontId::proportional(15.0), TEXT);
+            let w = g.size().x;
+            ui.painter().galley(egui::pos2(b.right() + 7.0, r.center().y - g.size().y / 2.0), g, TEXT);
+            ui.painter().text(egui::pos2(b.right() + 7.0 + w, r.center().y), egui::Align2::LEFT_CENTER, "ly", egui::FontId::proportional(15.0), LOGO_BLUE);
+            if resp.on_hover_text("Startseite").clicked() {
+                ziel.set(Some(Page::Start));
+            }
+        }, |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            if tbtn(ui, Icon::Gear, "", page == Page::Einstellungen, true).on_hover_text(format!("Einstellungen · Version {}", env!("CARGO_PKG_VERSION"))).clicked() {
+                ziel.set(Some(Page::Einstellungen));
+            }
+            let hell = theme::is_light();
+            if tbtn(ui, if hell { Icon::Moon } else { Icon::Sun }, "", false, true).on_hover_text(if hell { "Zur dunklen Ansicht wechseln" } else { "Zur hellen Ansicht wechseln" }).clicked() {
+                theme::set_light(!hell);
+            }
+            if tbtn(ui, Icon::Tools, "Werkzeuge", page == Page::Werkzeuge, true).on_hover_text("Drehwerkzeuge mit Wendeschneidplatten (ISO) und Fräswerkzeuge").clicked() {
+                ziel.set(Some(Page::Werkzeuge));
+            }
+            if let Some(v) = &neu {
+                upd = ui.add(egui::Button::new(RichText::new(format!("Update {v}")).size(12.5).strong().color(theme::ON_ACCENT)).fill(theme::accent())).on_hover_text("Neue Version ansehen und installieren").clicked();
+            }
+            ui.add_space(4.0);
+        });
+        if upd {
+            self.dreh.upd_open = !self.dreh.upd_open;
+        }
+        match ziel.get() {
+            // noch einmal drücken führt zurück
+            Some(p) if p == self.page && p != Page::Start => self.zurueck(),
+            Some(p) => {
+                if p == Page::Werkzeuge && jetzt.map_or(false, |j| j.0 == Art::Fraes) {
+                    self.tool_tab = ToolTab::Fraesen;
+                } else if p == Page::Werkzeuge && jetzt.map_or(false, |j| j.0 == Art::Dreh) {
+                    self.tool_tab = ToolTab::Drehen;
+                }
+                self.goto(p);
+            }
+            None => {}
+        }
+        match akt {
             Some(BlattAkt::Wahl(i)) => self.tab_zeigen(i),
-            Some(BlattAkt::Neu(a)) => self.tab_neu(a),
+            Some(BlattAkt::Neu(a)) => self.tab_neu([Art::Fraes, Art::Dreh, Art::Laser][a as usize % 3], a >= 3),
             Some(BlattAkt::Zu(i)) => {
-                let t = (self.tabs[i].dreh, self.tabs[i].nr);
+                let t = (self.tabs[i].art, self.tabs[i].nr);
                 if leer[i] {
                     self.tab_schliessen(t.0, t.1);
                 } else {
@@ -307,12 +497,12 @@ impl Shell {
             }
             None => {}
         }
-        if let Some((dreh, nr)) = self.tab_zu {
-            let n = self.tabs.iter().position(|t| (t.dreh, t.nr) == (dreh, nr)).and_then(|i| zeilen.get(i)).map_or(String::new(), |z| z.2.clone());
+        if let Some((art, nr)) = self.tab_zu {
+            let n = self.tabs.iter().position(|t| (t.art, t.nr) == (art, nr)).and_then(|i| zeilen.get(i)).map_or(String::new(), |z| z.2.clone());
             match blatt_schliessen(ctx, "tab_zu", &n) {
                 Some(true) => {
                     self.tab_zu = None;
-                    self.tab_schliessen(dreh, nr);
+                    self.tab_schliessen(art, nr);
                 }
                 Some(false) => self.tab_zu = None,
                 None => {}
@@ -320,120 +510,88 @@ impl Shell {
         }
     }
 
-    // -------------------------------------------------------------- linke Leiste
-
-    fn nav(&mut self, ctx: &egui::Context) {
-        let w = 96.0;
-        egui::SidePanel::left("nav").exact_width(w).resizable(false).frame(egui::Frame::new().fill(NAV_BG).inner_margin(egui::Margin::symmetric(6, 12))).show(ctx, |ui| {
-            let acc = theme::accent();
-            // Logo: Maulwurf + „Chip“ und blaues „ly“
-            let tex = self.logo.get_or_insert_with(|| {
-                let img = egui::ColorImage::from_rgba_unmultiplied([64, 64], include_bytes!("../assets/icon_64.rgba"));
-                ctx.load_texture("chiply_logo", img, egui::TextureOptions::LINEAR)
-            });
-            let tid = tex.id();
-            ui.vertical_centered(|ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                let (r, _) = ui.allocate_exact_size(Vec2::new(40.0, 40.0), Sense::hover());
-                theme::protect(r);
-                ui.painter_at(r).image(tid, r, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
-                let f = egui::FontId::proportional(15.0);
-                let w = |t: &str| ui.painter().layout_no_wrap(t.to_string(), f.clone(), TEXT).size().x;
-                let (a, b) = (w("Chip"), w("ly"));
-                let (r, _) = ui.allocate_exact_size(Vec2::new(a + b, 20.0), Sense::hover());
-                ui.painter().text(r.left_center(), egui::Align2::LEFT_CENTER, "Chip", f.clone(), TEXT);
-                ui.painter().text(r.left_center() + Vec2::new(a, 0.0), egui::Align2::LEFT_CENTER, "ly", f, LOGO_BLUE);
-            });
-            ui.add_space(10.0);
-            let sketch_kind = if self.dreh.in_sketch() { Some(self.dreh.sketch_kind()) } else { None };
-            let items: [(bool, Page, Icon, &str, &str); 5] = [
-                (false, Page::Skizze, Icon::Sketch, "Skizze", "Profil, Frästeil oder Werkzeugform zeichnen – danach „In CAM übernehmen“ oder als DXF speichern"),
-                (false, Page::Drehen, Icon::Rough, "Drehen", "Drehteile: Aufspannungen, Drehen, Stechen, Gewinde, Simulation, G-Code für grblHAL"),
-                (false, Page::Fraesen, Icon::Pocket, "Fräsen", "Frästeile: Konturen, Taschen, Bohrungen, Gravur – G-Code für grblHAL oder Estlcam"),
-                (true, Page::Werkzeuge, Icon::Tools, "Werkzeuge", "Drehwerkzeuge mit Wendeschneidplatten (ISO) und Fräswerkzeuge"),
-                (false, Page::Einstellungen, Icon::Gear, "Einstellungen", "Aussehen, Drehmaschine, Fräse, Sicherung, Updates"),
-            ];
-            for (group, page, icon, label, tip) in items {
-                if group {
-                    ui.add_space(12.0);
-                }
-                let sel = self.page == page;
-                let sub = if page == Page::Skizze { sketch_kind } else { None };
-                if nav_item(ui, icon, label, sub, sel, acc).on_hover_text(tip).clicked() {
-                    self.goto(page);
-                }
-                ui.add_space(3.0);
-            }
-            // unten: Hell/Dunkel und Leiste einklappen
-            ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-                ui.vertical_centered(|ui| {
-                    ui.label(RichText::new(format!("Version {}", env!("CARGO_PKG_VERSION"))).size(10.5).color(MUTED));
-                    let light = theme::is_light();
-                    if sun_moon(ui, light).on_hover_text(if light { "Zur dunklen Ansicht wechseln" } else { "Zur hellen Ansicht wechseln" }).clicked() {
-                        theme::set_light(!light);
-                    }
-                    if let Some(v) = self.dreh.update_version() {
-                        ui.add_space(6.0);
-                        if ui.add(egui::Button::new(RichText::new(format!("Update\n{}", v)).size(12.0).strong().color(theme::ON_ACCENT)).fill(acc).min_size(Vec2::new(66.0, 40.0))).on_hover_text("Neue Version ansehen und installieren").clicked() {
-                            self.dreh.upd_open = !self.dreh.upd_open;
-                        }
-                    }
-                });
-            });
-        });
+    fn logo(&mut self, ctx: &egui::Context) -> egui::TextureId {
+        self.logo.get_or_insert_with(|| {
+            let img = egui::ColorImage::from_rgba_unmultiplied([64, 64], include_bytes!("../assets/icon_64.rgba"));
+            ctx.load_texture("chiply_logo", img, egui::TextureOptions::LINEAR)
+        }).id()
     }
 
-    // -------------------------------------------------------------- Seite Skizze (keine offen)
+    // -------------------------------------------------------------- Startseite
 
-    fn sketch_home(&mut self, ctx: &egui::Context) {
+    fn start_seite(&mut self, ctx: &egui::Context) {
+        let fallen: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
+        if !fallen.is_empty() {
+            self.oeffnen(fallen);
+        }
+        let mut neu: Option<(Art, bool)> = None;
+        let mut datei = false;
         egui::CentralPanel::default().frame(page_frame()).show(ctx, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                page_head(ui, "Skizze", "Zeichnen mit Linien, Bögen, Maßen und Beziehungen. Fertig? „In CAM übernehmen“ bringt dich mit der Skizze zurück ins CAM – oder als DXF speichern.");
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 let acc = theme::accent();
-                let has = self.dreh.has_part();
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(14.0, 14.0);
-                    if big_card(ui, Icon::Sketch, "Neue Drehteil-Skizze", "Halbprofil über der Drehachse zeichnen", acc, true).clicked() {
-                        self.tab_neu(3);
-                    }
-                    if big_card(ui, Icon::Rough, "Drehprofil bearbeiten", if has { "Aktuelles Teil als Skizze öffnen" } else { "Noch kein Drehteil geladen" }, acc, has).clicked() {
-                        self.dreh.edit_lathe_sketch();
-                    }
-                    if big_card(ui, Icon::Dxf, "STEP oder DXF als Skizze öffnen", "Drehprofil laden und weiterzeichnen", acc, true).clicked() {
-                        self.dreh.open_dxf_as_sketch();
-                    }
-                    if big_card(ui, Icon::Pocket, "Fräs-Skizze", "Konturen für ein Frästeil zeichnen (X/Y)", acc, true).clicked() {
-                        self.dreh.begin_mill_sketch(self.fraes.project_sketch());
-                    }
-                    let da = self.fraes.hat_geladene();
-                    if big_card(ui, Icon::Pen, "Frästeil umzeichnen", if da { "Geladene Konturen als Skizze ändern" } else { "Noch kein Frästeil geladen" }, acc, da).clicked() {
-                        self.fraes.umzeichnen_start();
-                    }
-                    if big_card(ui, Icon::Tools, "Werkzeugform zeichnen", "Eigene Form für ein Drehwerkzeug", acc, true).clicked() {
-                        self.dreh.new_tool_by_sketch(None);
-                    }
-                });
-                ui.add_space(18.0);
-                card(ui, |ui| {
-                    ui.label(RichText::new("So geht's").strong().color(TEXT));
-                    ui.add_space(4.0);
-                    for t in [
-                        "1.  Linie wählen und Punkte setzen – die Skizze schließt sich am Startpunkt.",
-                        "2.  Maße mit dem Bemaßungs-Werkzeug vergeben, Beziehungen (waagrecht, parallel …) setzen.",
-                        "3.  „In CAM übernehmen“ – du landest wieder im Drehen bzw. Fräsen, die Skizze ist das Teil.",
-                        "     „Als DXF exportieren“ speichert die Skizze als Zeichnung.",
-                    ] {
-                        ui.label(RichText::new(t).color(MUTED));
-                    }
-                });
+                // vier Karten nebeneinander, mittig
+                let w = 4.0 * 236.0 + 3.0 * 14.0;
+                let rand = ((ui.available_width() - w) / 2.0).max(0.0);
+                ui.add_space((ui.available_height() * 0.12).min(110.0));
+                let reihe = |ui: &mut egui::Ui, titel: &str, l: &[(Icon, &str, &str)]| -> Option<usize> {
+                    let mut a = None;
+                    ui.horizontal(|ui| {
+                        ui.add_space(rand);
+                        ui.vertical(|ui| {
+                            ui.set_max_width(w.min(ui.available_width()));
+                            ui.label(RichText::new(titel).size(18.0).strong().color(TEXT));
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(14.0, 14.0);
+                                for (i, (ic, n, t)) in l.iter().enumerate() {
+                                    if big_card(ui, *ic, n, t, acc, true).clicked() {
+                                        a = Some(i);
+                                    }
+                                }
+                            });
+                        });
+                    });
+                    ui.add_space(24.0);
+                    a
+                };
+                match reihe(ui, "Womit möchtest du anfangen?", &[
+                    (Icon::Dxf, "Datei öffnen", "Zeichnung, 3D-Teil, Bild oder Projekt. Hineinziehen geht auch."),
+                    (Icon::Pocket, "Fräsen", "Frästeil aus DXF, SVG, Bild, STEP oder STL"),
+                    (Icon::Rough, "Drehen", "Drehteil aus STEP oder DXF"),
+                    (Icon::Laser, "Lasern", "Ausschneiden und Bilder gravieren"),
+                ]) {
+                    Some(0) => datei = true,
+                    Some(i) => neu = Some(([Art::Fraes, Art::Dreh, Art::Laser][i - 1], false)),
+                    None => {}
+                }
+                if let Some(i) = reihe(ui, "Selbst zeichnen", &[
+                    (Icon::Sketch, "Skizze zum Fräsen", "Konturen, Bohrungen und Taschen zeichnen"),
+                    (Icon::Sketch, "Skizze zum Drehen", "Halbprofil über der Drehachse zeichnen"),
+                    (Icon::Sketch, "Skizze zum Lasern", "Teil zeichnen und ausschneiden"),
+                ]) {
+                    neu = Some(([Art::Fraes, Art::Dreh, Art::Laser][i], true));
+                }
             });
         });
+        if let Some((a, s)) = neu {
+            self.tab_neu(a, s);
+        }
+        if datei {
+            let mut alle: Vec<&str> = crate::uikit::FRAES_ALLES.to_vec();
+            alle.extend(["p21", "dcam", "lcam", "heic"]);
+            if let Some(l) = rfd::FileDialog::new().add_filter("Alle lesbaren Dateien", &crate::uikit::endungen(&alle)).add_filter("Chiply-Projekte", &crate::uikit::endungen(&["fcam", "dcam", "lcam"])).pick_files() {
+                self.oeffnen(l);
+            }
+        }
+        self.wohin_frage(ctx);
     }
 
     // -------------------------------------------------------------- Seite Werkzeugliste
 
     fn tools_page(&mut self, ctx: &egui::Context) {
+        let mut zur = false;
         egui::CentralPanel::default().frame(page_frame()).show(ctx, |ui| {
+            zur = zurueck_knopf(ui);
             page_head(ui, "Werkzeugliste", "Werkzeug anklicken – rechts siehst du die bemaßte Wendeschneidplatte und kannst alle Werte ändern. Alles wird automatisch gespeichert.");
             let acc = theme::accent();
             ui.horizontal(|ui| {
@@ -472,16 +630,21 @@ impl Shell {
                 }
             }
         });
+        if zur {
+            self.zurueck();
+        }
     }
 
     // -------------------------------------------------------------- Seite Einstellungen
 
     fn settings_page(&mut self, ctx: &egui::Context) {
+        let mut zur = false;
         egui::CentralPanel::default().frame(page_frame()).show(ctx, |ui| {
+            zur = zurueck_knopf(ui);
             page_head(ui, "Einstellungen", "Gilt für alle Projekte und wird sofort gespeichert.");
             let acc = theme::accent();
             ui.horizontal(|ui| {
-                for (t, lbl) in [(SetTab::Aussehen, "Aussehen"), (SetTab::Bedienung, "Bedienung"), (SetTab::Drehmaschine, "Drehmaschine"), (SetTab::Fraese, "Fräse"), (SetTab::Sicherung, "Sicherung"), (SetTab::Updates, "Updates")] {
+                for (t, lbl) in [(SetTab::Aussehen, "Aussehen"), (SetTab::Bedienung, "Bedienung"), (SetTab::Drehmaschine, "Drehmaschine"), (SetTab::Fraese, "Fräse"), (SetTab::Laser, "Laser"), (SetTab::Sicherung, "Sicherung"), (SetTab::Updates, "Updates")] {
                     if pill_button(ui, lbl, self.set_tab == t, acc).clicked() {
                         self.set_tab = t;
                     }
@@ -524,9 +687,13 @@ impl Shell {
                         self.fraes.settings_editor(ui);
                     });
                 }
+                SetTab::Laser => self.laser.einstellungen(ui),
                 SetTab::Sicherung => self.backup_ui(ui, ctx),
             });
         });
+        if zur {
+            self.zurueck();
+        }
     }
 
     fn appearance(&mut self, ui: &mut egui::Ui) {
@@ -647,7 +814,7 @@ impl Shell {
             if accent_button(ui, "⬇  Sicherung erstellen…", acc).clicked() {
                 let (y, mo, d, _, _, _) = crate::backup::civil(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0));
                 if let Some(p) = rfd::FileDialog::new().add_filter("Chiply-Sicherung", &["zip"]).set_file_name(format!("Chiply-Sicherung_{:04}-{:02}-{:02}.zip", y, mo, d)).save_file() {
-                    let open: Vec<_> = [self.dreh.backup_entry(), self.fraes.backup_entry()].into_iter().flatten().collect();
+                    let open: Vec<_> = [self.dreh.backup_entry(), self.fraes.backup_entry(), self.laser.backup_entry()].into_iter().flatten().collect();
                     self.bk_msg = Some(match crate::backup::create(&p, &open, self.bk_dir.as_deref()) {
                         Ok(s) => (true, format!("Gesichert: {} Dateien ({} Projekte, {:.0} kB) → {}", s.files, s.projects, s.bytes as f64 / 1024.0, p.display())),
                         Err(e) => (false, format!("Sicherung fehlgeschlagen: {}", e)),
@@ -774,13 +941,19 @@ impl eframe::App for Shell {
         // Fräs-Skizze aus dem Fräsen angefordert
         if self.fraes.sketch_req {
             self.fraes.sketch_req = false;
-            self.dreh.begin_mill_sketch(self.fraes.skizze_oeffnen());
+            let sk = self.fraes.skizze_oeffnen();
+            self.skizze_auf(Art::Fraes, sk);
+        }
+        if std::mem::take(&mut self.laser.skizze_req) {
+            self.skizze_auf(Art::Laser, None);
         }
         if let Some(r) = self.dreh.mill_result.take() {
-            if let Some(sk) = r {
-                self.fraes.apply_sketch(sk);
+            match (r, self.skizze_fuer) {
+                (Some(sk), Art::Laser) => self.laser.skizze_nehmen(&sk),
+                (Some(sk), _) => self.fraes.apply_sketch(sk),
+                _ => {}
             }
-            self.page = Page::Fraesen;
+            self.page = self.skizze_fuer.page();
         }
         // Skizze offen → Seite Skizze; Skizze fertig → zurück ins CAM
         let sk = self.dreh.in_sketch();
@@ -792,7 +965,6 @@ impl eframe::App for Shell {
         self.was_sketch = sk;
 
         ctx.style_mut(|s| s.visuals.panel_fill = PAGE_BG);
-        self.nav(ctx);
         self.tab_leiste(ctx);
         let sk = self.dreh.in_sketch();
         if sk {
@@ -801,14 +973,25 @@ impl eframe::App for Shell {
         self.was_sketch = sk;
         match self.page {
             Page::Skizze if sk => eframe::App::update(&mut self.dreh, ctx, frame),
-            Page::Skizze => self.sketch_home(ctx),
+            Page::Skizze | Page::Start => self.start_seite(ctx),
             Page::Drehen => eframe::App::update(&mut self.dreh, ctx, frame),
             Page::Fraesen => eframe::App::update(&mut self.fraes, ctx, frame),
+            Page::Laser => self.laser.update(ctx),
             Page::Werkzeuge => self.tools_page(ctx),
             Page::Einstellungen => self.settings_page(ctx),
         }
-        let machine = self.dreh.machine_connected() || self.fraes.machine_connected();
-        let open: Vec<_> = if self.dreh.update_ready() { [self.dreh.backup_entry(), self.fraes.backup_entry()].into_iter().flatten().collect() } else { Vec::new() };
+        if self.page != Page::Laser {
+            self.laser.nebenher(ctx);
+        }
+        if std::mem::take(&mut self.laser.zu_einstellungen) {
+            self.page = Page::Einstellungen;
+            self.set_tab = SetTab::Laser;
+        }
+        if std::mem::take(&mut self.laser.zur_seite) {
+            self.page = Page::Laser;
+        }
+        let machine = self.dreh.machine_connected() || self.fraes.machine_connected() || self.laser.machine_connected();
+        let open: Vec<_> = if self.dreh.update_ready() { [self.dreh.backup_entry(), self.fraes.backup_entry(), self.laser.backup_entry()].into_iter().flatten().collect() } else { Vec::new() };
         self.dreh.update_card(ctx, machine, &open);
         // heller Modus: alle Farben dieses Bildes umrechnen
         theme::apply(ctx);
@@ -822,6 +1005,7 @@ impl eframe::App for Shell {
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
         eframe::App::on_exit(&mut self.dreh, gl);
         eframe::App::on_exit(&mut self.fraes, gl);
+        self.laser.beenden();
     }
 }
 
@@ -829,6 +1013,12 @@ impl eframe::App for Shell {
 
 fn page_frame() -> egui::Frame {
     egui::Frame::new().fill(PAGE_BG).inner_margin(egui::Margin { left: 28, right: 28, top: 22, bottom: 16 })
+}
+
+fn zurueck_knopf(ui: &mut egui::Ui) -> bool {
+    let a = ui.add(egui::Button::new(RichText::new("‹  Zurück").size(14.0).color(theme::accent())).frame(false)).clicked();
+    ui.add_space(4.0);
+    a
 }
 
 fn page_head(ui: &mut egui::Ui, title: &str, sub: &str) {
@@ -873,26 +1063,6 @@ fn card_full(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
         });
 }
 
-fn nav_item(ui: &mut egui::Ui, icon: Icon, label: &str, sub: Option<&str>, sel: bool, acc: Color32) -> egui::Response {
-    let h = 58.0;
-    let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), h), Sense::click());
-    let rr = theme::rounding() + 2.0;
-    if sel {
-        ui.painter().rect_filled(r, rr, acc);
-    } else if resp.hovered() {
-        ui.painter().rect_filled(r, rr, Color32::from_rgb(32, 35, 42));
-    }
-    let col = if sel { theme::ON_ACCENT } else if resp.hovered() { TEXT } else { Color32::from_rgb(175, 181, 192) };
-    let ir = egui::Rect::from_center_size(egui::pos2(r.center().x, r.top() + 21.0), Vec2::new(30.0, 23.0));
-    icons::paint(ui.painter(), ir, icon, col);
-    ui.painter().text(egui::pos2(r.center().x, r.bottom() - 7.0), egui::Align2::CENTER_BOTTOM, label, egui::FontId::proportional(12.0), col);
-    if sub.is_some() {
-        // offene Skizze
-        ui.painter().circle_filled(r.right_top() + Vec2::new(-12.0, 11.0), 4.0, if sel { theme::ON_ACCENT } else { acc });
-    }
-    resp
-}
-
 /// Abgerundeter Knopf; aktiv mit Akzentfarbe gefüllt
 pub fn pill_button(ui: &mut egui::Ui, txt: &str, active: bool, acc: Color32) -> egui::Response {
     let font = egui::FontId::proportional(13.5);
@@ -928,7 +1098,7 @@ fn big_card(ui: &mut egui::Ui, icon: Icon, title: &str, sub: &str, acc: Color32,
     let rr = theme::rounding() + 6.0;
     ui.painter().rect(r, rr, if hov { Color32::from_rgb(40, 45, 54) } else { CARD }, Stroke::new(1.0f32, if hov { acc } else { CARD_LINE }), egui::StrokeKind::Inside);
     let badge = egui::Rect::from_min_size(r.left_top() + Vec2::new(16.0, 16.0), Vec2::new(44.0, 40.0));
-    ui.painter().rect_filled(badge, theme::rounding() + 2.0, if enabled { theme::accent_soft() } else { Color32::from_rgb(45, 49, 58) });
+    ui.painter().rect_filled(badge, theme::rounding() + 2.0, if enabled { Color32::from_rgba_unmultiplied(acc.r(), acc.g(), acc.b(), 45) } else { Color32::from_rgb(45, 49, 58) });
     icons::paint(ui.painter(), badge.shrink2(Vec2::new(8.0, 9.0)), icon, if enabled { acc } else { MUTED });
     let tc = if enabled { TEXT } else { MUTED };
     ui.painter().text(r.left_top() + Vec2::new(16.0, 74.0), egui::Align2::LEFT_CENTER, title, egui::FontId::proportional(15.0), tc);
@@ -965,27 +1135,5 @@ fn mode_card(ui: &mut egui::Ui, m: ThemeMode, lbl: &str, sel: bool, acc: Color32
         ui.painter().circle_filled(r.right_bottom() + Vec2::new(-18.0, -18.0), 8.0, acc);
         ui.painter().text(r.right_bottom() + Vec2::new(-18.0, -18.0), egui::Align2::CENTER_CENTER, "✔", egui::FontId::proportional(10.0), theme::ON_ACCENT);
     }
-    resp
-}
-
-/// Programmsymbol: Drehteil mit Wendeplatte
-fn logo(p: &egui::Painter, r: egui::Rect, col: Color32) {
-    let at = |x: f32, y: f32| egui::pos2(r.left() + x * r.width(), r.top() + y * r.height());
-    let pts = vec![at(0.0, 0.3), at(0.45, 0.3), at(0.45, 0.15), at(1.0, 0.15), at(1.0, 0.85), at(0.45, 0.85), at(0.45, 0.7), at(0.0, 0.7)];
-    p.add(egui::Shape::convex_polygon(vec![at(0.0, 0.3), at(0.45, 0.3), at(0.45, 0.7), at(0.0, 0.7)], col.gamma_multiply(0.55), Stroke::NONE));
-    p.add(egui::Shape::convex_polygon(vec![at(0.45, 0.15), at(1.0, 0.15), at(1.0, 0.85), at(0.45, 0.85)], col.gamma_multiply(0.55), Stroke::NONE));
-    p.add(egui::Shape::closed_line(pts, Stroke::new(1.6f32, col)));
-    p.line_segment([at(-0.05, 0.5), at(1.05, 0.5)], Stroke::new(1.0f32, col.gamma_multiply(0.7)));
-}
-
-/// Knopf Hell/Dunkel: Sonne bzw. Mond
-fn sun_moon(ui: &mut egui::Ui, light: bool) -> egui::Response {
-    let (r, resp) = ui.allocate_exact_size(Vec2::new(66.0, 48.0), Sense::click());
-    let fill = if resp.hovered() { Color32::from_rgb(44, 48, 57) } else { CARD };
-    ui.painter().rect(r, theme::rounding() + 4.0, fill, Stroke::new(1.0f32, CARD_LINE), egui::StrokeKind::Inside);
-    let c = egui::pos2(r.center().x, r.top() + 16.0);
-    ui.painter().text(egui::pos2(r.center().x, r.bottom() - 5.0), egui::Align2::CENTER_BOTTOM, if light { "Dunkel" } else { "Hell" }, egui::FontId::proportional(11.5), Color32::from_rgb(175, 181, 192));
-    let (icon, col) = if light { (Icon::Moon, Color32::from_rgb(200, 205, 214)) } else { (Icon::Sun, Color32::from_rgb(255, 200, 80)) };
-    icons::paint(ui.painter(), egui::Rect::from_center_size(c, Vec2::splat(20.0)), icon, col);
     resp
 }

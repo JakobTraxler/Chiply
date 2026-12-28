@@ -175,7 +175,7 @@ pub fn trenner(ui: &mut Ui, w: f32) {
 pub enum BlattAkt {
     Wahl(usize),
     Zu(usize),
-    /// 0 Frästeil, 1 Drehteil, 2 Skizze zum Fräsen, 3 Skizze zum Drehen
+    /// 0 Frästeil, 1 Drehteil, 2 Laserauftrag, 3 bis 5 Skizze dafür
     Neu(u8),
 }
 
@@ -194,10 +194,14 @@ pub fn neue_nummer() -> u64 {
 }
 
 /// Tabs mit Symbol für die Art; `aktiv` = keiner, wenn gerade eine andere Seite offen ist
-pub fn blatt_leiste(ctx: &egui::Context, tabs: &[(crate::icons::Icon, &'static str, String)], aktiv: Option<usize>) -> Option<BlattAkt> {
+pub fn blatt_leiste(ctx: &egui::Context, tabs: &[(crate::icons::Icon, &'static str, String)], aktiv: Option<usize>, links: impl FnOnce(&mut Ui), rechts: impl FnOnce(&mut Ui)) -> Option<BlattAkt> {
     use crate::icons::{self, Icon};
     let mut akt = None;
-    egui::TopBottomPanel::top("tabs_gemeinsam").frame(egui::Frame::new().fill(Color32::from_rgb(22, 24, 30)).inner_margin(egui::Margin { left: 8, right: 8, top: 5, bottom: 4 })).show(ctx, |ui| {
+    egui::TopBottomPanel::top("tabs_gemeinsam").frame(egui::Frame::new().fill(Color32::from_rgb(22, 24, 30)).inner_margin(egui::Margin { left: 8, right: 8, top: 5, bottom: 4 })).show(ctx, |ui| ui.horizontal(|ui| {
+        links(ui);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        rechts(ui);
+        ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
         egui::ScrollArea::horizontal().scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
@@ -230,8 +234,8 @@ pub fn blatt_leiste(ctx: &egui::Context, tabs: &[(crate::icons::Icon, &'static s
                     v.widgets.hovered.weak_bg_fill = HOVER;
                     ui.menu_button(RichText::new(" + ").size(15.0).color(TXT), |ui| {
                         ui.set_min_width(190.0);
-                        for (k, (icon, t)) in [(Icon::Pocket, "Neues Frästeil"), (Icon::Rough, "Neues Drehteil"), (Icon::Sketch, "Skizze für ein Frästeil"), (Icon::Sketch, "Skizze für ein Drehteil")].into_iter().enumerate() {
-                            if k == 2 {
+                        for (k, (icon, t)) in [(Icon::Pocket, "Neues Frästeil"), (Icon::Rough, "Neues Drehteil"), (Icon::Laser, "Neuer Laserauftrag"), (Icon::Sketch, "Skizze zum Fräsen"), (Icon::Sketch, "Skizze zum Drehen"), (Icon::Sketch, "Skizze zum Lasern")].into_iter().enumerate() {
+                            if k == 3 {
                                 ui.separator();
                             }
                             let (r, resp) = ui.allocate_exact_size(Vec2::new(190.0, 28.0), Sense::click());
@@ -245,11 +249,13 @@ pub fn blatt_leiste(ctx: &egui::Context, tabs: &[(crate::icons::Icon, &'static s
                                 ui.close();
                             }
                         }
-                    }).response.on_hover_text("Neuer Tab: Frästeil, Drehteil oder Skizze");
+                    }).response.on_hover_text("Neuer Tab: Frästeil, Drehteil, Laserauftrag oder Skizze");
                 });
             });
         });
-    });
+        });
+        });
+    }));
     akt
 }
 
@@ -374,6 +380,12 @@ pub const FRAES_TEIL: &[&str] = &["dxf", "svg", "step", "stp", "stl", "png", "jp
 pub const FRAES_ALLES: &[&str] = &["dxf", "svg", "step", "stp", "stl", "png", "jpg", "jpeg", "bmp", "gif", "webp", "fcam", "nc", "gcode", "ngc", "tap", "txt"];
 
 /// Dateien, mit denen nur das Fräsen etwas anfängt (Projekte, SVG, Bilder)
+/// Datei, mit der das Programm gestartet wurde, falls sie sicher in diesen Bereich gehört. Die anderen verteilt der Rahmen.
+pub fn start_datei(projekt: &str, seite: &str) -> Option<std::path::PathBuf> {
+    let a = std::env::args().nth(1)?;
+    (a.to_lowercase().ends_with(projekt) || std::env::var("SPANCAM_SEITE").map_or(false, |s| s == seite)).then(|| a.into())
+}
+
 pub fn nur_fraesen(name: &str) -> bool {
     let e = name.rsplit('.').next().unwrap_or_default().to_lowercase();
     e == "fcam" || e == "svg" || BILDER.contains(&e.as_str())

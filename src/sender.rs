@@ -12,6 +12,8 @@ pub enum Cmd {
     Disconnect,
     /// Normale Befehlszeile (ohne Zeilenende)
     Line(String),
+    /// Befehl ohne Eintrag im Protokoll (Verfahren in kleinen Stücken)
+    Still(String),
     /// Echtzeit-Befehl (z. B. '?' '!' '~' 0x18)
     RealTime(u8),
     Start(Vec<(usize, String)>),
@@ -50,9 +52,25 @@ pub struct Shared {
     pub console: VecDeque<String>,
     pub stream: StreamState,
     pub version: String,
+    /// Einstellungen des Boards ($0 … $132), sobald sie mit $$ gelesen wurden
+    pub werte: std::collections::BTreeMap<u32, String>,
+    /// gemeldete Eingänge (Pn:), z. B. „D“ Tür, „XYZ“ Endschalter
+    pub pins: String,
+    /// beantwortete Befehle: laufende Nummer, Befehl, gelungen
+    pub antworten: VecDeque<(u64, String, bool)>,
+    pub antwort_nr: u64,
+    /// Zeit der letzten Statusmeldung
+    pub gehoert: Option<Instant>,
 }
 
 impl Shared {
+    fn beantwortet(&mut self, befehl: String, gut: bool) {
+        self.antwort_nr += 1;
+        self.antworten.push_back((self.antwort_nr, befehl, gut));
+        while self.antworten.len() > 40 {
+            self.antworten.pop_front();
+        }
+    }
     pub fn wpos(&self) -> [f64; 3] {
         [self.mpos[0] - self.wco[0], self.mpos[1] - self.wco[1], self.mpos[2] - self.wco[2]]
     }
@@ -162,6 +180,8 @@ fn parse_status(sh: &mut Shared, s: &str) {
         sh.state = st.to_string();
     }
     let mut wpos: Option<[f64; 3]> = None;
+    sh.gehoert = Some(Instant::now());
+    sh.pins.clear();
     for p in parts {
         if let Some((k, v)) = p.split_once(':') {
             match k {
@@ -171,6 +191,7 @@ fn parse_status(sh: &mut Shared, s: &str) {
                     }
                 }
                 "WPos" => wpos = parse3(v),
+                "Pn" => sh.pins = v.to_string(),
                 "WCO" => {
                     if let Some(a) = parse3(v) {
                         sh.wco = a;
@@ -200,6 +221,23 @@ fn parse_status(sh: &mut Shared, s: &str) {
     }
 }
 
+/// Alles schreiben, auch wenn der Anschluss zwischendurch nicht nachkommt (sonst käme eine Zeile halb oder doppelt an)
+fn schreiben(p: &mut Box<dyn serialport::SerialPort>, mut d: &[u8]) -> bool {
+    let t = Instant::now();
+    while !d.is_empty() {
+        match p.write(d) {
+            Ok(n) if n > 0 => d = &d[n..],
+            Ok(_) => {}
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted) => {}
+            Err(_) => return false,
+        }
+        if !d.is_empty() && t.elapsed() > Duration::from_secs(3) {
+            return false;
+        }
+    }
+    true
+}
+
 struct Stream {
     lines: Vec<(usize, String)>,
     next: usize,
@@ -214,7 +252,7 @@ fn worker(rx: Receiver<Cmd>, sh: Arc<Mutex<Shared>>) {
     let mut stream: Option<Stream> = None;
     let mut rx_size: usize = 1000;
     // Befehle außerhalb des Streams, auf deren 'ok' wir warten
-    let mut manual_pending: usize = 0;
+    let mut manual_pending: VecDeque<(String, bool)> = VecDeque::new();
 
     loop {
         // --- Befehle aus der Oberfläche ---
@@ -232,15 +270,20 @@ fn worker(rx: Receiver<Cmd>, sh: Arc<Mutex<Shared>>) {
                             let _ = p.write_data_terminal_ready(true);
                             port = Some(p);
                             g.connected = true;
+                            g.werte.clear();
+                            g.pins.clear();
+                            g.version.clear();
+                            g.stream = StreamState::default();
+                            g.gehoert = None;
                             g.port = name.clone();
                             g.state = "Verbunden".into();
                             g.log(format!("> verbunden mit {} ({} Baud)", name, baud));
                             rbuf.clear();
-                            manual_pending = 0;
+                            manual_pending.clear();
                             // Version abfragen
                             if let Some(p) = port.as_mut() {
                                 let _ = p.write_all(b"\n$I\n");
-                                manual_pending += 1;
+                                manual_pending.push_back(("$I".into(), true));
                             }
                         }
                         Err(e) => g.log(format!("! Verbindung fehlgeschlagen: {}", e)),
@@ -258,9 +301,16 @@ fn worker(rx: Receiver<Cmd>, sh: Arc<Mutex<Shared>>) {
                     if let Some(p) = port.as_mut() {
                         if stream.is_some() && !stream.as_ref().unwrap().waiting_tc {
                             g.log("! Programm läuft – Befehl ignoriert".into());
-                        } else if p.write_all(format!("{}\n", l).as_bytes()).is_ok() {
+                        } else if schreiben(p, format!("{}\n", l).as_bytes()) {
                             g.log(format!("> {}", l));
-                            manual_pending += 1;
+                            manual_pending.push_back((l, false));
+                        }
+                    }
+                }
+                Cmd::Still(l) => {
+                    if let Some(p) = port.as_mut() {
+                        if stream.is_none() && schreiben(p, format!("{}\n", l).as_bytes()) {
+                            manual_pending.push_back((l, true));
                         }
                     }
                 }
@@ -270,7 +320,7 @@ fn worker(rx: Receiver<Cmd>, sh: Arc<Mutex<Shared>>) {
                         if b == 0x18 {
                             g.log("> Reset".into());
                             stream = None;
-                            manual_pending = 0;
+                            manual_pending.clear();
                             g.stream.running = false;
                             g.stream.tool_change = None;
                         }
@@ -280,7 +330,7 @@ fn worker(rx: Receiver<Cmd>, sh: Arc<Mutex<Shared>>) {
                     if port.is_some() {
                         let total = lines.len();
                         stream = Some(Stream { lines, next: 0, in_flight: VecDeque::new(), waiting_tc: false });
-                        manual_pending = 0;
+                        manual_pending.clear();
                         g.stream = StreamState { total, running: true, started: Some(Instant::now()), ..Default::default() };
                         g.log(format!("> Programmstart, {} Zeilen", total));
                     }
@@ -293,7 +343,7 @@ fn worker(rx: Receiver<Cmd>, sh: Arc<Mutex<Shared>>) {
                         let _ = p.write_all(&[0x18]);
                     }
                     stream = None;
-                    manual_pending = 0;
+                    manual_pending.clear();
                     g.stream.running = false;
                     g.stream.tool_change = None;
                     g.log("> Programm abgebrochen (Hold + Reset)".into());
@@ -319,7 +369,7 @@ fn worker(rx: Receiver<Cmd>, sh: Arc<Mutex<Shared>>) {
 
         // --- Status abfragen ---
         if last_poll.elapsed() > Duration::from_millis(150) {
-            if p.write_all(b"?").is_err() {
+    if !schreiben(p, b"?") {
                 let mut g = sh.lock().unwrap();
                 g.log("! Schreibfehler – Verbindung verloren".into());
                 g.connected = false;
@@ -363,7 +413,7 @@ fn worker(rx: Receiver<Cmd>, sh: Arc<Mutex<Shared>>) {
             let is_ok = line == "ok";
             let is_err = line.starts_with("error");
             if is_ok || is_err {
-                let from_stream = stream.as_ref().map_or(false, |s| !s.in_flight.is_empty()) && manual_pending == 0;
+                let from_stream = stream.as_ref().map_or(false, |s| !s.in_flight.is_empty()) && manual_pending.is_empty();
                 if from_stream {
                     let s = stream.as_mut().unwrap();
                     let (_, orig) = s.in_flight.pop_front().unwrap();
@@ -379,8 +429,10 @@ fn worker(rx: Receiver<Cmd>, sh: Arc<Mutex<Shared>>) {
                         g.stream.running = false;
                     }
                 } else {
-                    manual_pending = manual_pending.saturating_sub(1);
-                    if is_err {
+                    let (befehl, still) = manual_pending.pop_front().unwrap_or_default();
+                    g.beantwortet(befehl, is_ok);
+                    if still && is_ok {
+                    } else if is_err {
                         let t = grbl_error_text(&line);
                         g.log(format!("< {} {}", line, t));
                     } else {
@@ -390,6 +442,10 @@ fn worker(rx: Receiver<Cmd>, sh: Arc<Mutex<Shared>>) {
                 continue;
             }
             if line.starts_with("ALARM") {
+                // danach kommt auf offene Befehle keine Antwort mehr
+                for (b, _) in std::mem::take(&mut manual_pending) {
+                    g.beantwortet(b, false);
+                }
                 g.log(format!("< {}  – {}", line, alarm_text(&line)));
                 if stream.is_some() {
                     g.stream.error = Some(format!("{} – {}", line, alarm_text(&line)));
@@ -397,6 +453,20 @@ fn worker(rx: Receiver<Cmd>, sh: Arc<Mutex<Shared>>) {
                     g.stream.running = false;
                 }
                 continue;
+            }
+            if line.starts_with("Grbl") {
+                // Startmeldung: Das Board hat neu gestartet, alles Gesendete ist weg
+                manual_pending.clear();
+                if stream.take().is_some() {
+                    g.stream.running = false;
+                    g.stream.error = Some("Das Board hat neu gestartet. Prüfe Stromversorgung und USB-Kabel.".into());
+                }
+            }
+            if let Some((n, v)) = line.strip_prefix('$').and_then(|l| l.split_once('=')) {
+                if let Ok(n) = n.parse::<u32>() {
+                    // manche Boards hängen eine Erklärung in Klammern an
+                    g.werte.insert(n, v.split_whitespace().next().unwrap_or_default().to_string());
+                }
             }
             if line.starts_with("[VER:") {
                 g.version = line.trim_matches(|c| c == '[' || c == ']').to_string();
@@ -406,6 +476,7 @@ fn worker(rx: Receiver<Cmd>, sh: Arc<Mutex<Shared>>) {
 
         // --- Streamen ---
         let mut finished = false;
+        let mut verloren = false;
         if let Some(s) = stream.as_mut() {
             let mut g = sh.lock().unwrap();
             if !s.waiting_tc {
@@ -432,7 +503,10 @@ fn worker(rx: Receiver<Cmd>, sh: Arc<Mutex<Shared>>) {
                     if used + len > rx_size && !s.in_flight.is_empty() {
                         break;
                     }
-                    if p.write_all(format!("{}\n", text).as_bytes()).is_err() {
+                    if !schreiben(p, format!("{}\n", text).as_bytes()) {
+                        g.stream.error = Some("Die Verbindung nimmt nichts mehr an".into());
+                        g.stream.running = false;
+                        verloren = true;
                         break;
                     }
                     s.in_flight.push_back((len, orig));
@@ -440,6 +514,9 @@ fn worker(rx: Receiver<Cmd>, sh: Arc<Mutex<Shared>>) {
                     g.stream.sent += 1;
                 }
             }
+        }
+        if verloren {
+            stream = None;
         }
         if finished {
             stream = None;
@@ -449,7 +526,8 @@ fn worker(rx: Receiver<Cmd>, sh: Arc<Mutex<Shared>>) {
             g.stream.finished_after = g.stream.started.map(|t| t.elapsed());
             g.log("> Programm fertig".into());
         }
-        std::thread::sleep(Duration::from_millis(2));
+        // beim Übertragen sofort weiter, gewartet wird schon beim Lesen
+        std::thread::sleep(Duration::from_micros(if stream.is_some() { 200 } else { 2000 }));
     }
 }
 
@@ -461,6 +539,7 @@ pub fn grbl_error_text(code: &str) -> &'static str {
         3 => "$-Befehl unbekannt",
         8 => "Befehl nur im Ruhezustand (Idle) erlaubt",
         9 => "G-Code gesperrt (Alarm oder Jog) – erst $X oder $H",
+        5 => "Endschalter sind im Board ausgeschaltet ($21/$22)",
         15 => "Jog außerhalb des Verfahrwegs",
         20 => "Nicht unterstützter G-Code",
         22 => "Vorschub F fehlt",

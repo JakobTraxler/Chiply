@@ -1,11 +1,11 @@
 <p align="center"><img src="assets/chiply_icon.png" width="110" alt="Chiply"></p>
 <h1 align="center">Chiply</h1>
-<p align="center">Einfaches CAM-Programm für CNC-Drehmaschinen und CNC-Fräsen<br>
+<p align="center">Einfaches CAM-Programm für CNC-Drehmaschinen, CNC-Fräsen und Laser<br>
 <b><a href="https://github.com/JakobTraxler/Chiply/releases/latest/download/Chiply-Setup.exe">⬇ Chiply für Windows herunterladen</a></b></p>
 
 ![Drehen: Schruppen außen](docs/bilder/drehen.png)
 
-Teil laden, Bearbeitungen anklicken, Programm speichern. Chiply erzeugt aus STEP, STL, DXF, SVG oder einer eigenen Skizze fertigen G-Code, fürs Drehen (grblHAL) und fürs Fräsen (grblHAL oder Estlcam als Steuerung). Die Oberfläche ist auf Deutsch.
+Teil laden, Bearbeitungen anklicken, Programm speichern. Chiply erzeugt aus STEP, STL, DXF, SVG oder einer eigenen Skizze fertigen G-Code, fürs Drehen (grblHAL), fürs Fräsen (grblHAL oder Estlcam als Steuerung) und fürs Lasern (GRBL). Die Oberfläche ist auf Deutsch.
 
 ## Drehen
 
@@ -31,7 +31,7 @@ Teil laden, Bearbeitungen anklicken, Programm speichern. Chiply erzeugt aus STEP
 
 ![Fräsen: Tasche mit Inseln](docs/bilder/fraesen.png)
 
-- **Gleicher Aufbau wie beim Drehen:** links die Funktionen, oben rechts die Werkzeuge, unten rechts die Eigenschaften.
+- **Gleicher Aufbau wie beim Drehen:** oben die Funktionen, links der Baum mit den Bearbeitungen, rechts Werkzeuge und Einstellungen.
 - **Ablauf wie in Estlcam:** Werkzeug, Funktion, Tiefe, dann eine oder viele Konturen anklicken oder aufziehen. Die Werte gelten für alle, auf Wunsch einzeln aufteilen.
 - **Taschen** konturparallel, als Spirale, adaptiv (Schälen, gleichbleibender Eingriff), als „Adaptiv Speed“ hin und her fast ohne Leerwege, im Zickzack, einseitig oder mit Wirbelfräsen. Inseln bleiben stehen, wenn man sie auswählt, Restecken räumt ein kleinerer Fräser.
 - **Volle Fräserbreite in der Zeichnung:** Man sieht sofort, was in den Ecken stehen bleibt.
@@ -50,6 +50,15 @@ Teil laden, Bearbeitungen anklicken, Programm speichern. Chiply erzeugt aus STEP
 | Simulation in 3D | Schild mit V-Carving |
 |---|---|
 | ![Fräsen in 3D](docs/bilder/fraesen_3d.png) | ![Schild](docs/bilder/schild_3d.png) |
+
+## Laser
+
+![Laser: Ausschneiden und Gravieren](docs/bilder/laser.png)
+
+- **Schneiden und gravieren:** DXF, SVG, eigene Skizze, Fotos und Zeichnungen. Je Kontur einstellbar.
+- **Materialliste** mit Leistung und Geschwindigkeit je Stärke, dazu Testlaserung, Schnittfugenausgleich und Brennpunkt-Test.
+- **Direkt steuern:** K40 und ähnliche mit GRBL-Board (z. B. MKS DLC32) verbinden, von Hand fahren, Rahmen abfahren, lasern. Optional motorischer Tisch und Webcam zum Ausrichten.
+- Neu und noch nicht an einem echten Laser getestet: mit kleiner Leistung und Reststück anfangen.
 
 ## Installieren
 

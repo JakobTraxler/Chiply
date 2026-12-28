@@ -264,6 +264,8 @@ pub struct App {
     orig_neu: Option<(String, std::sync::mpsc::Receiver<crate::gl3d::MeshData>)>,
     /// Simulation öffnen, sobald das Programm fertig gerechnet ist
     sim_dann: bool,
+    /// Reiter, der nur andere Knöpfe zeigt (Datei, Skizze, Ansicht)
+    pub reiter: Option<crate::band::Reiter>,
     prog: Option<ProgCache>,
     dialog: Option<Dialog>,
     status: String,
@@ -412,6 +414,7 @@ impl App {
             orig_netz: None,
             orig_neu: None,
             sim_dann: false,
+            reiter: None,
             prog: None,
             dialog: None,
             est_info: None,
@@ -445,8 +448,8 @@ impl App {
             update_req: false,
         };
         // im gemeinsamen Programm: nur Fräs-Projekte hier öffnen
-        if let Some(a) = std::env::args().nth(1).filter(|a| crate::uikit::nur_fraesen(a)) {
-            app.open_path(PathBuf::from(a));
+        if let Some(a) = crate::uikit::start_datei(".fcam", "fraesen") {
+            app.open_path(a);
         }
         if let Ok(v) = std::env::var("FRAESCAM_DEMO") {
             // nur für Bildschirmfotos: Konturen wählen, Ansicht wählen
@@ -1444,25 +1447,6 @@ impl App {
             ui.ctx().request_repaint();
         }
         let mut rebuild_to: Option<f64> = None;
-        ui.horizontal(|ui| {
-            if crate::uikit::tbtn(ui, crate::icons::Icon::First, "", false, true).on_hover_text("Zum Anfang").clicked() {
-                rebuild_to = Some(0.0);
-            }
-            let (ic, label) = if s.playing { (Icon::Halt, "Pause") } else { (Icon::Play, "Abspielen") };
-            if crate::uikit::tbtn(ui, ic, label, true, true).clicked() {
-                if s.t >= s.total {
-                    rebuild_to = Some(0.0);
-                }
-                s.playing = !s.playing;
-            }
-            if crate::uikit::tbtn(ui, crate::icons::Icon::Last, "", false, true).on_hover_text("Zum Ende").clicked() {
-                s.t = s.total;
-                s.playing = false;
-            }
-            ui.separator();
-            ui.label("Tempo");
-            ui.add(egui::Slider::new(&mut s.speed, 0.25..=500.0).logarithmic(true).suffix("×").max_decimals(2));
-        });
         let mut tt = s.t;
         let moved = ui.horizontal(|ui| {
             ui.label(format!("{} / {}", simkit::min_sec(s.t), simkit::min_sec(s.total)));
@@ -1922,7 +1906,7 @@ impl App {
                 bb.add(s.bbox().max);
             }
             if bb.is_valid() {
-                let fr = if self.sim_on { rect } else { Self::free_rect(if self.auto_zeichnung.is_some() { Rect::from_min_max(rect.min + Vec2::new(450.0, 0.0), rect.max) } else { rect }, bb) };
+                let fr = if self.sim_on { rect } else { Self::free_rect(if self.auto_zeichnung.is_some() { Rect::from_min_max(rect.min + Vec2::new(340.0, 0.0), rect.max) } else { rect }, bb) };
                 self.view.fit(bb, fr);
                 if !self.view.d3 {
                     let d = fr.center() - rect.center();
@@ -2302,7 +2286,7 @@ impl App {
         }
         let cursor = resp.hover_pos().map(|pos| v.to_world(rect, pos));
         if self.project.contours.is_empty() {
-            painter.text(rect.center(), egui::Align2::CENTER_CENTER, "DXF, SVG, Bild, STEP oder STL hier hineinziehen\noder links „Laden“", egui::FontId::proportional(20.0), Color32::from_gray(120));
+            painter.text(rect.center(), egui::Align2::CENTER_CENTER, "DXF, SVG, Bild, STEP oder STL hier hineinziehen\noder oben „Öffnen“", egui::FontId::proportional(20.0), Color32::from_gray(120));
         }
         let hint = if self.sim_on {
             ""
@@ -3774,187 +3758,12 @@ impl eframe::App for App {
         }
         let st = self.sender.snapshot();
 
-        egui::TopBottomPanel::top("top").show(ctx, |ui| {
-            egui::MenuBar::new().ui(ui, |ui| {
-                ui.menu_button("Datei", |ui| {
-                    if ui.button("Öffnen…").on_hover_text("Zeichnung (DXF, SVG), Bild (PNG, JPG), 3D-Teil (STEP, STL), Projekt oder G-Code").clicked() {
-                        ui.close();
-                        self.open_dxf_dialog(None);
-                    }
-                    if ui.add_enabled(!self.project.contours.is_empty(), egui::Button::new("Datei dazuladen…")).on_hover_text("Eine oder mehrere Zeichnungen und 3D-Teile neben die vorhandene setzen").clicked() {
-                        ui.close();
-                        self.open_dxf_dialog(Some(true));
-                    }
-                    if ui.button("Projekt öffnen…").clicked() {
-                        ui.close();
-                        self.open_project();
-                    }
-                    if ui.button("Projekt speichern…").clicked() {
-                        ui.close();
-                        self.save_project();
-                    }
-                    ui.separator();
-                    if ui.button("G-Code speichern…").clicked() {
-                        ui.close();
-                        self.export_gcode();
-                    }
-                    if ui.add_enabled(!self.project.ops.is_empty(), egui::Button::new("Mit Estlcam CNC fräsen")).clicked() {
-                        ui.close();
-                        self.mill_with_estlcam(ctx);
-                    }
-                    ui.separator();
-                    if ui.button("Beenden").clicked() {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                    }
-                });
-                ui.menu_button("Bearbeiten", |ui| {
-                    if ui.add_enabled(!self.undo.is_empty(), egui::Button::new("Rückgängig").shortcut_text("Strg+Z")).clicked() {
-                        ui.close();
-                        self.do_undo();
-                    }
-                    if ui.add_enabled(!self.redo.is_empty(), egui::Button::new("Wiederholen").shortcut_text("Strg+Y")).clicked() {
-                        ui.close();
-                        self.do_redo();
-                    }
-                });
-                ui.menu_button("Ansicht", |ui| {
-                    ui.checkbox(&mut self.view.d3, "3D-Ansicht");
-                    ui.checkbox(&mut self.show_width, "Fräserbreite zeigen");
-                    ui.checkbox(&mut self.show_rapids, "Eilgänge zeigen");
-                    if ui.button("Einpassen (F)").clicked() {
-                        self.view.fitted = false;
-                        ui.close();
-                    }
-                });
-                ui.menu_button("Hilfe", |ui| {
-                    if ui.button("Bedienung").clicked() {
-                        self.dialog = Some(Dialog::Hilfe);
-                        ui.close();
-                    }
-                    if ui.button("Nach Updates suchen…").clicked() {
-                        self.update_req = true;
-                        ui.close();
-                    }
-                });
-                ui.separator();
-                if crate::uikit::tbtn(ui, crate::icons::Icon::Undo, "", false, !self.undo.is_empty()).on_hover_text("Rückgängig (Strg+Z)").clicked() {
-                    self.do_undo();
-                }
-                if crate::uikit::tbtn(ui, crate::icons::Icon::Redo, "", false, !self.redo.is_empty()).on_hover_text("Wiederholen (Strg+Y)").clicked() {
-                    self.do_redo();
-                }
-                ui.separator();
-                let cam = self.mode == Mode::Cam && !self.sim_on;
-                if crate::uikit::tbtn(ui, crate::icons::Icon::Pen, "CAM", cam, true).clicked() {
-                    self.mode = Mode::Cam;
-                    self.sim_on = false;
-                }
-                let sim = self.mode == Mode::Cam && self.sim_on;
-                if crate::uikit::tbtn(ui, crate::icons::Icon::Play, "Simulation", sim, true).on_hover_text("Programm abspielen und Materialabtrag ansehen").clicked() {
-                    self.mode = Mode::Cam;
-                    if !self.sim_on {
-                        if self.rechnet.is_some() {
-                            self.sim_dann = true;
-                        } else {
-                            self.sim_on = true;
-                            self.build_sim();
-                        }
-                    }
-                }
-                if crate::uikit::tbtn(ui, crate::icons::Icon::Control, "Steuerung", self.mode == Mode::Maschine, true).on_hover_text("Eingebauter grblHAL-Sender: verbinden, nullen, verfahren, Programm abfahren").clicked() {
-                    self.mode = Mode::Maschine;
-                }
-                if self.mode == Mode::Cam {
-                    ui.separator();
-                    if crate::uikit::umschalter(ui, "2D", !self.view.d3).on_hover_text("Draufsicht").clicked() {
-                        self.view.d3 = false;
-                    }
-                    if crate::uikit::umschalter(ui, "3D", self.view.d3).on_hover_text(format!("Werkstück und Fräsbahnen räumlich: {} (änderbar in Einstellungen › Bedienung)", crate::bedienung::hilfe())).clicked() {
-                        self.view.d3 = true;
-                    }
-                    if crate::uikit::tbtn(ui, crate::icons::Icon::Fit, "Einpassen", false, true).on_hover_text("Alles ins Bild holen (F)").clicked() {
-                        self.view.fitted = false;
-                    }
-                    if !self.view.d3 && !self.sim_on && crate::uikit::tbtn(ui, crate::icons::Icon::Width, "Fräsbreite", self.show_width, true).on_hover_text("Fläche zeigen, die der Fräser abträgt. Rot = bleibt in der Tasche stehen, weil der Fräser nicht hinkommt.").clicked() {
-                        self.show_width = !self.show_width;
-                    }
-                    if self.view.d3 && !self.sim_on && self.project.contours.iter().any(|c| c.relief.is_some()) {
-                        let o = self.zeigt_original();
-                        if crate::uikit::umschalter(ui, "Original", o).on_hover_text("Das Teil so, wie es in der CAD-Datei ist").clicked() {
-                            self.original = Some(true);
-                        }
-                        if crate::uikit::umschalter(ui, "Gefräst", !o).on_hover_text("Werkstück, wie es nach allen Bearbeitungen aussieht").clicked() {
-                            self.original = Some(false);
-                        }
-                        ui.separator();
-                    }
-                    if self.sim_on && self.mode == Mode::Cam && crate::uikit::tbtn(ui, crate::icons::Icon::Engrave, "Bahnen", self.sim_bahnen, true).on_hover_text("Fräsbahnen ein- und ausblenden. Ohne sie sieht man das Bauteil besser.").clicked() {
-                        self.sim_bahnen = !self.sim_bahnen;
-                    }
-                    if self.view.d3 && !self.sim_on {
-                        ui.checkbox(&mut self.paths3d, "Bahnen").on_hover_text("Fräsbahnen über dem Werkstück zeigen");
-                    }
-                    if self.view.d3 {
-                        let lbl = |r: f64| match r as i64 {
-                            0..=350 => "grob",
-                            351..=700 => "mittel",
-                            701..=1100 => "fein",
-                            _ => "sehr fein",
-                        };
-                        let old = self.mesh_res;
-                        egui::ComboBox::from_id_salt("mres").selected_text(format!("Feinheit: {}", lbl(self.mesh_res))).width(120.0).show_ui(ui, |ui| {
-                            for r in [300.0, 600.0, 1000.0, 1500.0] {
-                                ui.selectable_value(&mut self.mesh_res, r, format!("{} ({} Zellen)", lbl(r), r as i64));
-                            }
-                        }).response.on_hover_text("Auflösung des Werkstücks in 3D und in der Simulation. Wände und Bohrungen werden in jeder Stufe rund dargestellt; feiner zeigt kleine Details (Gravuren, Schriften) genauer, braucht aber mehr Rechenzeit.");
-                        if self.mesh_res != old {
-                            self.preview_hm = None;
-                            let neu = self.sim.as_ref().and_then(|x| self.sim_stock(&x.segs));
-                            if let (Some(sim), Some(hm)) = (self.sim.as_mut(), neu) {
-                                sim.hm = hm;
-                                sim.tex = None;
-                            }
-                        }
-                    }
-                    if self.view.d3 && crate::uikit::tbtn(ui, crate::icons::Icon::Swap, "", false, true).on_hover_text("Ansicht zurücksetzen").clicked() {
-                        self.view.yaw = -0.6;
-                        self.view.tilt = 0.9;
-                        self.view.fitted = false;
-                    }
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if self.mode == Mode::Cam && !self.sim_on {
-                        // gleicher Aufbau wie beim Drehen: große Knöpfe rechts, Verbindung links davon
-                        ui.spacing_mut().button_padding = Vec2::new(12.0, 5.0);
-                        let has = !self.project.ops.is_empty();
-                        let b = egui::Button::new(RichText::new("Mit Estlcam CNC fräsen").strong().color(crate::theme::ON_ACCENT)).fill(crate::theme::accent());
-                        if ui.add_enabled(has, b).on_hover_text("Speichert das Programm im Estlcam-Format und öffnet es in der Estlcam-Steuerung (Estlcam12_CNC). Es fährt nichts von selbst los.").clicked() {
-                            self.est_req = true;
-                        }
-                        let dark = |t: &str| egui::Button::new(RichText::new(t).color(Color32::from_rgb(200, 206, 216))).fill(Color32::from_rgb(35, 39, 47));
-                        if ui.add_enabled(has, dark("CNC-Programm speichern")).on_hover_text("G-Code-Datei schreiben – für grblHAL oder das Estlcam-Steuerprogramm").clicked() {
-                            self.export_gcode();
-                        }
-                        // schmales Fenster: gibt es auch unter „Steuerung“
-                        if ui.available_width() > 130.0 && ui.add_enabled(has, dark("An Maschine")).on_hover_text("Programm in den eingebauten grblHAL-Sender laden (Reiter Steuerung)").clicked() {
-                            self.send_to_machine();
-                        }
-                        ui.add_space(6.0);
-                    }
-                    let (txt, col) = if st.connected { (format!("● {} {}", st.port, st.state), Color32::from_rgb(90, 220, 120)) } else { ("○ nicht verbunden".to_string(), Color32::GRAY) };
-                    if ui.available_width() > 150.0 {
-                        ui.label(RichText::new(txt).color(col));
-                    }
-                });
-            });
-        });
+        self.band(ctx, &st);
         if self.est_req && self.prog.is_some() {
             self.est_req = false;
             self.mill_with_estlcam(ctx);
         }
-        egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
-            ui.label(RichText::new(&self.status).small());
-        });
+        egui::TopBottomPanel::bottom("status").show(ctx, |ui| self.fusszeile(ui));
 
         match self.mode {
             Mode::Cam => {
@@ -3964,7 +3773,8 @@ impl eframe::App for App {
                     egui::SidePanel::left("simsteps_m").resizable(false).exact_width(248.0).show(ctx, |ui| self.sim_left(ui));
                     egui::SidePanel::right("simcode").resizable(true).default_width(290.0).show(ctx, |ui| self.sim_code(ui));
                 } else {
-                    egui::TopBottomPanel::bottom("mseq").frame(egui::Frame::new().fill(Color32::from_rgb(27, 30, 36)).inner_margin(egui::Margin::symmetric(12, 5))).show(ctx, |ui| self.sequence_bar(ui));
+                    crate::band::baum(ctx, "mill_baum", |ui| self.baum(ui));
+                    self.feld_rechts(ctx);
                 }
                 let r = egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
                     let r = ui.max_rect();
@@ -4098,11 +3908,273 @@ impl eframe::App for App {
     }
 }
 
+impl App {
+    pub(super) fn dateiname(&mut self) -> String {
+        self.blatt_liste().into_iter().find(|b| b.aktiv).map(|b| b.name).unwrap_or("Frästeil".into())
+    }
+
+    fn simulation_an(&mut self) {
+        self.mode = Mode::Cam;
+        if !self.sim_on {
+            if self.rechnet.is_some() {
+                self.sim_dann = true;
+            } else {
+                self.sim_on = true;
+                self.build_sim();
+            }
+        }
+    }
+
+    /// Menüband oben
+    fn band(&mut self, ctx: &egui::Context, st: &sender::Shared) {
+        use crate::band::{gross, gruppe, klein, leiste, stapel, verbindung, Reiter};
+        use crate::uikit::{tbtn, umschalter};
+        let seite = if self.mode == Mode::Maschine { Reiter::Maschine } else if self.sim_on { Reiter::Simulation } else { Reiter::Cam };
+        let jetzt = self.reiter.unwrap_or(seite);
+        // zwei Teile des Programms brauchen beide Zugriff: erst merken, dann ausführen
+        let (mut undo, mut redo, mut d3, mut fit) = (false, false, None, false);
+        let (hu, hr, ist3, cam) = (!self.undo.is_empty(), !self.redo.is_empty(), self.view.d3, self.mode == Mode::Cam);
+        let verb = if st.connected { (Color32::from_rgb(70, 200, 120), format!("{} {}", st.port, st.state)) } else { (Color32::from_rgb(110, 116, 128), "Nicht verbunden".to_string()) };
+        let neu = leiste(ctx, jetzt, |ui| {
+            verbindung(ui, verb.0, &verb.1);
+            ui.add_space(6.0);
+            if cam {
+                if tbtn(ui, Icon::Fit, "", false, true).on_hover_text("Alles ins Bild holen (F)").clicked() {
+                    fit = true;
+                }
+                if umschalter(ui, "3D", ist3).on_hover_text(format!("Werkstück und Fräsbahnen räumlich: {} (änderbar in Einstellungen › Bedienung)", crate::bedienung::hilfe())).clicked() {
+                    d3 = Some(true);
+                }
+                if umschalter(ui, "2D", !ist3).on_hover_text("Draufsicht").clicked() {
+                    d3 = Some(false);
+                }
+                ui.add_space(6.0);
+            }
+            redo = tbtn(ui, Icon::Redo, "", false, hr).on_hover_text("Wiederholen (Strg+Y)").clicked();
+            undo = tbtn(ui, Icon::Undo, "", false, hu).on_hover_text("Rückgängig (Strg+Z)").clicked();
+        }, |ui| match jetzt {
+            Reiter::Datei => {
+                gruppe(ui, "Zeichnung", |ui| {
+                    if gross(ui, Icon::Dxf, "Öffnen", "Zeichnung (DXF, SVG), Bild (PNG, JPG), 3D-Teil (STEP, STL), Projekt oder G-Code", false, true) {
+                        self.open_dxf_dialog(None);
+                    }
+                    if gross(ui, Icon::FilePlus, "Einfügen", "Eine oder mehrere Zeichnungen und 3D-Teile neben die vorhandene setzen", false, !self.project.contours.is_empty()) {
+                        self.open_dxf_dialog(Some(true));
+                    }
+                });
+                gruppe(ui, "Projekt", |ui| {
+                    if gross(ui, Icon::Dxf, "Projekt\nöffnen", "Chiply-Fräsprojekt (.fcam)", false, true) {
+                        self.open_project();
+                    }
+                    if gross(ui, Icon::Save, "Projekt\nspeichern", "Alles in eine Datei: Zeichnung, Werkzeuge und Bearbeitungen", false, true) {
+                        self.save_project();
+                    }
+                });
+                self.band_gcode(ui);
+                gruppe(ui, "Programm", |ui| stapel(ui, |ui| {
+                    if klein(ui, Icon::Text, "Bedienung", "Kurze Hilfe", false, true) {
+                        self.dialog = Some(Dialog::Hilfe);
+                    }
+                    if klein(ui, Icon::Swap, "Nach Updates suchen", "", false, true) {
+                        self.update_req = true;
+                    }
+                    if klein(ui, Icon::Cancel, "Beenden", "", false, true) {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                }));
+            }
+            Reiter::Skizze => {
+                gruppe(ui, "Skizze", |ui| {
+                    if gross(ui, Icon::Sketch, "Zeichnen", "Frästeil selbst zeichnen oder die vorhandene Skizze bearbeiten", false, true) {
+                        self.mu.act = "sketch";
+                    }
+                    if gross(ui, Icon::Pen, "Umzeichnen", "Geladene Konturen (DXF, STEP, SVG) als Skizze öffnen und ändern. Sind Konturen ausgewählt, nur diese. Bearbeitungen bleiben an den Konturen.", false, !self.project.contours.is_empty()) {
+                        self.mu.act = "umzeichnen";
+                    }
+                });
+                gruppe(ui, "Einfügen", |ui| {
+                    for (ic, name, id, tip) in [(Icon::Circle, "Kreis", "kreis", "Kreis mit Koordinaten einfügen, z. B. für eine Bohrung"), (Icon::Rect, "Rechteck", "rechteck", "Rechteck mit Koordinaten einfügen"), (Icon::Text, "Text", "text", "Text mit jeder Schrift des Rechners oder einer einlinigen Gravurschrift")] {
+                        if gross(ui, ic, name, tip, false, true) {
+                            self.mu.act = id;
+                        }
+                    }
+                });
+                gruppe(ui, "Ändern", |ui| {
+                    if gross(ui, Icon::Arrange, "Anordnen", "Gewählte Konturen verschieben, drehen, spiegeln, skalieren, vervielfältigen, verbinden", self.mu.arrange, !self.sel.is_empty() || self.mu.arrange) {
+                        self.mu.act = "arrange";
+                    }
+                    if gross(ui, Icon::Trash, "Löschen", "Gewählte Konturen löschen", false, !self.sel.is_empty()) {
+                        self.delete_contours();
+                    }
+                });
+            }
+            Reiter::Cam => self.band_cam(ui),
+            Reiter::Simulation => {
+                let da = self.sim.is_some();
+                let (spielt, ende) = self.sim.as_ref().map_or((false, false), |s| (s.playing, s.t >= s.total));
+                gruppe(ui, "Abspielen", |ui| {
+                    if gross(ui, Icon::First, "Anfang", "Zum Anfang", false, da) {
+                        self.sim_jump(0.0);
+                    }
+                    if gross(ui, if spielt { Icon::Halt } else { Icon::Play }, if spielt { "Pause" } else { "Abspielen" }, "Programm abspielen und Materialabtrag ansehen", spielt, da) {
+                        if ende {
+                            self.sim_jump(0.0);
+                        }
+                        if let Some(s) = self.sim.as_mut() {
+                            s.playing = !spielt;
+                        }
+                    }
+                    if gross(ui, Icon::Last, "Ende", "Fertiges Teil zeigen", false, da) {
+                        if let Some(s) = self.sim.as_mut() {
+                            s.t = s.total;
+                            s.playing = false;
+                        }
+                    }
+                });
+                gruppe(ui, "Tempo", |ui| stapel(ui, |ui| {
+                    ui.add_space(16.0);
+                    if let Some(s) = self.sim.as_mut() {
+                        ui.spacing_mut().slider_width = 130.0;
+                        ui.add(egui::Slider::new(&mut s.speed, 0.25..=500.0).logarithmic(true).suffix("×").max_decimals(2));
+                    }
+                }));
+                self.band_ansicht(ui);
+            }
+            Reiter::Maschine => {
+                gruppe(ui, "Programm", |ui| {
+                    if gross(ui, Icon::Control, "Aus dem CAM\nladen", "Das jetzige Fräsprogramm in den Sender laden", false, !self.project.ops.is_empty()) {
+                        self.send_to_machine();
+                    }
+                    if gross(ui, Icon::Machine, "Mit Estlcam\nfräsen", "Programm in der Estlcam-Steuerung öffnen", false, !self.project.ops.is_empty()) {
+                        self.est_req = true;
+                    }
+                });
+                gruppe(ui, "Einrichten", |ui| {
+                    if gross(ui, Icon::Gear, "Fräse\neinstellen", "Bauraum, Spindel und G-Code-Ausgabe", false, true) {
+                        self.settings_open = true;
+                    }
+                });
+            }
+            Reiter::Ansicht => self.band_ansicht(ui),
+        });
+        if undo {
+            self.do_undo();
+        }
+        if redo {
+            self.do_redo();
+        }
+        if let Some(d) = d3 {
+            self.view.d3 = d;
+        }
+        if fit {
+            self.view.fitted = false;
+        }
+        match neu {
+            Some(r) if r.nur_band() => {
+                self.reiter = Some(r);
+                // gezeichnet wird auf der Zeichenfläche vom CAM
+                if r == Reiter::Skizze {
+                    self.mode = Mode::Cam;
+                    self.sim_on = false;
+                }
+            }
+            Some(r) => {
+                self.reiter = None;
+                match r {
+                    Reiter::Simulation => self.simulation_an(),
+                    Reiter::Maschine => self.mode = Mode::Maschine,
+                    _ => {
+                        self.mode = Mode::Cam;
+                        self.sim_on = false;
+                    }
+                }
+            }
+            // die Seite hat sich anders geändert (z. B. „An Maschine“): Reiter folgt
+            None => {
+                let danach = if self.mode == Mode::Maschine { Reiter::Maschine } else if self.sim_on { Reiter::Simulation } else { Reiter::Cam };
+                if danach != seite {
+                    self.reiter = None;
+                }
+            }
+        }
+    }
+
+    fn band_ansicht(&mut self, ui: &mut egui::Ui) {
+        use crate::band::{gross, gruppe, klein, stapel};
+        gruppe(ui, "Ansicht", |ui| {
+            if gross(ui, Icon::Rect, "2D", "Draufsicht", !self.view.d3, true) {
+                self.view.d3 = false;
+            }
+            if gross(ui, Icon::Cube, "3D", "Werkstück und Fräsbahnen räumlich", self.view.d3, true) {
+                self.view.d3 = true;
+            }
+            if gross(ui, Icon::Fit, "Einpassen", "Alles ins Bild holen (F)", false, true) {
+                self.view.fitted = false;
+            }
+            if self.view.d3 && gross(ui, Icon::Swap, "Zurück-\nsetzen", "Blickrichtung zurücksetzen", false, true) {
+                self.view.yaw = -0.6;
+                self.view.tilt = 0.9;
+                self.view.fitted = false;
+            }
+        });
+        if self.view.d3 && !self.sim_on && self.project.contours.iter().any(|c| c.relief.is_some()) {
+            gruppe(ui, "Teil", |ui| {
+                let o = self.zeigt_original();
+                if gross(ui, Icon::Step, "Original", "Das Teil so, wie es in der CAD-Datei ist", o, true) {
+                    self.original = Some(true);
+                }
+                if gross(ui, Icon::Fine3d, "Gefräst", "Werkstück, wie es nach allen Bearbeitungen aussieht", !o, true) {
+                    self.original = Some(false);
+                }
+            });
+        }
+        gruppe(ui, "Zeigen", |ui| stapel(ui, |ui| {
+            if self.sim_on {
+                if klein(ui, Icon::Engrave, "Bahnen", "Fräsbahnen ein- und ausblenden", self.sim_bahnen, true) {
+                    self.sim_bahnen = !self.sim_bahnen;
+                }
+            } else if self.view.d3 {
+                if klein(ui, Icon::Engrave, "Bahnen", "Fräsbahnen über dem Werkstück zeigen", self.paths3d, true) {
+                    self.paths3d = !self.paths3d;
+                }
+            } else if klein(ui, Icon::Width, "Fräsbreite", "Fläche zeigen, die der Fräser abträgt. Rot = bleibt in der Tasche stehen, weil der Fräser nicht hinkommt.", self.show_width, true) {
+                self.show_width = !self.show_width;
+            }
+            if klein(ui, Icon::Line, "Eilgänge", "Wege ohne Schnitt zeigen", self.show_rapids, true) {
+                self.show_rapids = !self.show_rapids;
+            }
+        }));
+        gruppe(ui, "Feinheit in 3D", |ui| stapel(ui, |ui| {
+            ui.add_space(16.0);
+            let lbl = |r: f64| match r as i64 {
+                0..=350 => "grob",
+                351..=700 => "mittel",
+                701..=1100 => "fein",
+                _ => "sehr fein",
+            };
+            let old = self.mesh_res;
+            egui::ComboBox::from_id_salt("mres").selected_text(lbl(self.mesh_res)).width(110.0).show_ui(ui, |ui| {
+                for r in [300.0, 600.0, 1000.0, 1500.0] {
+                    ui.selectable_value(&mut self.mesh_res, r, format!("{} ({} Zellen)", lbl(r), r as i64));
+                }
+            }).response.on_hover_text("Auflösung des Werkstücks in 3D und in der Simulation. Feiner zeigt kleine Details genauer, braucht aber mehr Rechenzeit.");
+            if self.mesh_res != old {
+                self.preview_hm = None;
+                let neu = self.sim.as_ref().and_then(|x| self.sim_stock(&x.segs));
+                if let (Some(sim), Some(hm)) = (self.sim.as_mut(), neu) {
+                    sim.hm = hm;
+                    sim.tex = None;
+                }
+            }
+        }));
+    }
+}
+
 const HELP: &str = "ABLAUF\n\
-1. DXF oder SVG laden (links „Laden“ oder ins Fenster ziehen). Maßeinheit mm, Zeichnungsnullpunkt = Werkstücknullpunkt.\n\
-2. Oben rechts das Werkzeug wählen, links die Funktion (Außen, Innen, Tasche, Bohren …), unten rechts die Tiefe.\n\
+1. DXF oder SVG laden (oben „Öffnen“ oder ins Fenster ziehen). Maßeinheit mm, Zeichnungsnullpunkt = Werkstücknullpunkt.\n\
+2. Rechts das Werkzeug wählen, oben die Funktion (Außen, Innen, Tasche, Bohren …), rechts darunter die Tiefe.\n\
 3. Konturen anklicken oder mit einem Rahmen aufziehen – alles gehört zur selben Bearbeitung. Rechts Werkzeug, Tiefe usw. einstellen.\n\
-4. Reihenfolge unten durch Ziehen festlegen oder „Laufweg optimieren“ drücken. „G-Code speichern“ oder „An Maschine“.\n\n\
+4. Reihenfolge links im Baum durch Ziehen festlegen oder „Laufweg optimieren“ drücken. Oben rechts unter „G-Code“ speichern oder an die Maschine geben.\n\n\
 Z-NULL: Z = 0 ist die Werkstückoberfläche, Tiefen werden positiv eingegeben.\n\n\
 GEWINDE: Kreis der Bohrung (bzw. des Zapfens) wählen, dann „Gewinde innen/außen“. Das Programm schlägt anhand des Kreises die Größe vor. Innengewinde brauchen ein vorgebohrtes Kernloch (Ø wird angezeigt). Einzahn-Fräser fahren eine durchgehende Helix, Mehrzahn-Fräser je Abschnitt eine Umdrehung. Bei Passungsproblemen „Korrektur“ in kleinen Schritten (0,02 mm) erhöhen.\n\n\
 MASCHINE: grblHAL-Controller per USB verbinden. Nullpunkt setzen (X0/Y0/Z0), Programm starten. Bei M6 hält das Programm an, damit du das Werkzeug wechseln und Z neu nullen kannst.";

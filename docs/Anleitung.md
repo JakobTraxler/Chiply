@@ -2,7 +2,28 @@
 
 CAM-Programm für die eigene CNC-Drehmaschine (grblHAL) und Fräse (grblHAL oder Estlcam als Sender).
 
-## Neu in Version 0.17.2: Bild nachzeichnen (27.12.2026)
+## Neu in Version 0.18: Oberfläche und Laser (28.12.2026)
+
+**Aufbau.** Ganz oben liegen die offenen Teile als Tabs. „+“ legt ein Frästeil, Drehteil, einen Laserauftrag oder eine Skizze an. Ein Klick auf das Logo öffnet die Startseite. Rechts oben sind Werkzeuge, Hell/Dunkel und das Zahnrad für die Einstellungen.
+
+* **Reiter:** Datei, Skizze, CAM, Simulation, Maschine, Ansicht. Darunter stehen die Knöpfe in Gruppen. Doppelklick auf einen Reiter klappt die Knöpfe ein, noch einer klappt sie aus. In schmalen Fenstern blättern Pfeile oder das Mausrad.
+* **Baum links:** Rohteil, Nullpunkt und alle Bearbeitungen. Klick wählt, Ziehen ändert die Reihenfolge, das Auge überspringt, Rechtsklick kopiert oder löscht.
+* **Rechts:** Werkzeugtabelle und Einstellungen der gewählten Bearbeitung.
+
+**Laser.** Für CO2-Laser mit GRBL-Board (zum Beispiel K40 mit MKS DLC32).
+
+1. Zahnrad › Laser: Bauraum, Geschwindigkeiten, Endschalter, größte erlaubte Leistung, wenn vorhanden motorischer Tisch, Wächter und Kamera.
+2. CAM: DXF, SVG oder Bild hinzufügen, Material und Stärke wählen. Oben festlegen, was geschnitten und was graviert wird. Doppelklick auf eine Linie wählt einzelne Konturen.
+3. Testlaserung: Raster lasern, das beste Feld anklicken, der Wert kommt in die Materialliste.
+4. Schnittfuge messen: Quadrat ausschneiden, nachmessen, Maß eintragen. Danach stimmen die Teile.
+5. Maschine: verbinden, Referenzfahrt, „Rahmen abfahren“, dann „Lasern“.
+6. Brennpunkt-Test: nummerierte Linien in verschiedenen Höhen, die Nummer der dünnsten eintragen. Danach noch einmal fein.
+
+Am Board muss der Lasermodus an sein ($32=1). Chiply prüft das vor dem Start und bietet das Einschalten an. Die alten Werte werden vorher gesichert.
+
+Sicherheit: Immer dabeibleiben, Kühlwasser und Absaugung einschalten, Deckel zu. STOPP in Chiply ersetzt keinen Not-Aus-Schalter. PVC und Kunstleder nie lasern, dabei entsteht giftiges Chlorgas.
+
+## Bild nachzeichnen (Version 0.18)
 
 - Im Fräsbereich über „Laden“ ein Bild (PNG, JPG, BMP, GIF, WebP) öffnen. Es erscheint ein Fenster mit Vorschau: Mausrad zoomt, Ziehen verschiebt, Doppelklick passt ein.
 - „Striche“ macht aus jedem Strich eine Linie in der Mitte. „Flächen“ nimmt den Rand gefüllter Flächen.
@@ -342,9 +363,9 @@ Projekte bleiben getrennt: `.dcam` für Drehen, `.fcam` für Fräsen. Eine `.fca
 
 **Fräsen sieht jetzt aus wie Drehen.** Oben ist das Ribbon mit großen Symbolen in den Gruppen Zeichnung, Auswahl, Fräsen, Bohren/Gewinde, Ansicht und Programm. Links steht der Bearbeitungsbaum mit Symbol, Werkzeug und Laufzeit, Entf löscht den gewählten Schritt. Rechts sind die Einstellungen des Schritts. Die Werkzeugbibliothek ist ein eigenes Fenster mit Liste und Zeichnung des Fräsers, die Einstellungen ebenfalls.
 
-**Fräs-Skizze:** Im Fräsen oben „Skizze“ anklicken. Es öffnet sich derselbe Skizzen-Editor wie beim Drehen, nur ohne Drehachse und zusätzlich mit Kreis und Rechteck. Rundungen und Fasen werden mit übernommen. Mit „Skizze übernehmen“ wird jede geschlossene Kontur und jeder Kreis eine Fräskontur, offene Linienzüge eignen sich zum Gravieren. Bearbeitungen bleiben erhalten, wenn du die Skizze später änderst.
+**Fräs-Skizze:** Im Fräsen oben „Skizze“ anklicken. Es öffnet sich derselbe Skizzen-Editor wie beim Drehen, nur ohne Drehachse und zusätzlich mit Kreis und Rechteck. Rundungen und Fasen werden mit übernommen. Mit „In CAM übernehmen“ wird jede geschlossene Kontur und jeder Kreis eine Fräskontur, offene Linienzüge eignen sich zum Gravieren. Bearbeitungen bleiben erhalten, wenn du die Skizze später änderst.
 
-**Umzeichnen:** Geladene Konturen (DXF, STEP) lassen sich als Skizze öffnen: „Zeichnen“ › „Umzeichnen“, Rechtsklick auf eine Kontur › „In der Skizze umzeichnen“ oder auf der Seite „Skizze“ die Karte „Frästeil umzeichnen“. Sind Konturen gewählt, kommen nur diese in die Skizze, sonst alle. „Skizze übernehmen“ ersetzt die alten Konturen, die Bearbeitungen bleiben daran. Bei sehr großen Zeichnungen vorher die Konturen wählen, um die es geht.
+**Umzeichnen:** Geladene Konturen (DXF, STEP) lassen sich als Skizze öffnen: „Zeichnen“ › „Umzeichnen“, Rechtsklick auf eine Kontur › „In der Skizze umzeichnen“ oder auf der Seite „Skizze“ die Karte „Frästeil umzeichnen“. Sind Konturen gewählt, kommen nur diese in die Skizze, sonst alle. „In CAM übernehmen“ ersetzt die alten Konturen, die Bearbeitungen bleiben daran. Bei sehr großen Zeichnungen vorher die Konturen wählen, um die es geht.
 
 **Bemaßung wie in Onshape/Fusion** (Drehen und Fräsen): „Bemaßung“ wählen, ein oder zwei Elemente anklicken, ins Leere klicken, Wert tippen (auch `40/2` oder `10+2,5`), Enter. Was angeklickt werden kann: Punkt, Linie, Kreis, Bogen, Nullpunkt (blauer Kreis) und die Achsen.
 - Linie allein = Länge, Kreis allein = Ø, Bogen allein = Radius, beim Drehen Punkt allein = Ø.

@@ -5,7 +5,7 @@ use super::*;
 use crate::icons::Icon;
 use crate::theme;
 use crate::uikit::*;
-use egui::{Align2, Area, FontId, Id, Order, Ui};
+use egui::{Align2, FontId, Id, Ui};
 
 /// Funktionen der linken Spalte
 #[derive(PartialEq, Clone, Copy, Debug)]
@@ -37,6 +37,8 @@ pub(super) enum Pick {
 }
 
 pub(super) struct CamUi {
+    /// im Baum zugeklappte Aufspannungen
+    pub zu: [bool; 2],
     /// Aktion aus einem Knopf, wird im selben Bild ausgeführt
     act: &'static str,
     pub fun: Fun,
@@ -57,7 +59,7 @@ pub(super) struct CamUi {
 
 impl Default for CamUi {
     fn default() -> Self {
-        CamUi {  act: "",fun: Fun::Auswahl, fly: None, pick: Pick::Nichts, clip: None, act_tool: None, tool_win: false, part_win: false, msg_open: false, table_open: true, tools_dirty: false, drag: None, cursor: None }
+        CamUi { zu: [false; 2], act: "",fun: Fun::Auswahl, fly: None, pick: Pick::Nichts, clip: None, act_tool: None, tool_win: false, part_win: false, msg_open: false, table_open: true, tools_dirty: false, drag: None, cursor: None }
     }
 }
 
@@ -71,6 +73,23 @@ fn fun_of(k: LOpKind) -> Fun {
         LOpKind::GewindeAussen | LOpKind::GewindeInnen | LOpKind::Freistich => Fun::Gewinde,
         LOpKind::Bohren => Fun::Bohren,
         LOpKind::Pause => Fun::Auswahl,
+    }
+}
+
+fn op_symbol(k: LOpKind) -> Icon {
+    match k {
+        LOpKind::Plandrehen => Icon::Plan,
+        LOpKind::SchruppenAussen => Icon::Rough,
+        LOpKind::SchruppenInnen => Icon::RoughIn,
+        LOpKind::SchlichtenAussen => Icon::Finish,
+        LOpKind::SchlichtenInnen => Icon::FinishIn,
+        LOpKind::Einstechen => Icon::Groove,
+        LOpKind::Abstechen => Icon::PartOff,
+        LOpKind::GewindeAussen => Icon::ThreadOut,
+        LOpKind::GewindeInnen => Icon::ThreadIn,
+        LOpKind::Freistich => Icon::Relief,
+        LOpKind::Bohren => Icon::Drill,
+        LOpKind::Pause => Icon::Halt,
     }
 }
 
@@ -100,19 +119,13 @@ impl CamUi {
 }
 
 impl App {
-    /// Freie Fläche zwischen den Feldern (für „Einpassen“)
+    /// Platz für das Teil (für „Einpassen“): rundum etwas Luft
     pub(super) fn free_rect(rect: Rect) -> Rect {
-        if rect.width() < 760.0 || rect.height() < 420.0 {
-            return rect;
-        }
-        Rect::from_min_max(rect.min + Vec2::new(108.0, 150.0), rect.max - Vec2::new((rect.width() * 0.29).min(400.0), 60.0))
+        if rect.width() < 200.0 || rect.height() < 200.0 { rect } else { Rect::from_min_max(rect.min + Vec2::new(24.0, 34.0), rect.max - Vec2::new(24.0, 34.0)) }
     }
 
     /// Alle schwebenden Felder über der Zeichnung
     pub(super) fn cam_overlays(&mut self, ctx: &egui::Context, rect: Rect) {
-        self.functions(ctx, rect);
-        self.tool_table(ctx, rect);
-        self.properties(ctx, rect);
         self.aktionen(ctx);
         self.pick_banner(ctx, rect);
         self.cam_windows(ctx, rect);
@@ -124,123 +137,101 @@ impl App {
 
     // ------------------------------------------------------------- 1 + 2 Funktionen
 
-    fn functions(&mut self, ctx: &egui::Context, rect: Rect) {
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    /// Knöpfe im Reiter „CAM“
+    pub(super) fn band_cam(&mut self, ui: &mut Ui) {
+        use crate::band::{gross, gruppe, klein, stapel};
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.cu.pick = Pick::Nichts;
-            self.cu.fly = None;
             self.cu.fun = Fun::Auswahl;
         }
-        // in der Reihenfolge, in der man arbeitet; None = Trennlinie
-        let list: [Option<(Fun, Icon, &str, &str)>; 18] = [
-            Some((Fun::Auswahl, Icon::Select, "Auswählen", "Schritte, Flächen und das Bauteil anklicken. Esc führt immer hierher zurück.")),
-            None,
-            Some((Fun::Laden, Icon::Step, "Laden", "Drehteil laden (STEP, DXF) – geht auch durch Hineinziehen")),
-            Some((Fun::Zeichnen, Icon::Sketch, "Zeichnen", "Teil zeichnen oder das geladene Profil als Skizze bearbeiten")),
-            Some((Fun::Umdrehen, Icon::Flip, "Umdrehen", "Teil umdrehen: die andere Seite zuerst bearbeiten")),
-            None,
-            Some((Fun::Spannen, Icon::Chuck, "Rohteil", "Rohteil, Werkstoff, Ausspannung und Futter")),
-            Some((Fun::Null, Icon::Zero, "Nullpunkt", "Werkstück-Nullpunkt Z0 festlegen (X0 = Drehachse)")),
-            None,
-            Some((Fun::Auto, Icon::Auto, "Automatik", "G-Code automatisch erstellen: Aus dem Drehteil und den Maßen des Rohteils entstehen Aufspannungen, Reihenfolge und Werkzeuge. Danach ist alles normal änderbar.")),
-            None,
-            Some((Fun::Plan, Icon::Plan, "Plandrehen", LOpKind::Plandrehen.help())),
-            Some((Fun::Schruppen, Icon::Rough, "Schruppen", "Material in Durchgängen abtragen – außen oder innen")),
-            Some((Fun::Schlichten, Icon::Finish, "Schlichten", "Fertigkontur drehen – außen oder innen")),
-            Some((Fun::Stechen, Icon::Groove, "Einstechen", "Einstiche automatisch aus der Kontur oder von Hand auf einer Fläche")),
-            Some((Fun::Bohren, Icon::Drill, "Bohren", LOpKind::Bohren.help())),
-            Some((Fun::Gewinde, Icon::ThreadOut, "Gewinde", "Außen- und Innengewinde, Freistich")),
-            Some((Fun::Abstechen, Icon::PartOff, "Abstechen", LOpKind::Abstechen.help())),
-        ];
-        let bh = crate::uikit::spalte_hoehe(rect.height(), 14, 4);
-        let sel_fun = if self.cu.pick != Pick::Nichts || self.cu.fly.is_some() {
-            self.cu.fun
-        } else if let Some(o) = self.sel_op.and_then(|i| self.p.ops.get(i)) {
-            fun_of(o.kind)
-        } else if self.zero_open {
-            Fun::Null
-        } else {
-            self.cu.fun
-        };
-        let mut hit: Option<(Fun, bool)> = None;
-        let mut fly_y = rect.top() + 10.0;
-        let more = ctx.input(|i| i.modifiers.command);
-        Area::new(Id::new("cam_fun")).order(Order::Middle).fixed_pos(rect.left_top() + Vec2::new(10.0, 10.0)).constrain(false).show(ctx, |ui| {
-            card().show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 5.0;
-                for x in list {
-                    let Some((f, ic, name, tip)) = x else {
-                        crate::uikit::trenner(ui, 76.0);
-                        continue;
-                    };
-                    let r = fbtn(ui, ic, name, sel_fun == f, true, Vec2::new(76.0, bh));
-                    if self.cu.fly == Some(f) {
-                        fly_y = r.rect.top() - 8.0;
-                    }
-                    if r.on_hover_text(tip).clicked() {
-                        hit = Some((f, more));
-                    }
-                }
-            });
+        let more = ui.input(|i| i.modifiers.command);
+        let sel = self.sel_op.and_then(|i| self.p.ops.get(i)).map(|o| (o.kind, o.groove.is_some()));
+        let stech = self.sel_op.and_then(|i| self.p.ops.get(i)).map_or(false, |o| o.kind == LOpKind::SchruppenAussen && self.op_is_stech(o));
+        gruppe(ui, "Dateien", |ui| {
+            if gross(ui, Icon::Dxf, "Öffnen", "Drehteil (STEP, DXF), Projekt oder G-Code. Geht auch durch Hineinziehen.", false, true) {
+                self.cu.act = "step";
+            }
         });
-        if let Some(f) = self.cu.fly {
-            let sel = self.sel_op.and_then(|i| self.p.ops.get(i)).map(|o| (o.kind, o.groove.is_some()));
-            let stech = self.sel_op.and_then(|i| self.p.ops.get(i)).map_or(false, |o| o.kind == LOpKind::SchruppenAussen && self.op_is_stech(o));
-            let subs: Vec<(Icon, &str, LOpKind, bool)> = match f {
-                Fun::Schruppen => vec![(Icon::Rough, "Außen", LOpKind::SchruppenAussen, false), (Icon::RoughIn, "Innen", LOpKind::SchruppenInnen, false), (Icon::Groove, "Stechstahl", LOpKind::SchruppenAussen, true)],
-                Fun::Schlichten => vec![(Icon::Finish, "Außen", LOpKind::SchlichtenAussen, false), (Icon::FinishIn, "Innen", LOpKind::SchlichtenInnen, false)],
-                Fun::Stechen => vec![(Icon::Auto, "Automatisch", LOpKind::Einstechen, false), (Icon::Groove, "Von Hand", LOpKind::Einstechen, true)],
-                _ => vec![(Icon::ThreadOut, "Außen", LOpKind::GewindeAussen, true), (Icon::ThreadIn, "Innen", LOpKind::GewindeInnen, true), (Icon::Relief, "Freistich", LOpKind::Freistich, true)],
+        gruppe(ui, "Automatik", |ui| {
+            if gross(ui, Icon::Auto, "G-Code\nautomatisch", "Aus dem Drehteil und den Maßen des Rohteils entstehen Aufspannungen, Reihenfolge und Werkzeuge. Danach ist alles normal änderbar.", false, true) {
+                self.auto_start();
+            }
+        });
+        gruppe(ui, "Werkstück", |ui| {
+            if gross(ui, Icon::Chuck, "Rohteil", "Rohteil, Werkstoff, Ausspannung und Futter", self.sel_op.is_none() && self.cu.pick == Pick::Nichts, true) {
+                self.cu.pick = Pick::Nichts;
+                self.sel_op = None;
+            }
+            if gross(ui, Icon::Zero, "Nullpunkt", "Werkstück-Nullpunkt Z0 festlegen (X0 = Drehachse)", self.zero_open, true) {
+                self.zero_open = !self.zero_open;
+            }
+            if gross(ui, Icon::Flip, "Umdrehen", "Teil umdrehen: die andere Seite zuerst bearbeiten", false, true) {
+                self.cu.act = "flip";
+            }
+        });
+        let pick = self.cu.pick;
+        let mut go: Option<(LOpKind, bool)> = None;
+        let mut op = |ui: &mut Ui, ic: Icon, name: &str, k: LOpKind, flaeche: bool, tip: &str| {
+            let an = if k == LOpKind::SchruppenAussen {
+                pick == Pick::Nichts && sel.map_or(false, |s| s.0 == k) && stech == flaeche
+            } else {
+                pick == Pick::Schritt(k) && (k != LOpKind::Einstechen || flaeche) || pick == Pick::Nichts && sel.map_or(false, |s| s.0 == k && (k != LOpKind::Einstechen || s.1 == flaeche))
             };
-            let mut go: Option<(LOpKind, bool)> = None;
-            Area::new(Id::new("cam_fly")).order(Order::Middle).fixed_pos(Pos2::new(rect.left() + 112.0, fly_y)).constrain(false).show(ctx, |ui| {
-                card().show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 5.0;
-                    for (ic, name, k, by_face) in subs {
-                        let on = self.cu.pick == Pick::Schritt(k) || (self.cu.pick == Pick::Nichts && sel.map_or(false, |s| s.0 == k && (k != LOpKind::Einstechen || s.1 == by_face)));
-                        let on = if k == LOpKind::SchruppenAussen { self.cu.pick == Pick::Nichts && sel.map_or(false, |s| s.0 == k) && stech == by_face } else { on };
-                        let tip = if k == LOpKind::SchruppenAussen && by_face { "Schruppen mit dem Stechmeißel: sticht überlappend die ganze Kontur bis aufs Aufmaß und fährt danach die Stufen ab. Kommt auch hinter Bunde. Danach mit einem Drehmeißel schlichten." } else { k.help() };
-                        if fbtn(ui, ic, name, on, true, Vec2::new(82.0, bh)).on_hover_text(tip).clicked() {
-                            go = Some((k, by_face));
-                        }
-                    }
-                });
-            });
-            if let Some((k, by_face)) = go {
-                if k == LOpKind::SchruppenAussen && by_face {
-                    self.start_stech_rough(more);
-                } else {
-                    self.start_kind(k, by_face, more);
-                }
+            if gross(ui, ic, name, if tip.is_empty() { k.help() } else { tip }, an, true) {
+                go = Some((k, flaeche));
             }
-        }
-        if let Some((f, more)) = hit {
+        };
+        gruppe(ui, "Schruppen", |ui| {
+            op(ui, Icon::Plan, "Plan-\ndrehen", LOpKind::Plandrehen, false, "");
+            op(ui, Icon::Rough, "Außen", LOpKind::SchruppenAussen, false, "");
+            op(ui, Icon::RoughIn, "Innen", LOpKind::SchruppenInnen, false, "");
+            op(ui, Icon::Groove, "Mit\nStechstahl", LOpKind::SchruppenAussen, true, "Schruppen mit dem Stechmeißel: sticht überlappend die ganze Kontur bis aufs Aufmaß und fährt danach die Stufen ab. Kommt auch hinter Bunde. Danach mit einem Drehmeißel schlichten.");
+        });
+        gruppe(ui, "Schlichten", |ui| {
+            op(ui, Icon::Finish, "Außen", LOpKind::SchlichtenAussen, false, "");
+            op(ui, Icon::FinishIn, "Innen", LOpKind::SchlichtenInnen, false, "");
+        });
+        gruppe(ui, "Einstechen", |ui| {
+            op(ui, Icon::Auto, "Auto-\nmatisch", LOpKind::Einstechen, false, "Alle Einstiche aus der Kontur, die der Drehmeißel nicht erreicht");
+            op(ui, Icon::Groove, "Von\nHand", LOpKind::Einstechen, true, "Einstich mit eigenen Maßen auf einer Fläche, die du anklickst");
+            op(ui, Icon::PartOff, "Abstechen", LOpKind::Abstechen, false, "");
+        });
+        gruppe(ui, "Bohren", |ui| op(ui, Icon::Drill, "Bohren", LOpKind::Bohren, false, ""));
+        gruppe(ui, "Gewinde", |ui| {
+            op(ui, Icon::ThreadOut, "Außen", LOpKind::GewindeAussen, true, "");
+            op(ui, Icon::ThreadIn, "Innen", LOpKind::GewindeInnen, true, "");
+            op(ui, Icon::Relief, "Freistich", LOpKind::Freistich, true, "");
+        });
+        gruppe(ui, "Weitere", |ui| stapel(ui, |ui| {
+            if klein(ui, Icon::Halt, "Halt einfügen", LOpKind::Pause.help(), false, true) {
+                self.start_kind(LOpKind::Pause, false, true);
+            }
+            if klein(ui, Icon::Tools, "Werkzeugliste", "Werkzeuge anlegen, löschen und ordnen", false, true) {
+                self.lib_page_req = true;
+            }
+        }));
+        self.band_gcode(ui);
+        if let Some((k, flaeche)) = go {
             self.cu.pick = Pick::Nichts;
-            let same = self.cu.fly == Some(f);
-            self.cu.fly = None;
-            self.cu.fun = f;
-            match f {
-                Fun::Auswahl => self.sel_op = None,
-                Fun::Plan => self.start_kind(LOpKind::Plandrehen, false, more),
-                Fun::Abstechen => self.start_kind(LOpKind::Abstechen, false, more),
-                Fun::Bohren => self.start_kind(LOpKind::Bohren, false, more),
-                Fun::Schruppen | Fun::Schlichten | Fun::Stechen | Fun::Gewinde => {
-                    if !same {
-                        self.cu.fly = Some(f);
-                    }
-                }
-                Fun::Null => self.zero_open = !self.zero_open,
-                Fun::Spannen => self.sel_op = None,
-                Fun::Laden | Fun::Zeichnen | Fun::Umdrehen | Fun::Auto => {
-                    self.cu.fun = Fun::Auswahl;
-                    match f {
-                        Fun::Laden => self.cu.act = "step",
-                        Fun::Zeichnen => self.cu.act = "sketch",
-                        Fun::Umdrehen => self.cu.act = "flip",
-                        _ => self.auto_start(),
-                    }
-                }
+            if k == LOpKind::SchruppenAussen && flaeche {
+                self.start_stech_rough(more);
+            } else {
+                self.start_kind(k, flaeche, more);
             }
         }
+    }
+
+    /// Gruppe „G-Code“, gleich in „CAM“ und „Datei“
+    pub(super) fn band_gcode(&mut self, ui: &mut Ui) {
+        use crate::band::{gross, gruppe};
+        gruppe(ui, "G-Code", |ui| {
+            if gross(ui, Icon::GCode, &format!("Speichern\nAufsp. {}", self.setup), "G-Code der gewählten Aufspannung für grblHAL speichern. Die Aufspannung wählst du links im Baum.", false, true) {
+                self.export_gcode(self.setup);
+            }
+            if gross(ui, Icon::Control, "An\nMaschine", "G-Code der gewählten Aufspannung in den eingebauten Sender laden", false, true) {
+                self.to_machine();
+            }
+        });
     }
 
     /// Bearbeitung anlegen. Gibt es sie in dieser Aufspannung schon, wird sie gewählt (Strg+Klick legt eine weitere an).
@@ -298,7 +289,7 @@ impl App {
             o.peck = 2.0;
         }
         if !self.p.ops.iter().any(|o| o.enabled && o.setup == self.setup && o.kind == LOpKind::SchlichtenAussen) {
-            self.status = "Danach mit einem Drehmeißel schlichten: links „Schlichten › Außen“".into();
+            self.status = "Danach mit einem Drehmeißel schlichten: oben „Schlichten“ › „Außen“".into();
         }
     }
 
@@ -338,8 +329,7 @@ impl App {
             Pick::Schritt(_) => "Fläche anklicken, auf der eingestochen wird",
             Pick::Auslassen => "Flächen anklicken, die dieser Schritt auslässt (nochmal = wieder bearbeiten)",
         };
-        Area::new(Id::new("cam_pick")).order(Order::Middle).fixed_pos(rect.left_top() + Vec2::new(214.0, 12.0)).show(ctx, |ui| {
-            egui::Frame::new().fill(theme::accent()).corner_radius(theme::rounding()).inner_margin(egui::Margin::symmetric(14, 8)).show(ui, |ui| {
+        crate::band::hinweis(ctx, "cam_pick", rect, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(txt).strong().color(theme::ON_ACCENT));
                     if ui.add(egui::Button::new(RichText::new(if self.cu.pick == Pick::Auslassen { "Fertig" } else { "Abbrechen (Esc)" }).color(theme::ON_ACCENT)).frame(false)).clicked() {
@@ -348,7 +338,6 @@ impl App {
                         self.cu.fun = Fun::Auswahl;
                     }
                 });
-            });
         });
     }
 
@@ -381,32 +370,27 @@ impl App {
         self.cu.tools_dirty = true;
     }
 
-    fn tool_table(&mut self, ctx: &egui::Context, rect: Rect) {
+    fn tool_table(&mut self, ui: &mut Ui) {
         let mat = if self.p.material.is_empty() { BASE_MATERIAL.to_string() } else { self.p.material.clone() };
-        let w = (rect.width() - 140.0).min(610.0);
-        if w < 420.0 {
-            return;
-        }
-        let k = w / 610.0;
-        let cx = [0.0, 30.0, 220.0, 322.0, 392.0, 456.0, 510.0, 580.0].map(|x: f32| x * k);
+        let w = ui.available_width() - 18.0;
+        let k = (w - 24.0) / 580.0;
+        let cx = [0.0, 34.0, 212.0, 308.0, 366.0, 438.0, 488.0, 580.0].map(|x: f32| x * k);
         let used = self.sel_op.and_then(|i| self.p.ops.get(i)).filter(|o| o.kind != LOpKind::Pause).map(|o| (o.tool_id, o.kind));
         let mut assign: Option<u32> = None;
         let mut edit: Option<usize> = None;
         let mut set: Option<(usize, usize, f64)> = None;
         let mut max_rpm: Option<(usize, f64)> = None;
-        let mut list_page = false;
-        Area::new(Id::new("cam_tools")).order(Order::Middle).pivot(Align2::RIGHT_TOP).fixed_pos(rect.right_top() + Vec2::new(-10.0, 10.0)).constrain(false).show(ctx, |ui| {
             card().show(ui, |ui| {
                 ui.set_width(w);
                 ui.spacing_mut().item_spacing.y = 0.0;
                 let (h, hr) = ui.allocate_exact_size(Vec2::new(w, 22.0), Sense::click());
-                let heads = ["Nr", "Werkzeug", "Platte", "Zustellung", "Vorschub", "vc", "max. Drehz."];
+                let heads = ["Nr", "Werkzeug", "Platte", "Zust.", "Vorschub", "vc", "max. U/min"];
                 for (i, t) in heads.iter().enumerate() {
                     let right = i >= 3;
                     let x = if right { cx[i + 1] - 6.0 } else { cx[i] + 6.0 };
                     ui.painter().text(Pos2::new(h.left() + x, h.center().y), if right { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER }, t, FontId::proportional(11.5), MUTED);
                 }
-                let c = Pos2::new(h.right() - 14.0, h.center().y);
+                let c = Pos2::new(h.right() - 10.0, h.center().y);
                 let d = if self.cu.table_open { -3.0 } else { 3.0 };
                 ui.painter().add(Shape::line(vec![c + Vec2::new(-5.0, -d), c + Vec2::new(0.0, d), c + Vec2::new(5.0, -d)], Stroke::new(1.6f32, MUTED)));
                 if hr.on_hover_text("Werkzeugtabelle auf- und zuklappen").clicked() {
@@ -415,7 +399,7 @@ impl App {
                 if !self.cu.table_open {
                     return;
                 }
-                let maxh = (rect.height() - 470.0).clamp(112.0, 168.0);
+                let maxh = (ui.ctx().viewport_rect().height() - 720.0).clamp(112.0, 200.0);
                 egui::ScrollArea::vertical().id_salt("camtools").max_height(maxh).show(ui, |ui| {
                     ui.set_width(w);
                     for (ti, t) in self.p.tools.iter().enumerate() {
@@ -500,11 +484,6 @@ impl App {
                 ui.horizontal(|ui| {
                     let m = if mat == BASE_MATERIAL { String::new() } else { format!("Werte für {} · ", mat) };
                     ui.label(RichText::new(format!("{}Zustellung im Radius, Vorschub mm/U", m)).size(11.0).color(MUTED));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add(egui::Button::new(RichText::new("+ Werkzeugliste").size(11.5).color(theme::accent())).frame(false)).on_hover_text("Werkzeuge anlegen (ISO-Katalog), löschen und ordnen").clicked() {
-                            list_page = true;
-                        }
-                    });
                 });
                 let teil = crate::lathe::umlauf_volumen(&self.p.base.loops);
                 if teil > 0.0 {
@@ -515,7 +494,6 @@ impl App {
                     ui.label(RichText::new(format!("{}: Rohteil {} · Teil {} · Späne {}", mat, g(roh), g(teil), g((roh - teil).max(0.0)))).size(12.5).color(TXT)).on_hover_text(format!("Gerechnet mit {} g/cm³. Rohteil in der eingestellten Länge ({} mm), was davon abgestochen übrig bleibt, zählt hier zu den Spänen.", komma(d, 2), komma(self.p.stock_len(), 1)));
                 }
             });
-        });
         if let Some((ti, w, v)) = set {
             self.set_tool_val(ti, w, v);
         }
@@ -526,9 +504,6 @@ impl App {
         if let Some(ti) = edit {
             self.lib_sel = ti;
             self.cu.tool_win = true;
-        }
-        if list_page {
-            self.lib_page_req = true;
         }
         if let Some(id) = assign {
             self.cu.act_tool = Some(id);
@@ -547,11 +522,17 @@ impl App {
 
     // ------------------------------------------------------------- 4 + 5 Eigenschaften
 
-    fn properties(&mut self, ctx: &egui::Context, rect: Rect) {
-        let titel = self.sel_op.and_then(|i| self.p.ops.get(i)).map_or("Rohteil und Spannung".to_string(), |o| o.name.clone());
-        crate::uikit::klapp_fenster(ctx, "cam_props", "cam_tools", rect, &titel, |ui| {
+    /// Feld rechts: Werkzeuge und Einstellungen der Auswahl
+    pub(super) fn feld_rechts(&mut self, ctx: &egui::Context) {
+        crate::band::rechts(ctx, "cam_rechts", crate::band::breite(ctx), |ui| {
+            self.tool_table(ui);
+            self.properties(ui);
+        });
+    }
+
+    fn properties(&mut self, ui: &mut Ui) {
             card().show(ui, |ui| {
-                ui.set_width(398.0);
+                ui.set_width(ui.available_width());
                 match self.sel_op.filter(|&i| i < self.p.ops.len()) {
                     Some(i) => self.op_props(ui, i),
                     None => self.part_quick(ui),
@@ -560,7 +541,7 @@ impl App {
             if let Some(i) = self.sel_op.filter(|&i| i < self.p.ops.len() && self.p.ops[i].kind != LOpKind::Pause) {
                 ui.add_space(2.0);
                 card().show(ui, |ui| {
-                    ui.set_width(398.0);
+                    ui.set_width(ui.available_width());
                     self.extras(ui, i);
                 });
             }
@@ -568,11 +549,10 @@ impl App {
             if da || self.cu.clip.is_some() {
                 ui.add_space(2.0);
                 card().show(ui, |ui| {
-                    ui.set_width(398.0);
+                    ui.set_width(ui.available_width());
                     self.auswahl_karte(ui, da);
                 });
             }
-        });
     }
 
     fn head(&self, ui: &mut Ui, title: &str, right: &str) -> bool {
@@ -1155,108 +1135,107 @@ impl App {
         self.view.fitted = false;
     }
 
-    // ------------------------------------------------------------- 8 Reihenfolge
+    // ------------------------------------------------------------- 8 Baum
 
-    pub(super) fn sequence_bar(&mut self, ui: &mut Ui) {
+    /// Baum links: Teil, Rohteil und die Schritte je Aufspannung
+    pub(super) fn baum(&mut self, ui: &mut Ui) {
+        use crate::band::{abschnitt, zeile, ziehen, Zeile};
         let mut action: Option<(usize, &'static str)> = None;
-        let mut mv: Option<(usize, usize)> = None;
-        let msgs = self.messages();
-        let nerr = msgs.iter().filter(|m| m.0).count();
-        ui.horizontal(|ui| {
-            ui.set_height(34.0);
-            ui.label(RichText::new("Reihenfolge").size(12.5).color(MUTED)).on_hover_text("Schritte dieser Aufspannung. Ziehen ändert die Reihenfolge, Rechtsklick öffnet das Menü.");
-            let right = 330.0;
-            let w = (ui.available_width() - right).max(120.0);
-            egui::ScrollArea::horizontal().id_salt("seqbar").max_width(w).auto_shrink([false, true]).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
-                if ui.rect_contains_pointer(ui.clip_rect()) {
-                    // Mausrad blättert waagrecht
-                    let d = ui.input(|i| i.smooth_scroll_delta.y);
-                    if d != 0.0 {
-                        ui.scroll_with_delta(Vec2::new(d, 0.0));
-                    }
+        let mut mv: Option<(usize, usize, u8)> = None;
+        let mut wechsel: Option<u8> = None;
+        let name = if self.p.name.is_empty() { "Drehteil".to_string() } else { self.p.name.clone() };
+        let frei = self.sel_op.is_none() && self.cu.pick == Pick::Nichts;
+        if zeile(ui, "kopf", Zeile { icon: Some(Icon::Rough), text: &name, fett: true, ..Default::default() }).resp.clicked() {
+            self.sel_op = None;
+            self.cu.pick = Pick::Nichts;
+        }
+        let b = self.p.base.bbox();
+        let mass = if b.is_valid() { format!("Ø {} × {}", komma(b.max.y * 2.0, 1), komma(self.p.length(), 1)) } else { "noch keines".into() };
+        if zeile(ui, "profil", Zeile { tiefe: 1, icon: Some(Icon::Sketch), text: "Profil", neben: &mass, ..Default::default() }).resp.on_hover_text("Profil als Skizze öffnen").clicked() {
+            self.cu.act = "sketch";
+        }
+        let roh = format!("Ø {} · {}", komma(self.p.stock.diameter, 1), if self.p.material.is_empty() { BASE_MATERIAL } else { &self.p.material });
+        if zeile(ui, "roh", Zeile { tiefe: 1, icon: Some(Icon::Chuck), text: "Rohteil", neben: &roh, gewaehlt: frei, ..Default::default() }).resp.clicked() {
+            self.sel_op = None;
+            self.cu.pick = Pick::Nichts;
+        }
+        if zeile(ui, "null", Zeile { tiefe: 1, icon: Some(Icon::Zero), text: "Nullpunkt", gewaehlt: self.zero_open, ..Default::default() }).resp.clicked() {
+            self.zero_open = !self.zero_open;
+        }
+        for su in [1u8, 2] {
+            if su == 1 {
+                abschnitt(ui, "Bearbeitungen");
+            } else {
+                ui.add_space(6.0);
+            }
+            let zu = self.cu.zu[su as usize - 1];
+            let t = self.prev[su as usize - 1].as_ref().map(|p| p.time).unwrap_or(0.0);
+            let zeit = if t > 0.0 { format!("{}:{:02}", (t / 60.0) as i64, (t % 60.0) as i64) } else { String::new() };
+            let titel = format!("Aufspannung {su}");
+            let hier = self.setup == su;
+            let k = zeile(ui, ("su", su), Zeile { offen: Some(!zu), icon: Some(if hier { Icon::Chuck } else { Icon::Circle }), farbe: Some(if hier { theme::accent() } else { MUTED }), text: &titel, neben: &zeit, fett: hier, ..Default::default() });
+            if k.klappen {
+                self.cu.zu[su as usize - 1] = !zu;
+            } else if k.resp.clicked() {
+                wechsel = Some(su);
+            }
+            // auf die Überschrift gezogen: an den Anfang dieser Aufspannung
+            if k.resp.dnd_hover_payload::<usize>().is_some() {
+                ui.painter().rect_stroke(k.resp.rect, 6.0, Stroke::new(2.0f32, theme::accent()), egui::StrokeKind::Inside);
+            }
+            if let Some(s) = k.resp.dnd_release_payload::<usize>() {
+                mv = Some((*s, self.p.ops.iter().position(|o| o.setup == su).unwrap_or(self.p.ops.len()), su));
+            }
+            k.resp.on_hover_text("Klick zeigt diese Aufspannung. Schritte lassen sich hierher ziehen.");
+            if zu {
+                continue;
+            }
+            let mut n = 0;
+            for i in 0..self.p.ops.len() {
+                if self.p.ops[i].setup != su {
+                    continue;
                 }
+                n += 1;
+                let op = &self.p.ops[i];
+                let neben = format!("{}{}", if op.pause_after { "Halt  " } else { "" }, if op.kind == LOpKind::Pause { String::new() } else { format!("T{}", op.tool_id) });
+                let k = zeile(ui, ("op", i), Zeile { tiefe: 1, icon: Some(op_symbol(op.kind)), farbe: Some(c32(op.kind.color())), text: &op.name, neben: &neben, gewaehlt: self.sel_op == Some(i), aus: !op.enabled, auge: Some(op.enabled), ziehbar: true, ..Default::default() });
+                if let Some((s, d)) = ziehen(ui, &k, i) {
+                    mv = Some((s, d, su));
+                }
+                if k.auge {
+                    action = Some((i, "toggle"));
+                } else if k.resp.double_clicked() {
+                    action = Some((i, "open"));
+                } else if k.resp.clicked() {
+                    action = Some((i, "select"));
+                }
+                let en = op.enabled;
+                k.resp.context_menu(|ui| {
+                    for (id, t) in [("open", "Alle Einstellungen…"), ("dup", "Duplizieren"), ("toggle", if en { "Überspringen" } else { "Wieder ausführen" }), ("other", if su == 1 { "In Aufspannung 2 verschieben" } else { "In Aufspannung 1 verschieben" }), ("sim", "Diese Aufspannung simulieren"), ("del", "Löschen")] {
+                        if ui.button(t).clicked() {
+                            action = Some((i, id));
+                            ui.close();
+                        }
+                    }
+                });
+            }
+            if n == 0 {
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 7.0;
-                    let mut nr = 0;
-                    for i in 0..self.p.ops.len() {
-                        if self.p.ops[i].setup != self.setup {
-                            continue;
-                        }
-                        nr += 1;
-                        let op = &self.p.ops[i];
-                        let t = if op.kind == LOpKind::Pause { String::new() } else { format!("  T{}", op.tool_id) };
-                        let sel = self.sel_op == Some(i);
-                        let col = if !op.enabled { Color32::from_gray(105) } else if sel { theme::ON_ACCENT } else { TXT };
-                        let g = ui.painter().layout_no_wrap(format!("{} · {}{}{}", nr, op.name, t, if op.pause_after { "  ⏸" } else { "" }), FontId::proportional(13.0), col);
-                        let (r, resp) = ui.allocate_exact_size(Vec2::new(g.size().x + 34.0, 28.0), Sense::click_and_drag());
-                        let p = ui.painter();
-                        p.rect(r, theme::rounding(), if sel { theme::accent() } else if resp.hovered() { HOVER } else { BTN }, Stroke::new(if sel { 2.0f32 } else { 1.0f32 }, if sel { TXT } else { LINE }), egui::StrokeKind::Inside);
-                        p.rect_filled(Rect::from_center_size(Pos2::new(r.left() + 14.0, r.center().y), Vec2::splat(9.0)), 3.0, if op.enabled { c32(op.kind.color()) } else { Color32::from_gray(90) });
-                        let gp = Pos2::new(r.left() + 25.0, r.center().y - g.size().y / 2.0);
-                        let gw = g.size().x;
-                        p.galley(gp, g, col);
-                        if !op.enabled {
-                            p.hline(gp.x..=gp.x + gw, r.center().y, Stroke::new(1.0f32, col));
-                        }
-                        resp.dnd_set_drag_payload(i);
-                        if resp.dragged() {
-                            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-                        }
-                        if resp.dnd_hover_payload::<usize>().map_or(false, |s| *s != i) {
-                            let left = ui.input(|x| x.pointer.hover_pos().map_or(true, |q| q.x < r.center().x));
-                            ui.painter().vline(if left { r.left() - 4.0 } else { r.right() + 3.0 }, r.y_range(), Stroke::new(3.0f32, theme::accent()));
-                        }
-                        if let Some(s) = resp.dnd_release_payload::<usize>() {
-                            let left = ui.input(|x| x.pointer.interact_pos().map_or(true, |q| q.x < r.center().x));
-                            mv = Some((*s, if left { i } else { i + 1 }));
-                        }
-                        if resp.clicked() {
-                            action = Some((i, "select"));
-                        }
-                        if resp.double_clicked() {
-                            action = Some((i, "open"));
-                        }
-                        let en = op.enabled;
-                        resp.context_menu(|ui| {
-                            for (id, t) in [("open", "Alle Einstellungen…"), ("dup", "Duplizieren"), ("toggle", if en { "Überspringen" } else { "Wieder ausführen" }), ("other", if self.setup == 1 { "In Aufspannung 2 verschieben" } else { "In Aufspannung 1 verschieben" }), ("del", "Löschen")] {
-                                if ui.button(t).clicked() {
-                                    action = Some((i, id));
-                                    ui.close();
-                                }
-                            }
-                        });
-                    }
-                    if nr == 0 {
-                        ui.label(RichText::new("noch leer – links eine Funktion wählen").size(12.5).italics().color(MUTED));
-                    }
-                    if ui.add(egui::Button::new(RichText::new("+ Halt").size(12.5).color(MUTED)).frame(false)).on_hover_text(LOpKind::Pause.help()).clicked() {
-                        action = Some((0, "pause"));
-                    }
+                    ui.add_space(26.0);
+                    ui.label(RichText::new(if hier { "noch leer, oben eine Bearbeitung wählen" } else { "leer" }).size(12.0).color(MUTED));
                 });
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let t = self.prev[(self.setup.clamp(1, 2) - 1) as usize].as_ref().map(|p| p.time).unwrap_or(0.0);
-                let pos = self.cu.cursor.map(|c| format!("Ø {}  Z {}", komma(2.0 * c.y.abs(), 2), komma(c.x, 2))).unwrap_or_default();
-                ui.allocate_ui_with_layout(Vec2::new(128.0, 20.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.set_min_width(128.0);
-                    ui.label(RichText::new(pos).monospace().size(11.5).color(MUTED));
-                });
-                ui.label(RichText::new(format!("{}:{:02} min", (t / 60.0) as i64, (t % 60.0) as i64)).size(12.5).color(MUTED)).on_hover_text("geschätzte Laufzeit dieser Aufspannung");
-                if !msgs.is_empty() || !self.p.ignored.is_empty() {
-                    let (txt, col) = if nerr > 0 { (format!("⛔ {} Fehler", nerr), RED) } else if msgs.is_empty() { ("Hinweise".to_string(), MUTED) } else { (format!("⚠ {} {}", msgs.len(), if msgs.len() == 1 { "Hinweis" } else { "Hinweise" }), YELLOW) };
-                    if ui.add(egui::Button::new(RichText::new(txt).size(12.5).color(col)).fill(BTN).stroke(Stroke::new(1.0f32, LINE))).clicked() {
-                        self.cu.msg_open = !self.cu.msg_open;
-                    }
-                }
-            });
-        });
-        if let Some((s, d)) = mv {
-            if s != d && s + 1 != d {
-                self.move_op(s, d, self.setup);
+            }
+        }
+        if let Some(su) = wechsel {
+            self.aufspannung(su);
+        }
+        if let Some((s, d, su)) = mv {
+            if self.p.ops.get(s).map_or(false, |o| o.setup != su) || s != d && s + 1 != d {
+                self.setup = su;
+                self.move_op(s, d, su);
             }
         }
         match action {
-            Some((_, "pause")) => self.start_kind(LOpKind::Pause, false, true),
             Some((i, a)) => {
                 self.cu.pick = Pick::Nichts;
                 self.cu.fly = None;
@@ -1264,6 +1243,50 @@ impl App {
             }
             None => {}
         }
+    }
+
+    /// andere Aufspannung zeigen
+    pub(super) fn aufspannung(&mut self, su: u8) {
+        if self.setup != su {
+            self.setup = su;
+            self.sel_op = None;
+            self.sel_face = None;
+            self.sel_faces.clear();
+            self.view.fitted = false;
+        }
+    }
+
+    /// Fußzeile: Meldung, Hinweise, Laufzeit, Mausposition
+    pub(super) fn fusszeile(&mut self, ui: &mut Ui) {
+        let msgs = self.messages();
+        let nerr = msgs.iter().filter(|m| m.0).count();
+        ui.horizontal(|ui| {
+            ui.set_height(24.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if self.mode == Mode::Cam {
+                    let pos = self.cu.cursor.map(|c| format!("Ø {}  Z {}", komma(2.0 * c.y.abs(), 2), komma(c.x, 2))).unwrap_or_default();
+                    ui.allocate_ui_with_layout(Vec2::new(150.0, 20.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.set_min_width(150.0);
+                        ui.label(RichText::new(pos).monospace().size(12.0).color(MUTED));
+                    });
+                }
+                if !self.sk_mode {
+                    let t = self.prev[(self.setup.clamp(1, 2) - 1) as usize].as_ref().map(|p| p.time).unwrap_or(0.0);
+                    if t > 0.0 {
+                        ui.label(RichText::new(format!("Laufzeit {}:{:02} min", (t / 60.0) as i64, (t % 60.0) as i64)).size(12.5).color(MUTED)).on_hover_text("geschätzt, für die gewählte Aufspannung");
+                    }
+                    if !msgs.is_empty() || !self.p.ignored.is_empty() {
+                        let (txt, col) = if nerr > 0 { (format!("⛔ {} Fehler", nerr), RED) } else if msgs.is_empty() { ("Hinweise".to_string(), MUTED) } else { (format!("⚠ {} {}", msgs.len(), if msgs.len() == 1 { "Hinweis" } else { "Hinweise" }), YELLOW) };
+                        if ui.add(egui::Button::new(RichText::new(txt).size(12.5).color(col)).fill(BTN).stroke(Stroke::new(1.0f32, LINE))).clicked() {
+                            self.cu.msg_open = !self.cu.msg_open;
+                        }
+                    }
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.add(egui::Label::new(RichText::new(&self.status).size(12.5).color(MUTED)).truncate());
+                });
+            });
+        });
     }
 
     /// (Fehler?, Anzeige, Originaltext)

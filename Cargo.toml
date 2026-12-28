@@ -1,6 +1,6 @@
 [package]
 name = "drehcam"
-version = "0.17.2"
+version = "0.18.0"
 edition = "2021"
 description = "Chiply - CAM fuer CNC-Drehmaschinen (grblHAL) und CNC-Fraesen"
 
@@ -24,6 +24,8 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 # Zeichenweg DirectX 12 / Vulkan (wgpu) unter Windows – die Backends müssen ausdrücklich an sein
 [target.'cfg(windows)'.dependencies]
 wgpu = { version = "27", default-features = false, features = ["std", "parking_lot", "dx12", "vulkan", "wgsl"] }
+# Webcam für den Laser (Media Foundation)
+nokhwa = { version = "0.10", default-features = false, features = ["input-native"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 eframe = { version = "0.33", default-features = false, features = ["glow", "wgpu", "default_fonts", "x11", "wayland"] }

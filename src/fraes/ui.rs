@@ -7,7 +7,7 @@ use crate::fraes::laufweg;
 use crate::fraes::schrift::{self, Align, TextObj};
 use crate::theme;
 use crate::uikit::*;
-use egui::{Align2, Area, FontId, Id, Order, Ui};
+use egui::{Align2, FontId, Id, Ui};
 
 /// Gruppe mit mehreren Funktionen (klappt neben der Spalte auf)
 #[derive(PartialEq, Clone, Copy, Debug)]
@@ -63,6 +63,8 @@ pub(super) struct MillUi {
     /// zuletzt benutzte Werte je Art
     last: Vec<Operation>,
     pub act_tool: Option<u32>,
+    /// im Baum zugeklappte Werkzeuge
+    pub zu: BTreeSet<(u32, u32)>,
     table_open: bool,
     pub tool_win: bool,
     pub adv: bool,
@@ -129,7 +131,7 @@ fn vorlagen_file() -> Option<PathBuf> {
 
 impl Default for MillUi {
     fn default() -> Self {
-        MillUi { fly: None, pick: None, clip: None, kclip: Default::default(), ziel_kontur: false, menu_pos: None, menu_wert: [45.0, 200.0], platte: Default::default(), roh: false, roh_rund: false, griff: None, griff_alt: None, neu: None, neu_thr: None, last: Vec::new(), act_tool: None, table_open: true, tool_win: false, adv: false, msg_open: false, tools_dirty: false, cursor: None, way: None, text: None, font_find: String::new(), arrange: false, grab: None, act: "", insel_auto: false, volumen: None, steg: None, menu_steg: None, arr: Arr::default(), vorl: None }
+        MillUi { fly: None, pick: None, clip: None, kclip: Default::default(), ziel_kontur: false, menu_pos: None, menu_wert: [45.0, 200.0], platte: Default::default(), roh: false, roh_rund: false, griff: None, griff_alt: None, neu: None, neu_thr: None, last: Vec::new(), act_tool: None, zu: BTreeSet::new(), table_open: true, tool_win: false, adv: false, msg_open: false, tools_dirty: false, cursor: None, way: None, text: None, font_find: String::new(), arrange: false, grab: None, act: "", insel_auto: false, volumen: None, steg: None, menu_steg: None, arr: Arr::default(), vorl: None }
     }
 }
 
@@ -153,26 +155,12 @@ fn what(k: OpKind, n: usize) -> String {
 }
 
 impl App {
-    /// Freie Fläche zwischen den Feldern (für „Einpassen“): links neben oder unter der Werkzeugtabelle,
-    /// je nachdem, wo das Teil größer dargestellt wird
-    pub(super) fn free_rect(rect: Rect, bb: BBox) -> Rect {
-        if rect.width() < 760.0 || rect.height() < 420.0 {
-            return rect;
-        }
-        let a = Rect::from_min_max(rect.min + Vec2::new(112.0, 60.0), rect.max - Vec2::new(636.0, 70.0));
-        let b = Rect::from_min_max(rect.min + Vec2::new(112.0, 280.0), rect.max - Vec2::new(436.0, 70.0));
-        let scale = |r: Rect| (r.width() as f64 / (bb.max.x - bb.min.x).max(1.0)).min(r.height() as f64 / (bb.max.y - bb.min.y).max(1.0));
-        if a.width() > 100.0 && (b.width() < 100.0 || b.height() < 100.0 || scale(a) >= scale(b)) {
-            a
-        } else {
-            b
-        }
+    /// Platz für das Teil (für „Einpassen“): rundum etwas Luft
+    pub(super) fn free_rect(rect: Rect, _bb: BBox) -> Rect {
+        if rect.width() < 200.0 || rect.height() < 200.0 { rect } else { Rect::from_min_max(rect.min + Vec2::new(24.0, 24.0), rect.max - Vec2::new(24.0, 34.0)) }
     }
 
     pub(super) fn overlays(&mut self, ctx: &egui::Context, rect: Rect) {
-        self.functions(ctx, rect);
-        self.tool_table(ctx, rect);
-        self.properties(ctx, rect);
         self.auto_zeichnung_fenster(ctx, rect);
         self.aktionen(ctx);
         self.pick_banner(ctx, rect);
@@ -189,152 +177,110 @@ impl App {
 
     // ------------------------------------------------------------- Funktionen
 
-    fn functions(&mut self, ctx: &egui::Context, rect: Rect) {
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    /// Knöpfe im Reiter „CAM“
+    pub(super) fn band_cam(&mut self, ui: &mut Ui) {
+        use crate::band::{gross, gruppe, klein, stapel};
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.finish_pick();
-            self.mu.fly = None;
             self.mu.roh = false;
         }
-        #[derive(Clone, Copy, PartialEq)]
-        enum F {
-            Wahl,
-            Op(OpKind),
-            Fly(Fly),
-            Roh,
-            Null,
-            Laden,
-            Auto,
-        }
-        // in der Reihenfolge, in der man arbeitet; None = Trennlinie
-        let list: [Option<(F, Icon, &str, &str)>; 18] = [
-            Some((F::Wahl, Icon::Select, "Auswählen", "Konturen und Bearbeitungen anklicken. Strg+Klick wählt mehrere, Rahmen aufziehen wählt alles darin. Esc führt immer hierher zurück.")),
-            None,
-            Some((F::Laden, Icon::Dxf, "Laden", "Zeichnungen (DXF, SVG), Bilder (PNG, JPG) oder 3D-Teile (STEP, STL) laden, auch mehrere auf einmal oder zu einer vorhandenen Zeichnung dazu – geht auch durch Hineinziehen. Beim 3D-Teil wählst du die Fläche, die oben liegt.")),
-            Some((F::Fly(Fly::Zeichnen), Icon::Sketch, "Zeichnen", "Frästeil selbst zeichnen, Kreis oder Rechteck mit Maßen, Text")),
-            None,
-            Some((F::Roh, Icon::Stock, "Rohteil", "Rohteil als Rechteck oder Kreis über die Zeichnung ziehen: Man sieht, ob das Teil hineinpasst, und kann den Nullpunkt darauf setzen")),
-            Some((F::Null, Icon::Zero, "Nullpunkt", "Werkstück-Nullpunkt X0 Y0 Z0 festlegen")),
-            None,
-            Some((F::Auto, Icon::Auto, "Automatik", "G-Code automatisch erstellen: aus einem 3D-Teil (STEP, STL) kommen die Tiefen von selbst, bei einer Zeichnung gibst du sie je Loch und Tasche an. Werkzeuge kommen aus der Liste, alles bleibt änderbar.")),
-            None,
-            Some((F::Op(OpKind::KonturAussen), Icon::MillOut, "Außen", OpKind::KonturAussen.help())),
-            Some((F::Op(OpKind::KonturInnen), Icon::MillIn, "Innen", OpKind::KonturInnen.help())),
-            Some((F::Op(OpKind::Tasche), Icon::Pocket, "Tasche", OpKind::Tasche.help())),
-            Some((F::Fly(Fly::Loch), Icon::DrillTop, "Bohren", "Löcher bohren oder als Kreistasche fräsen")),
-            Some((F::Fly(Fly::Gravur), Icon::Engrave, "Gravur", "Auf der Linie gravieren oder V-Carving für Schriften und Verzierungen")),
-            Some((F::Fly(Fly::Gewinde), Icon::ThreadMillIn, "Gewinde", "Gewinde fräsen – innen oder außen")),
-            Some((F::Op(OpKind::Fase), Icon::Chamfer, "Fase", OpKind::Fase.help())),
-            Some((F::Fly(Fly::Flaeche), Icon::Fine3d, "3D", "Gewölbte und schräge Flächen aus einem 3D-Teil (STEP, STL) fräsen: erst schruppen, dann schlichten. Am einfachsten geht es mit „Automatik“.")),
-        ];
-        let bh = crate::uikit::spalte_hoehe(rect.height(), 14, 4);
         let cur = self.mu.pick.map(|p| p.kind).or(self.sel_op.and_then(|i| self.project.ops.get(i)).map(|o| o.kind));
-        let is = |f: F| match f {
-            F::Wahl => cur.is_none() && self.mu.fly.is_none() && !self.zero_open && !self.mu.roh,
-            F::Roh => self.mu.roh,
-            F::Null => self.zero_open,
-            F::Laden => false,
-            F::Auto => self.auto_zeichnung.is_some(),
-            F::Op(k) => cur == Some(k) && self.mu.fly.is_none(),
-            F::Fly(g) => self.mu.fly == Some(g) || self.mu.fly.is_none() && cur.map_or(false, |k| subs(g).iter().any(|s| s.2 == k)),
-        };
-        fn subs(g: Fly) -> Vec<(Icon, &'static str, OpKind)> {
-            match g {
-                Fly::Zeichnen => Vec::new(),
-                Fly::Gravur => vec![(Icon::Engrave, "Auf Linie", OpKind::AufLinie), (Icon::VCarve, "V-Carving", OpKind::VCarve)],
-                Fly::Flaeche => vec![(Icon::Rough3d, "Schruppen", OpKind::Schruppen3d), (Icon::Fine3d, "Schlichten", OpKind::Schlichten3d)],
-                Fly::Loch => vec![(Icon::DrillTop, "Bohren", OpKind::Bohren), (Icon::CirclePocket, "Kreistasche", OpKind::Kreistasche)],
-                Fly::Gewinde => vec![(Icon::ThreadMillIn, "Innen", OpKind::GewindeInnen), (Icon::ThreadMillOut, "Außen", OpKind::GewindeAussen)],
+        let mut start = None;
+        let da = !self.project.contours.is_empty();
+        gruppe(ui, "Dateien", |ui| {
+            if gross(ui, Icon::Dxf, "Öffnen", "Zeichnung (DXF, SVG), Bild (PNG, JPG), 3D-Teil (STEP, STL), Projekt oder G-Code. Geht auch durch Hineinziehen.", false, true) {
+                self.mu.act = "dxf";
             }
-        }
-        let mut hit = None;
-        let mut fly_y = rect.top() + 10.0;
-        Area::new(Id::new("mill_fun")).order(Order::Middle).fixed_pos(rect.left_top() + Vec2::new(10.0, 10.0)).constrain(false).show(ctx, |ui| {
-            card().show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 5.0;
-                for x in list {
-                    let Some((f, ic, name, tip)) = x else {
-                        crate::uikit::trenner(ui, 76.0);
-                        continue;
-                    };
-                    let r = fbtn(ui, ic, name, is(f), true, Vec2::new(76.0, bh));
-                    if matches!(f, F::Fly(g) if self.mu.fly == Some(g)) {
-                        fly_y = r.rect.top() - 8.0;
-                    }
-                    if r.on_hover_text(tip).clicked() {
-                        hit = Some(f);
-                    }
-                }
-            });
+            if gross(ui, Icon::FilePlus, "Einfügen", "Weitere Zeichnungen, Bilder oder 3D-Teile neben die vorhandene setzen", false, da) {
+                self.mu.act = "dazu";
+            }
         });
-        if self.mu.fly == Some(Fly::Zeichnen) {
-            let mut go = "";
-            Area::new(Id::new("mill_fly_z")).order(Order::Middle).fixed_pos(Pos2::new(rect.left() + 112.0, fly_y)).constrain(false).show(ctx, |ui| {
-                card().show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 5.0;
-                    for (ic, name, id, tip) in [
-                        (Icon::Sketch, "Skizze", "sketch", "Frästeil selbst zeichnen oder die vorhandene Skizze bearbeiten"),
-                        (Icon::Pen, "Umzeichnen", "umzeichnen", "Geladene Konturen (DXF, STEP, SVG) als Skizze öffnen und ändern. Sind Konturen ausgewählt, nur diese, sonst alle. Bearbeitungen bleiben an den Konturen."),
-                        (Icon::Circle, "Kreis", "kreis", "Kreis mit Koordinaten einfügen, z. B. für eine Bohrung"),
-                        (Icon::Rect, "Rechteck", "rechteck", "Rechteck mit Koordinaten einfügen"),
-                        (Icon::Text, "Text", "text", "Text einfügen – mit jeder Schrift des Rechners oder einer einlinigen Gravurschrift"),
-                    ] {
-                        if fbtn(ui, ic, name, false, true, Vec2::new(82.0, bh)).on_hover_text(tip).clicked() {
-                            go = id;
-                        }
-                    }
-                });
-            });
-            if !go.is_empty() {
-                self.mu.fly = None;
-                self.mu.roh = false;
-                self.mu.act = go;
+        gruppe(ui, "Automatik", |ui| {
+            if gross(ui, Icon::Auto, "G-Code\nautomatisch", "Bearbeitungen automatisch anlegen: aus einem 3D-Teil (STEP, STL) kommen die Tiefen von selbst, bei einer Zeichnung gibst du sie je Loch und Tasche an. Alles bleibt änderbar.", self.auto_zeichnung.is_some(), true) {
+                self.auto_req = true;
             }
-        } else if let Some(g) = self.mu.fly {
-            let mut go = None;
-            Area::new(Id::new("mill_fly")).order(Order::Middle).fixed_pos(Pos2::new(rect.left() + 112.0, fly_y)).constrain(false).show(ctx, |ui| {
-                card().show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 5.0;
-                    for (ic, name, k) in subs(g) {
-                        if fbtn(ui, ic, name, cur == Some(k), true, Vec2::new(82.0, bh)).on_hover_text(k.help()).clicked() {
-                            go = Some(k);
-                        }
-                    }
-                });
-            });
-            if let Some(k) = go {
-                self.start_kind(k);
+        });
+        gruppe(ui, "Werkstück", |ui| {
+            if gross(ui, Icon::Stock, "Rohteil", "Rohteil als Rechteck oder Kreis über die Zeichnung ziehen", self.mu.roh, true) {
+                self.rohteil_an();
             }
-        }
-        if let Some(f) = hit {
-            let same = matches!(f, F::Fly(g) if self.mu.fly == Some(g));
-            self.mu.fly = None;
+            if gross(ui, Icon::Zero, "Nullpunkt", "Werkstück-Nullpunkt X0 Y0 Z0 festlegen", self.zero_open, true) {
+                self.zero_open = !self.zero_open;
+            }
+        });
+        let mut op = |ui: &mut Ui, ic: Icon, name: &str, k: OpKind| {
+            if gross(ui, ic, name, k.help(), cur == Some(k), true) {
+                start = Some(k);
+            }
+        };
+        gruppe(ui, "Fräsen", |ui| {
+            op(ui, Icon::MillOut, "Außen", OpKind::KonturAussen);
+            op(ui, Icon::MillIn, "Innen", OpKind::KonturInnen);
+            op(ui, Icon::Pocket, "Tasche", OpKind::Tasche);
+            op(ui, Icon::Chamfer, "Fase", OpKind::Fase);
+        });
+        gruppe(ui, "Löcher", |ui| {
+            op(ui, Icon::DrillTop, "Bohren", OpKind::Bohren);
+            op(ui, Icon::CirclePocket, "Kreistasche", OpKind::Kreistasche);
+            op(ui, Icon::ThreadMillIn, "Gewinde\ninnen", OpKind::GewindeInnen);
+            op(ui, Icon::ThreadMillOut, "Gewinde\naußen", OpKind::GewindeAussen);
+        });
+        gruppe(ui, "Gravieren", |ui| {
+            op(ui, Icon::Engrave, "Auf Linie", OpKind::AufLinie);
+            op(ui, Icon::VCarve, "V-Carving", OpKind::VCarve);
+        });
+        gruppe(ui, "3D-Flächen", |ui| {
+            op(ui, Icon::Rough3d, "Schruppen", OpKind::Schruppen3d);
+            op(ui, Icon::Fine3d, "Schlichten", OpKind::Schlichten3d);
+        });
+        let sel = !self.sel.is_empty();
+        gruppe(ui, "Teile", |ui| stapel(ui, |ui| {
+            if klein(ui, Icon::Arrange, "Anordnen", "Gewählte Konturen verschieben, drehen, spiegeln, skalieren, vervielfältigen", self.mu.arrange, sel || self.mu.arrange) {
+                self.mu.act = "arrange";
+            }
+            if klein(ui, Icon::Stock, "Auf Platte", "Rohteil mit Kopien auffüllen oder die gewählten Teile mit wenig Verschnitt ausrichten", false, sel) {
+                self.kontext_aktion(menue::Akt::Platte(true));
+            }
+            if klein(ui, Icon::Tools, "Werkzeugliste", "Werkzeuge anlegen, löschen und ordnen", false, true) {
+                self.tools_open = true;
+            }
+        }));
+        self.band_gcode(ui);
+        if let Some(k) = start {
             self.mu.pick = None;
-            if f != F::Roh && f != F::Null {
-                self.mu.roh = false;
+            self.mu.roh = false;
+            self.start_kind(k);
+        }
+    }
+
+    /// Gruppe „G-Code“, gleich in „CAM“ und „Datei“
+    pub(super) fn band_gcode(&mut self, ui: &mut Ui) {
+        use crate::band::{gross, gruppe};
+        let has = !self.project.ops.is_empty();
+        gruppe(ui, "G-Code", |ui| {
+            if gross(ui, Icon::GCode, "Speichern", "G-Code-Datei schreiben, für grblHAL oder das Estlcam-Steuerprogramm", false, has) {
+                self.export_gcode();
             }
-            match f {
-                F::Wahl => {
-                    self.sel_op = None;
-                    self.sel.clear();
-                }
-                F::Op(k) => self.start_kind(k),
-                F::Fly(g) if !same => self.mu.fly = Some(g),
-                F::Fly(_) => {}
-                F::Roh => {
-                    self.mu.roh = !self.mu.roh;
-                    self.mu.neu = None;
-                    self.sel.clear();
-                    self.sel_op = None;
-                    self.view.d3 = false;
-                    match &self.project.stock {
-                        Some(s) => self.mu.roh_rund = s.rund,
-                        None => self.project.stock = Some(self.project.stock_around(self.mu.roh_rund)),
-                    }
-                }
-                F::Null => self.zero_open = !self.zero_open,
-                F::Laden => self.mu.act = "dxf",
-                F::Auto => self.auto_req = true,
+            if gross(ui, Icon::Machine, "Mit Estlcam\nfräsen", "Speichert das Programm im Estlcam-Format und öffnet es in der Estlcam-Steuerung (Estlcam12_CNC). Es fährt nichts von selbst los.", false, has) {
+                self.est_req = true;
             }
+            if gross(ui, Icon::Control, "An\nMaschine", "Programm in den eingebauten grblHAL-Sender laden", false, has) {
+                self.send_to_machine();
+            }
+        });
+    }
+
+    /// Rohteil einzeichnen und seine Maße zeigen
+    fn rohteil_an(&mut self) {
+        self.mu.pick = None;
+        self.mu.roh = !self.mu.roh;
+        self.mu.neu = None;
+        self.sel.clear();
+        self.sel_op = None;
+        self.view.d3 = false;
+        match &self.project.stock {
+            Some(s) => self.mu.roh_rund = s.rund,
+            None => self.project.stock = Some(self.project.stock_around(self.mu.roh_rund)),
         }
     }
 
@@ -480,14 +426,11 @@ impl App {
         let n = pk.op.and_then(|i| self.project.ops.get(i)).map_or(0, |o| o.contours.len());
         let circles = matches!(pk.kind, OpKind::Bohren | OpKind::Kreistasche | OpKind::GewindeInnen | OpKind::GewindeAussen);
         let (mut same, mut all, mut done) = (false, false, false);
-        let x = if self.mu.fly.is_some() { 214.0 } else { 116.0 };
-        Area::new(Id::new("mill_pick")).order(Order::Middle).fixed_pos(rect.left_top() + Vec2::new(x, 12.0)).show(ctx, |ui| {
-            egui::Frame::new().fill(theme::accent()).corner_radius(theme::rounding()).inner_margin(egui::Margin::symmetric(14, 8)).show(ui, |ui| {
-                ui.set_max_width((rect.width() - 760.0).max(330.0));
+        crate::band::hinweis(ctx, "mill_pick", rect, |ui| {
                 let c = theme::ON_ACCENT;
                 let t = if pk.insel {
                     "Insel: Konturen anklicken, die in der Tasche stehen bleiben – nochmal klicken nimmt weg".to_string()
-                } else if n == 0 { format!("{} mit T{}: unten rechts die Tiefe einstellen, dann {} anklicken oder aufziehen", pk.kind.label(), self.mu.neu.as_ref().map_or(self.cur_tool(), |o| o.tool_id), if circles { "Löcher" } else { "Konturen" }) } else { format!("{}: {} – weitere anklicken oder aufziehen, nochmal klicken nimmt weg", pk.kind.label(), what(pk.kind, n)) };
+                } else if n == 0 { format!("{} mit T{}: rechts die Tiefe einstellen, dann {} anklicken oder aufziehen", pk.kind.label(), self.mu.neu.as_ref().map_or(self.cur_tool(), |o| o.tool_id), if circles { "Löcher" } else { "Konturen" }) } else { format!("{}: {} – weitere anklicken oder aufziehen, nochmal klicken nimmt weg", pk.kind.label(), what(pk.kind, n)) };
                 ui.label(RichText::new(t).strong().color(c));
                 ui.horizontal(|ui| {
                     let b = |ui: &mut Ui, t: &str| ui.add(egui::Button::new(RichText::new(t).color(c)).fill(Color32::from_black_alpha(40)).stroke(Stroke::NONE)).clicked();
@@ -497,7 +440,6 @@ impl App {
                     all = !pk.insel && b(ui, if circles { "Alle Kreise" } else { "Alle" });
                     done = b(ui, if n > 0 || pk.insel { "Fertig (Esc)" } else { "Abbrechen (Esc)" });
                 });
-            });
         });
         if same {
             self.same_circles(false);
@@ -513,29 +455,24 @@ impl App {
 
     // ------------------------------------------------------------- Werkzeuge
 
-    fn tool_table(&mut self, ctx: &egui::Context, rect: Rect) {
-        let w = (rect.width() - 140.0).min(600.0);
-        if w < 420.0 {
-            return;
-        }
-        let k = w / 600.0;
-        let cx = [0.0, 30.0, 226.0, 290.0, 362.0, 430.0, 500.0, 570.0].map(|x: f32| x * k);
+    fn tool_table(&mut self, ui: &mut Ui) {
+        let w = ui.available_width() - 18.0;
+        let k = (w - 24.0) / 580.0;
+        let cx = [0.0, 34.0, 230.0, 286.0, 352.0, 430.0, 498.0, 580.0].map(|x: f32| x * k);
         let cur = self.sel_op.and_then(|i| self.project.ops.get(i)).map_or(self.cur_tool(), |o| o.tool_id);
         let mut assign = None;
         let mut edit = None;
-        let mut list_page = false;
         let mut dirty = false;
-        Area::new(Id::new("mill_tools")).order(Order::Middle).pivot(Align2::RIGHT_TOP).fixed_pos(rect.right_top() + Vec2::new(-10.0, 10.0)).constrain(false).show(ctx, |ui| {
             card().show(ui, |ui| {
                 ui.set_width(w);
                 ui.spacing_mut().item_spacing.y = 0.0;
                 let (h, hr) = ui.allocate_exact_size(Vec2::new(w, 22.0), Sense::click());
-                for (i, t) in ["Nr", "Werkzeug", "Ø", "Zustellung", "Vorschub", "Eintauchen", "Drehzahl"].iter().enumerate() {
+                for (i, t) in ["Nr", "Werkzeug", "Ø", "Zust.", "Vorschub", "Eint.", "Drehzahl"].iter().enumerate() {
                     let right = i >= 2;
                     let x = if right { cx[i + 1] - 6.0 } else { cx[i] + 6.0 };
                     ui.painter().text(Pos2::new(h.left() + x, h.center().y), if right { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER }, t, FontId::proportional(11.5), MUTED);
                 }
-                let c = Pos2::new(h.right() - 14.0, h.center().y);
+                let c = Pos2::new(h.right() - 10.0, h.center().y);
                 let d = if self.mu.table_open { -3.0 } else { 3.0 };
                 ui.painter().add(Shape::line(vec![c + Vec2::new(-5.0, -d), c + Vec2::new(0.0, d), c + Vec2::new(5.0, -d)], Stroke::new(1.6f32, MUTED)));
                 if hr.on_hover_text("Werkzeugtabelle auf- und zuklappen").clicked() {
@@ -544,7 +481,7 @@ impl App {
                 if !self.mu.table_open {
                     return;
                 }
-                let maxh = (rect.height() - 500.0).clamp(112.0, 196.0);
+                let maxh = (ui.ctx().viewport_rect().height() - 720.0).clamp(112.0, 230.0);
                 egui::ScrollArea::vertical().id_salt("milltools").max_height(maxh).show(ui, |ui| {
                     ui.set_width(w);
                     for (ti, t) in self.project.tools.iter_mut().enumerate() {
@@ -604,22 +541,13 @@ impl App {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     self.material_wahl(ui);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add(egui::Button::new(RichText::new("+ Werkzeugliste").size(11.5).color(theme::accent())).frame(false)).on_hover_text("Werkzeuge anlegen, löschen und ordnen").clicked() {
-                            list_page = true;
-                        }
-                    });
                 });
                 self.gewichte(ui);
             });
-        });
         self.mu.tools_dirty |= dirty;
         if let Some(ti) = edit {
             self.sel_tool = ti;
             self.mu.tool_win = true;
-        }
-        if list_page {
-            self.tools_open = true;
         }
         if let Some(id) = assign {
             self.mu.act_tool = Some(id);
@@ -758,18 +686,19 @@ impl App {
 
     // ------------------------------------------------------------- Eigenschaften
 
-    fn properties(&mut self, ctx: &egui::Context, rect: Rect) {
-        let titel = match self.sel_op.and_then(|i| self.project.ops.get(i)) {
-            Some(o) => o.name.clone(),
-            None if self.mu.roh => "Rohteil".into(),
-            None if self.sel.is_empty() => "Eigenschaften".into(),
-            None => format!("{} Konturen gewählt", self.sel.len()),
-        };
-        crate::uikit::klapp_fenster(ctx, "mill_props", "mill_tools", rect, &titel, |ui| {
+    /// Feld rechts: Werkzeuge und Einstellungen der Auswahl
+    pub(super) fn feld_rechts(&mut self, ctx: &egui::Context) {
+        crate::band::rechts(ctx, "mill_rechts", crate::band::breite(ctx), |ui| {
+            self.tool_table(ui);
+            self.properties(ui);
+        });
+    }
+
+    fn properties(&mut self, ui: &mut Ui) {
             let sel = self.sel_op.filter(|&i| i < self.project.ops.len());
             let neu = sel.is_none() && self.mu.neu.is_some() && self.mu.pick.is_some();
             card().show(ui, |ui| {
-                ui.set_width(398.0);
+                ui.set_width(ui.available_width());
                 match sel {
                     Some(i) => self.op_props(ui, Some(i)),
                     None if self.mu.roh => self.stock_props(ui),
@@ -781,18 +710,17 @@ impl App {
             if i.is_some() || neu && self.mu.neu.is_some() {
                 ui.add_space(2.0);
                 card().show(ui, |ui| {
-                    ui.set_width(398.0);
+                    ui.set_width(ui.available_width());
                     self.extras(ui, i);
                 });
             }
             if i.is_some() || !self.sel.is_empty() || self.mu.clip.is_some() || !self.mu.kclip.leer() {
                 ui.add_space(2.0);
                 card().show(ui, |ui| {
-                    ui.set_width(398.0);
+                    ui.set_width(ui.available_width());
                     self.auswahl_karte(ui, i);
                 });
             }
-        });
     }
 
     /// Was man mit der gewählten Bearbeitung und den gewählten Konturen machen kann (dasselbe wie im Rechtsklick)
@@ -974,11 +902,11 @@ impl App {
         ui.label(RichText::new(format!("{} × {} mm · {} Konturen, davon {} Kreise", komma(bb.max.x - bb.min.x, 1), komma(bb.max.y - bb.min.y, 1), n, holes)).size(12.5).color(MUTED));
         ui.add_space(4.0);
         if self.sel.is_empty() {
-            ui.label(RichText::new("Links eine Funktion wählen und dann die Konturen anklicken oder aufziehen.").size(13.0).color(TXT));
+            ui.label(RichText::new("Oben eine Funktion wählen und dann die Konturen anklicken oder aufziehen.").size(13.0).color(TXT));
         } else {
             let t = if self.sel.len() == 1 { self.project.contours[*self.sel.iter().next().unwrap()].describe() } else { format!("{} Konturen gewählt", self.sel.len()) };
             ui.label(RichText::new(t).size(13.0).color(theme::accent()));
-            ui.label(RichText::new("Links eine Funktion wählen – sie gilt für alle gewählten.").size(12.5).color(MUTED));
+            ui.label(RichText::new("Oben eine Funktion wählen – sie gilt für alle gewählten.").size(12.5).color(MUTED));
             ui.horizontal(|ui| {
                 let b = |ui: &mut Ui, t: &str| ui.add(egui::Button::new(RichText::new(t).size(12.5).color(theme::accent())).fill(BTN).stroke(Stroke::new(1.0f32, theme::accent())));
                 let g = self.sel.iter().next().and_then(|&c| self.project.contours.get(c)).map_or(0, |c| c.group);
@@ -1632,6 +1560,7 @@ impl App {
                 self.kontext_aktion(menue::Akt::Einfuegen);
             }
             "dxf" => self.open_dxf_dialog(None),
+            "dazu" => self.open_dxf_dialog(Some(true)),
             "text" => self.new_text(),
             "arrange" => self.mu.arrange = !self.mu.arrange,
             "sketch" => self.sketch_req = true,
@@ -1714,101 +1643,117 @@ impl App {
         self.status = self.mu.way.clone().unwrap_or_default();
     }
 
-    pub(super) fn sequence_bar(&mut self, ui: &mut Ui) {
+    /// Baum links: Zeichnung, Rohteil, Nullpunkt und die Bearbeitungen nach Werkzeug
+    pub(super) fn baum(&mut self, ui: &mut Ui) {
+        use crate::band::{abschnitt, textknopf, zeile, ziehen, Zeile};
         let mut act: Option<(usize, &'static str)> = None;
         let mut mv: Option<(usize, usize)> = None;
         let mut opt = false;
-        let (nerr, nwarn) = self.prog.as_ref().map_or((0, 0), |p| (p.errors.len(), p.warnings.len()));
-        ui.horizontal(|ui| {
-            ui.set_height(34.0);
-            ui.label(RichText::new("Reihenfolge").size(12.5).color(MUTED)).on_hover_text("Bearbeitungen der Reihe nach. Ziehen ändert die Reihenfolge, Rechtsklick öffnet das Menü.");
-            let teile = self.prog.as_ref().map_or(0, |p| p.teile);
-            if teile > 1 && self.project.ops.iter().filter(|o| o.enabled).count() > 1 {
-                let tw = &mut self.project.teilweise;
-                egui::ComboBox::from_id_salt("mteilw").selected_text(if *tw { "Teil für Teil" } else { "alle Teile zusammen" }).width(142.0).show_ui(ui, |ui| {
-                    ui.selectable_value(tw, false, "alle Teile zusammen").on_hover_text("Eine Bearbeitung nach der anderen: erst alle Löcher, dann alle Umrisse");
-                    ui.selectable_value(tw, true, "Teil für Teil").on_hover_text("Jedes Teil fertig fräsen, dann das nächste");
-                }).response.on_hover_text("Reihenfolge bei mehreren Teilen. „Teil für Teil“ gilt für Bearbeitungen, die unten nacheinander mit demselben Werkzeug stehen. Beim Werkzeugwechsel werden erst alle Teile mit dem einen Werkzeug fertig, dann kommt das nächste – es gibt also nie mehr Wechsel als sonst.");
+        let name = self.dateiname();
+        let leer = self.sel_op.is_none() && self.sel.is_empty() && !self.mu.roh && self.mu.pick.is_none();
+        if zeile(ui, "kopf", Zeile { icon: Some(Icon::Pocket), text: &name, fett: true, gewaehlt: leer, ..Default::default() }).resp.clicked() {
+            self.finish_pick();
+            self.sel_op = None;
+            self.sel.clear();
+            self.mu.roh = false;
+        }
+        let n = self.project.contours.len();
+        let nk = if n == 1 { "1 Kontur".to_string() } else { format!("{n} Konturen") };
+        let k = zeile(ui, "zeichnung", Zeile { tiefe: 1, icon: Some(Icon::Sketch), text: "Zeichnung", neben: &nk, ..Default::default() });
+        if k.resp.on_hover_text("Klick wählt alle Konturen, Doppelklick öffnet sie als Skizze").clicked() && n > 0 {
+            self.finish_pick();
+            self.mu.roh = false;
+            self.sel_op = None;
+            self.sel = (0..n).collect();
+        }
+        let roh = self.project.stock.as_ref().map(|s| {
+            let b = s.bbox();
+            let m = |v: f64| komma((v * 10.0).round() / 10.0, if (v * 10.0).round() % 10.0 == 0.0 { 0 } else { 1 });
+            let mut t = if s.rund { format!("Ø {}", m(b.max.x - b.min.x)) } else { format!("{} × {}", m(b.max.x - b.min.x), m(b.max.y - b.min.y)) };
+            if s.z > 0.0 {
+                t += &format!(" × {}", m(s.z));
             }
-            let w = (ui.available_width() - 470.0).max(120.0);
-            egui::ScrollArea::horizontal().id_salt("mseq").max_width(w).auto_shrink([false, true]).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
-                if ui.rect_contains_pointer(ui.clip_rect()) {
-                    let d = ui.input(|i| i.smooth_scroll_delta.y);
-                    if d != 0.0 {
-                        ui.scroll_with_delta(Vec2::new(d, 0.0));
+            t
+        }).unwrap_or_else(|| "keines".into());
+        if zeile(ui, "roh", Zeile { tiefe: 1, icon: Some(Icon::Stock), text: "Rohteil", neben: &roh, gewaehlt: self.mu.roh, ..Default::default() }).resp.clicked() {
+            self.rohteil_an();
+        }
+        if zeile(ui, "null", Zeile { tiefe: 1, icon: Some(Icon::Zero), text: "Nullpunkt", gewaehlt: self.zero_open, ..Default::default() }).resp.clicked() {
+            self.zero_open = !self.zero_open;
+        }
+        abschnitt(ui, "Bearbeitungen");
+        let teile = self.prog.as_ref().map_or(0, |p| p.teile);
+        if teile > 1 && self.project.ops.iter().filter(|o| o.enabled).count() > 1 {
+            let tw = &mut self.project.teilweise;
+            egui::ComboBox::from_id_salt("mteilw").selected_text(if *tw { "Teil für Teil" } else { "alle Teile zusammen" }).width(ui.available_width() - 4.0).show_ui(ui, |ui| {
+                ui.selectable_value(tw, false, "alle Teile zusammen").on_hover_text("Eine Bearbeitung nach der anderen: erst alle Löcher, dann alle Umrisse");
+                ui.selectable_value(tw, true, "Teil für Teil").on_hover_text("Jedes Teil fertig fräsen, dann das nächste");
+            }).response.on_hover_text("Reihenfolge bei mehreren Teilen. „Teil für Teil“ gilt für Bearbeitungen, die nacheinander mit demselben Werkzeug stehen. Es gibt nie mehr Werkzeugwechsel als sonst.");
+        }
+        if self.project.ops.is_empty() {
+            ui.label(RichText::new("Noch keine. Oben zum Beispiel „Außen“ wählen und dann Konturen anklicken.").size(12.5).color(MUTED));
+        }
+        let mut lauf = 0u32;
+        let mut zu = false;
+        for i in 0..self.project.ops.len() {
+            let t = self.project.ops[i].tool_id;
+            if i == 0 || self.project.ops[i - 1].tool_id != t {
+                // neues Werkzeug: Überschrift
+                lauf += 1;
+                let key = (t, lauf);
+                zu = self.mu.zu.contains(&key);
+                let w = self.project.tool(t).map_or("fehlt".to_string(), |t| t.name.clone());
+                let txt = format!("T{t}  {w}");
+                let k = zeile(ui, ("wz", lauf), Zeile { tiefe: 0, offen: Some(!zu), text: &txt, ..Default::default() });
+                // auf das Werkzeug gezogen: davor einreihen
+                if k.resp.dnd_hover_payload::<usize>().is_some() {
+                    ui.painter().hline(k.resp.rect.x_range(), k.resp.rect.top(), Stroke::new(3.0f32, theme::accent()));
+                }
+                if let Some(s) = k.resp.dnd_release_payload::<usize>() {
+                    mv = Some((*s, if i > *s { i - 1 } else { i }));
+                }
+                if k.klappen || k.resp.clicked() {
+                    if zu {
+                        self.mu.zu.remove(&key);
+                    } else {
+                        self.mu.zu.insert(key);
                     }
                 }
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 7.0;
-                    for (i, op) in self.project.ops.iter().enumerate() {
-                        let sel = self.sel_op == Some(i);
-                        let col = if !op.enabled { Color32::from_gray(105) } else if sel { theme::ON_ACCENT } else { TXT };
-                        let g = ui.painter().layout_no_wrap(format!("{} · {}  T{}", i + 1, op.name, op.tool_id), FontId::proportional(13.0), col);
-                        let (r, resp) = ui.allocate_exact_size(Vec2::new(g.size().x + 34.0, 28.0), Sense::click_and_drag());
-                        let p = ui.painter();
-                        p.rect(r, theme::rounding(), if sel { theme::accent() } else if resp.hovered() { HOVER } else { BTN }, Stroke::new(if sel { 2.0f32 } else { 1.0f32 }, if sel { TXT } else { LINE }), egui::StrokeKind::Inside);
-                        p.rect_filled(Rect::from_center_size(Pos2::new(r.left() + 14.0, r.center().y), Vec2::splat(9.0)), 3.0, if op.enabled { c32(op.kind.color()) } else { Color32::from_gray(90) });
-                        let gp = Pos2::new(r.left() + 25.0, r.center().y - g.size().y / 2.0);
-                        let gw = g.size().x;
-                        p.galley(gp, g, col);
-                        if !op.enabled {
-                            p.hline(gp.x..=gp.x + gw, r.center().y, Stroke::new(1.0f32, col));
-                        }
-                        resp.dnd_set_drag_payload(i);
-                        if resp.dragged() {
-                            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-                        }
-                        let left = ui.input(|x| x.pointer.hover_pos().or(x.pointer.interact_pos()).map_or(true, |q| q.x < r.center().x));
-                        if resp.dnd_hover_payload::<usize>().map_or(false, |s| *s != i) {
-                            ui.painter().vline(if left { r.left() - 4.0 } else { r.right() + 3.0 }, r.y_range(), Stroke::new(3.0f32, theme::accent()));
-                        }
-                        if let Some(s) = resp.dnd_release_payload::<usize>() {
-                            let d = if left { i } else { i + 1 };
-                            mv = Some((*s, if d > *s { d - 1 } else { d }));
-                        }
-                        if resp.clicked() {
-                            act = Some((i, "select"));
-                        }
-                        if resp.double_clicked() {
-                            act = Some((i, "open"));
-                        }
-                        let en = op.enabled;
-                        resp.context_menu(|ui| {
-                            for (id, t) in [("open", "Alle Einstellungen…"), ("dup", "Duplizieren"), ("toggle", if en { "Überspringen" } else { "Wieder ausführen" }), ("del", "Löschen")] {
-                                if ui.button(t).clicked() {
-                                    act = Some((i, id));
-                                    ui.close();
-                                }
-                            }
-                        });
+            }
+            if zu {
+                continue;
+            }
+            let op = &self.project.ops[i];
+            let anz = op.contours.len();
+            let neben = if anz > 1 { format!("{anz}×") } else { String::new() };
+            let k = zeile(ui, ("op", i), Zeile { tiefe: 1, icon: Some(op_icon(op.kind)), farbe: Some(c32(op.kind.color())), text: &op.name, neben: &neben, gewaehlt: self.sel_op == Some(i), aus: !op.enabled, auge: Some(op.enabled), ziehbar: true, ..Default::default() });
+            if let Some((s, d)) = ziehen(ui, &k, i) {
+                mv = Some((s, if d > s { d - 1 } else { d }));
+            }
+            if k.auge {
+                act = Some((i, "toggle"));
+            } else if k.resp.double_clicked() {
+                act = Some((i, "open"));
+            } else if k.resp.clicked() {
+                act = Some((i, "select"));
+            }
+            let en = op.enabled;
+            k.resp.context_menu(|ui| {
+                for (id, t) in [("open", "Alle Einstellungen…"), ("dup", "Duplizieren"), ("toggle", if en { "Überspringen" } else { "Wieder ausführen" }), ("del", "Löschen")] {
+                    if ui.button(t).clicked() {
+                        act = Some((i, id));
+                        ui.close();
                     }
-                    if self.project.ops.is_empty() {
-                        ui.label(RichText::new("noch leer – links eine Funktion wählen").size(12.5).italics().color(MUTED));
-                    }
-                });
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let o = self.project.zero_xyz().0;
-                let pos = self.mu.cursor.filter(|_| !self.view.d3).map(|c| format!("X {}  Y {}", komma(c.x - o.x, 2), komma(c.y - o.y, 2))).unwrap_or_default();
-                ui.allocate_ui_with_layout(Vec2::new(138.0, 20.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.set_min_width(138.0);
-                    ui.label(RichText::new(pos).monospace().size(11.5).color(MUTED));
-                });
-                if let Some(p) = &self.prog {
-                    let t = p.time_min;
-                    ui.label(RichText::new(format!("{}:{:02} min", t.floor() as i64, ((t - t.floor()) * 60.0) as i64)).size(12.5).color(MUTED)).on_hover_text("geschätzte Laufzeit");
-                }
-                if nerr + nwarn > 0 {
-                    let (t, c) = if nerr > 0 { (format!("⛔ {} Fehler", nerr), Color32::from_rgb(255, 90, 90)) } else { (format!("⚠ {} {}", nwarn, if nwarn == 1 { "Hinweis" } else { "Hinweise" }), Color32::from_rgb(240, 200, 80)) };
-                    if ui.add(egui::Button::new(RichText::new(t).size(12.5).color(c)).fill(BTN).stroke(Stroke::new(1.0f32, LINE))).clicked() {
-                        self.mu.msg_open = !self.mu.msg_open;
-                    }
-                }
-                if !self.project.ops.is_empty() && ui.add(egui::Button::new(RichText::new("Laufweg optimieren").size(12.5).color(theme::accent())).fill(BTN).stroke(Stroke::new(1.0f32, LINE))).on_hover_text(self.mu.way.clone().unwrap_or("Ordnet die Bearbeitungen so, dass wenig Werkzeugwechsel und kurze Wege entstehen. Bohren bleibt vor Gewinde, Außenkonturen bleiben zuletzt. Die Löcher innerhalb eines Schritts werden immer auf kurzem Weg angefahren.".into())).clicked() {
-                    opt = true;
                 }
             });
-        });
+        }
+        if self.project.ops.len() > 1 {
+            ui.add_space(8.0);
+            opt = textknopf(ui, "Laufweg optimieren", "Ordnet die Bearbeitungen so, dass wenig Werkzeugwechsel und kurze Wege entstehen. Bohren bleibt vor Gewinde, Außenkonturen bleiben zuletzt.");
+            if let Some(w) = &self.mu.way {
+                ui.label(RichText::new(w).size(12.0).color(MUTED));
+            }
+        }
         if opt {
             self.optimize_way();
         }
@@ -1837,6 +1782,39 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Fußzeile: Meldung, Hinweise, Laufzeit, Mausposition
+    pub(super) fn fusszeile(&mut self, ui: &mut Ui) {
+        let (nerr, nwarn) = self.prog.as_ref().map_or((0, 0), |p| (p.errors.len(), p.warnings.len()));
+        ui.horizontal(|ui| {
+            ui.set_height(24.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if self.mode == Mode::Cam && !self.sim_on {
+                    let o = self.project.zero_xyz().0;
+                    let pos = self.mu.cursor.filter(|_| !self.view.d3).map(|c| format!("X {}  Y {}", komma(c.x - o.x, 2), komma(c.y - o.y, 2))).unwrap_or_default();
+                    ui.allocate_ui_with_layout(Vec2::new(150.0, 20.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.set_min_width(150.0);
+                        ui.label(RichText::new(pos).monospace().size(12.0).color(MUTED));
+                    });
+                }
+                if let Some(p) = &self.prog {
+                    let t = p.time_min;
+                    if t > 0.0 {
+                        ui.label(RichText::new(format!("Laufzeit {}:{:02} min", t.floor() as i64, ((t - t.floor()) * 60.0) as i64)).size(12.5).color(MUTED)).on_hover_text("geschätzt");
+                    }
+                }
+                if nerr + nwarn > 0 {
+                    let (t, c) = if nerr > 0 { (format!("⛔ {} Fehler", nerr), Color32::from_rgb(255, 90, 90)) } else { (format!("⚠ {} {}", nwarn, if nwarn == 1 { "Hinweis" } else { "Hinweise" }), Color32::from_rgb(240, 200, 80)) };
+                    if ui.add(egui::Button::new(RichText::new(t).size(12.5).color(c)).fill(BTN).stroke(Stroke::new(1.0f32, LINE))).clicked() {
+                        self.mu.msg_open = !self.mu.msg_open;
+                    }
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.add(egui::Label::new(RichText::new(&self.status).size(12.5).color(MUTED)).truncate());
+                });
+            });
+        });
     }
 
     // ------------------------------------------------------------- Vorlagen
@@ -2005,7 +1983,7 @@ impl App {
                 }
             });
             ui.add_space(4.0);
-            ui.label(RichText::new(if t.font == schrift::EINLINIG { "Danach links „Gravur › Auf Linie“ wählen." } else { "Danach links „Gravur › V-Carving“, „Tasche“ oder „Außen“ wählen." }).size(12.0).color(MUTED));
+            ui.label(RichText::new(if t.font == schrift::EINLINIG { "Danach oben „Gravur › Auf Linie“ wählen." } else { "Danach oben „Gravur › V-Carving“, „Tasche“ oder „Außen“ wählen." }).size(12.0).color(MUTED));
             ui.horizontal(|ui| {
                 done = ui.add(egui::Button::new(RichText::new("Fertig").color(theme::ON_ACCENT)).fill(theme::accent())).clicked();
                 del = ui.button("Löschen").clicked();

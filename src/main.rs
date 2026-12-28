@@ -5,6 +5,8 @@
 mod app;
 mod backup;
 #[cfg(not(test))]
+mod band;
+#[cfg(not(test))]
 mod bedienung;
 mod drehauto;
 mod dxf;
@@ -15,6 +17,7 @@ mod gewinde;
 mod gl3d;
 #[cfg(not(test))]
 mod icons;
+mod laser;
 mod lathe;
 mod profile;
 mod sender;

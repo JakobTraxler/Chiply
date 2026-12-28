@@ -239,6 +239,8 @@ pub struct App {
     lib_open: bool,
     /// Shell soll die Seite „Werkzeugliste“ zeigen
     pub lib_page_req: bool,
+    /// Reiter, der nur andere Knöpfe zeigt (Datei, Skizze, Ansicht)
+    pub reiter: Option<crate::band::Reiter>,
     lib_cat: bool,
     lib_cat_filter: String,
     pub settings_page_req: bool,
@@ -449,6 +451,7 @@ impl App {
             snap: 0.5,
             lib_open: false,
             lib_page_req: false,
+            reiter: None,
             lib_cat: false,
             lib_cat_filter: String::new(),
             settings_page_req: false,
@@ -503,8 +506,8 @@ impl App {
             sim_mesh3: None,
             seg3: 128,
         };
-        if let Some(a) = std::env::args().nth(1).filter(|a| !crate::uikit::nur_fraesen(a)) {
-            app.open_path(PathBuf::from(a));
+        if let Some(a) = crate::uikit::start_datei(".dcam", "drehen") {
+            app.open_path(a);
         }
         app.committed = app.snapshot();
         crate::update::cleanup();
@@ -674,7 +677,7 @@ impl App {
         self.error = Some((title.to_string(), msg));
     }
 
-    fn open_path(&mut self, path: PathBuf) {
+    pub fn open_path(&mut self, path: PathBuf) {
         let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
         self.last_dir = path.parent().map(|x| x.to_path_buf());
         let name = path.file_stem().unwrap_or_default().to_string_lossy().to_string();
@@ -1269,7 +1272,7 @@ impl App {
         self.view.fitted = false;
         self.sk_undo = Some((std::mem::take(&mut self.undo), std::mem::take(&mut self.redo)));
         self.committed = self.snapshot();
-        self.status = "Fräs-Skizze: Linien, Bögen, Kreise, Rechtecke zeichnen und bemaßen. Der Nullpunkt ist der Werkstücknullpunkt (X/Y).".into();
+        self.status = "Skizze: Linien, Bögen, Kreise, Rechtecke zeichnen und bemaßen. Der Nullpunkt ist der Werkstücknullpunkt (X/Y).".into();
     }
 
     /// Offene Skizze beiseitelegen, weil ein anderer Tab gezeigt wird. Bei einer Fräs-Skizze kommt sie als Wert zurück,
@@ -4051,20 +4054,12 @@ impl App {
     // ------------------------------------------------------------- Ribbon
 
     fn ribbon(&mut self, ui: &mut egui::Ui) {
-        use crate::icons::{big_button, Icon};
-        let group = |ui: &mut egui::Ui, title: &str, add: &mut dyn FnMut(&mut egui::Ui)| {
-            egui::Frame::new().stroke(Stroke::new(1.0f32, Color32::from_rgb(52, 56, 64))).corner_radius(6.0).inner_margin(egui::Margin::symmetric(4, 2)).show(ui, |ui| {
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
-                    let row = ui.horizontal(|ui| add(ui)).response.rect;
-                    ui.add_sized([row.width(), 13.0], egui::Label::new(RichText::new(title).size(10.5).color(Color32::from_gray(135))));
-                });
-            });
-        };
+        use crate::icons::Icon;
+        let group = |ui: &mut egui::Ui, title: &str, add: &mut dyn FnMut(&mut egui::Ui)| crate::band::gruppe(ui, title, |ui| add(ui));
         let neutral = Color32::from_rgb(200, 210, 225);
-        ui.add_space(2.0);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
+        let big_button = |ui: &mut egui::Ui, ic: Icon, t: &str, _c: Color32, geht: bool, an: bool| crate::band::gross_resp(ui, ic, t, an, geht);
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
             if self.sk_mode {
                 let mut tool = self.sk_tool;
                 let accent = Color32::from_rgb(120, 190, 255);
@@ -4138,11 +4133,11 @@ impl App {
                 let tool_mode = self.sk_tool_target.is_some();
                 let mill = self.sk_mill;
                 let mut cancel = false;
-                group(ui, "", &mut |ui| {
+                group(ui, "Fertig", &mut |ui| {
                     let (lbl, tip) = if tool_mode {
                         ("Form über-\nnehmen", "Form ins Werkzeug übernehmen und zurück zur Werkzeugbibliothek")
                     } else if mill {
-                        ("Skizze über-\nnehmen", "Konturen in den Fräsbereich übernehmen – dort anklicken und Bearbeitungen zuweisen")
+                        ("In CAM\nübernehmen", "Konturen ins CAM übernehmen, dort anklicken und Bearbeitungen zuweisen")
                     } else {
                         ("In CAM\nübernehmen", "Skizze übernehmen und zurück ins Drehen-CAM")
                     };
@@ -4609,7 +4604,7 @@ impl App {
 2. „Bogen“ und „Rundung/Fase“ für Radien und Fasen.\n\
 3. Beziehungen, wo nötig (rechtwinklig, parallel …).\n\
 4. „Bemaßung“: Element(e) anklicken, ins Leere klicken, Wert tippen, Enter.\n\
-5. „Skizze übernehmen“ – jede geschlossene Kontur und jeder Kreis wird eine Fräskontur, die Bearbeitungen bleiben erhalten.\n\nStrg+Z macht jeden Schritt rückgängig.",
+5. „In CAM übernehmen“ – jede geschlossene Kontur und jeder Kreis wird eine Fräskontur, die Bearbeitungen bleiben erhalten.\n\nStrg+Z macht jeden Schritt rückgängig.",
             )
             .small());
             return;
@@ -5984,31 +5979,6 @@ impl App {
                     s.playing = false;
                 }
             }
-            ui.horizontal(|ui| {
-                for su in [1u8, 2] {
-                    if ui.selectable_label(s.setup == su, format!("Aufspannung {}", su)).clicked() && s.setup != su {
-                        restart = Some(su);
-                    }
-                }
-                ui.separator();
-                if crate::uikit::tbtn(ui, crate::icons::Icon::First, "", false, true).on_hover_text("Zum Anfang").clicked() {
-                    restart = Some(s.setup);
-                }
-                let (ic, label) = if s.playing { (crate::icons::Icon::Halt, "Pause") } else { (crate::icons::Icon::Play, "Abspielen") };
-                if crate::uikit::tbtn(ui, ic, label, true, true).clicked() {
-                    if s.t >= s.prog.total {
-                        restart = Some(s.setup);
-                    }
-                    s.playing = !s.playing;
-                }
-                if crate::uikit::tbtn(ui, crate::icons::Icon::Last, "", false, true).on_hover_text("Zum Ende").clicked() {
-                    s.t = s.prog.total;
-                    s.playing = false;
-                }
-                ui.separator();
-                ui.label("Tempo");
-                ui.add(egui::Slider::new(&mut s.speed, 0.25..=200.0).logarithmic(true).suffix("×").max_decimals(2));
-            });
             let mut tt = s.t;
             ui.horizontal(|ui| {
                 ui.label(format!("{}:{:02} / {}:{:02}", (s.t / 60.0) as i64, (s.t % 60.0) as i64, (s.prog.total / 60.0) as i64, (s.prog.total % 60.0) as i64));
@@ -6866,215 +6836,12 @@ impl eframe::App for App {
             self.refresh();
         }
         let st = self.sender.snapshot();
-        egui::TopBottomPanel::top("top").show(ctx, |ui| {
-            egui::MenuBar::new().ui(ui, |ui| {
-                ui.menu_button("Datei", |ui| {
-                    if ui.button("📂 Öffnen…").on_hover_text("STEP, DXF-Halbprofil (X der Zeichnung = Drehachse, Y = Radius), Projekt oder G-Code").clicked() {
-                        ui.close();
-                        self.open_step_dialog();
-                    }
-                    if ui.button("Als Skizze öffnen…").on_hover_text("STEP oder DXF-Halbprofil laden und gleich als Skizze öffnen: Punkte ziehen, bemaßen, Radien und Fasen ändern").clicked() {
-                        ui.close();
-                        if let Some(p) = self.pick(&[("Drehteil (STEP, DXF)", crate::uikit::DREH_TEIL)]) {
-                            self.open_path(p);
-                            if !self.p.base.loops.is_empty() {
-                                self.profile_to_sketch();
-                                self.view.fitted = false;
-                            }
-                        }
-                    }
-                    if ui.button("✏ Neue Skizze").clicked() {
-                        ui.close();
-                        self.p.sketch = Some(Sketch::default());
-                        self.p.base = Profile::default();
-                        self.p.ops.clear();
-                        self.p.flipped = false;
-                        self.p.name = "Skizze".into();
-                        self.sk_mode = true;
-                        self.sk_tool = SkTool::Linie;
-                        self.view.fitted = false;
-                        self.mode = Mode::Cam;
-                    }
-                    ui.separator();
-                    if ui.button("Projekt öffnen…").clicked() {
-                        ui.close();
-                        if let Some(p) = self.pick(&[("Chiply-Drehprojekt", &["dcam"])]) {
-                            self.open_path(p);
-                        }
-                    }
-                    if let Some(pp) = self.proj_path.clone() {
-                        if ui.button(format!("Speichern ({})", pp.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default())).on_hover_text("In die geöffnete Datei speichern (passiert auch automatisch alle 30 s)").clicked() {
-                            ui.close();
-                            let s = self.snapshot();
-                            match std::fs::write(&pp, &s) {
-                                Ok(_) => {
-                                    self.status = format!("Gespeichert: {}", pp.display());
-                                    self.autosaved = s;
-                                }
-                                Err(e) => self.fail("Speichern fehlgeschlagen", e.to_string()),
-                            }
-                        }
-                    }
-                    if ui.button("Automatisch gespeichertes Projekt öffnen").on_hover_text("Letzter automatischer Stand – z. B. nach einem Absturz oder wenn nie gespeichert wurde").clicked() {
-                        ui.close();
-                        if let Some(p) = config_path().map(|d| d.join("autosave.dcam")).filter(|p| p.exists()) {
-                            self.open_path(p);
-                            self.proj_path = None;
-                        } else {
-                            self.status = "Kein automatisch gespeicherter Stand vorhanden".into();
-                        }
-                    }
-                    if ui.button("Projekt speichern…").clicked() {
-                        ui.close();
-                        let s = serde_json::to_string(&self.p).unwrap_or_default();
-                        if let Some(path) = self.save_as(("Chiply-Drehprojekt", &["dcam"]), format!("{}.dcam", self.p.name)) {
-                            match std::fs::write(&path, &s) {
-                                Ok(_) => {
-                                    self.status = format!("Projekt gespeichert: {}", path.display());
-                                    self.proj_path = Some(path.clone());
-                                    self.autosaved = s.clone();
-                                }
-                                Err(e) => self.fail("Speichern fehlgeschlagen", e.to_string()),
-                            }
-                        }
-                    }
-                    ui.separator();
-                    if ui.button("G-Code Aufspannung 1…").clicked() {
-                        ui.close();
-                        self.export_gcode(1);
-                    }
-                    if ui.button("G-Code Aufspannung 2…").clicked() {
-                        ui.close();
-                        self.export_gcode(2);
-                    }
-                    if ui.button("An die Steuerung übergeben").on_hover_text("G-Code der gewählten Aufspannung für grblHAL laden").clicked() {
-                        ui.close();
-                        self.to_machine();
-                    }
-                    if ui.button("Profil als DXF…").clicked() {
-                        ui.close();
-                        let dxf = self.p.effective().0.to_dxf();
-                        if let Some(path) = self.save_as(("DXF", &["dxf"]), format!("{}_profil.dxf", self.p.name)) {
-                            let _ = std::fs::write(&path, dxf);
-                        }
-                    }
-                    ui.separator();
-                    if ui.button("Beenden").clicked() {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                    }
-                });
-                ui.menu_button("Bearbeiten", |ui| {
-                    if ui.add_enabled(!self.undo.is_empty(), egui::Button::new("Rückgängig").shortcut_text("Strg+Z")).clicked() {
-                        ui.close();
-                        self.do_undo();
-                    }
-                    if ui.add_enabled(!self.redo.is_empty(), egui::Button::new("Wiederholen").shortcut_text("Strg+Y")).clicked() {
-                        ui.close();
-                        self.do_redo();
-                    }
-                });
-                ui.menu_button("Ansicht", |ui| {
-                    ui.checkbox(&mut self.show_dims, "Rohteil bemaßen").on_hover_text("Rohteil-Ø, Fertig-Ø, Länge und Abtrag in der Ansicht anzeigen");
-                    ui.checkbox(&mut self.tool_front, "Werkzeug vorne (unten) zeigen").on_hover_text("Blick von oben auf die Maschine: Der Meißel steht vorne beim Bediener, also unten im Bild – in beiden Aufspannungen.");
-                    ui.checkbox(&mut self.show_rapids, "Eilgänge zeigen");
-                    if ui.button("Einpassen").clicked() {
-                        self.view.fitted = false;
-                        ui.close();
-                    }
-                });
-                ui.menu_button("Hilfe", |ui| {
-                    if ui.button("Nach Updates suchen…").clicked() {
-                        self.search_updates();
-                        ui.close();
-                    }
-                    if ui.button("Über Chiply").clicked() {
-                        self.about_open = true;
-                        ui.close();
-                    }
-                });
-                if crate::uikit::tbtn(ui, crate::icons::Icon::Undo, "", false, !self.undo.is_empty()).on_hover_text("Rückgängig (Strg+Z)").clicked() {
-                    self.do_undo();
-                }
-                if crate::uikit::tbtn(ui, crate::icons::Icon::Redo, "", false, !self.redo.is_empty()).on_hover_text("Wiederholen (Strg+Y)").clicked() {
-                    self.do_redo();
-                }
-                ui.separator();
-                if crate::uikit::tbtn(ui, crate::icons::Icon::Pen, "CAM", self.mode == Mode::Cam, true).on_hover_text("Teil, Skizze und Bearbeitungsschritte").clicked() {
-                    self.mode = Mode::Cam;
-                }
-                if crate::uikit::tbtn(ui, crate::icons::Icon::Play, "Simulation", self.mode == Mode::Sim, true).on_hover_text("Programm abspielen, schneller/langsamer, Materialabtrag ansehen").clicked() {
-                    if self.sim.is_none() {
-                        self.start_sim(self.setup);
-                    }
-                    self.mode = Mode::Sim;
-                }
-                if crate::uikit::tbtn(ui, crate::icons::Icon::Control, "Steuerung", self.mode == Mode::Maschine, true).on_hover_text("grblHAL verbinden, ankratzen, Programm abfahren").clicked() {
-                    self.mode = Mode::Maschine;
-                }
-                if self.mode != Mode::Maschine && !self.sk_mode {
-                    ui.separator();
-                    if crate::uikit::umschalter(ui, "2D", !self.d3).on_hover_text("Ansicht als Zeichnung (Schnitt)").clicked() {
-                        self.d3 = false;
-                    }
-                    if crate::uikit::umschalter(ui, "3D", self.d3).on_hover_text(format!("Drehteil räumlich: {} (änderbar in Einstellungen › Bedienung)", crate::bedienung::hilfe())).clicked() && !self.d3 {
-                        self.d3 = true;
-                        self.cam3.fitted = false;
-                    }
-                    if crate::uikit::tbtn(ui, crate::icons::Icon::Fit, "Einpassen", false, true).on_hover_text("Alles ins Bild holen").clicked() {
-                        self.view.fitted = false;
-                        self.cam3.fitted = false;
-                    }
-                    if self.d3 {
-                        ui.checkbox(&mut self.half3, "Halbschnitt").on_hover_text("Vordere Hälfte wegschneiden – Bohrungen und Innenkonturen sichtbar");
-                        if self.mode == Mode::Cam {
-                            ui.checkbox(&mut self.paths3d, "Bahnen").on_hover_text("Werkzeugwege zeigen");
-                        }
-                        ui.label("Feinheit").on_hover_text("Teilungen rundherum – mehr = runder, aber langsamer");
-                        egui::ComboBox::from_id_salt("seg3").selected_text(format!("{}", self.seg3)).width(56.0).show_ui(ui, |ui| {
-                            for n in [32usize, 64, 128, 256, 512] {
-                                ui.selectable_value(&mut self.seg3, n, format!("{}", n));
-                            }
-                        });
-                        if crate::uikit::tbtn(ui, crate::icons::Icon::Swap, "", false, true).on_hover_text("Ansicht zurücksetzen").clicked() {
-                            self.cam3 = crate::view3d::Cam3::default();
-                        }
-                    }
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if self.mode == Mode::Cam && !self.sk_mode {
-                        ui.spacing_mut().button_padding = Vec2::new(12.0, 5.0);
-                        let b = egui::Button::new(RichText::new("CNC-Programm speichern").strong().color(crate::theme::ON_ACCENT)).fill(crate::theme::accent());
-                        if ui.add(b).on_hover_text("G-Code der gewählten Aufspannung speichern").clicked() {
-                            self.export_gcode(self.setup);
-                        }
-                        ui.add_space(6.0);
-                        for su in [2u8, 1] {
-                            let sel = self.setup == su;
-                            let t = RichText::new(format!("Aufspannung {}", su)).color(if sel { crate::theme::ON_ACCENT } else { Color32::from_rgb(200, 206, 216) });
-                            let b = egui::Button::new(t).fill(if sel { crate::theme::accent() } else { Color32::from_rgb(35, 39, 47) });
-                            if ui.add(b).clicked() && !sel {
-                                self.setup = su;
-                                self.sel_op = None;
-                                self.sel_face = None;
-                                self.sel_faces.clear();
-                                self.view.fitted = false;
-                            }
-                        }
-                        ui.add_space(6.0);
-                    }
-                    let (t, c) = if st.connected { (format!("● {} {}", st.port, st.state), Color32::from_rgb(90, 220, 120)) } else { ("○ nicht verbunden".to_string(), Color32::GRAY) };
-                    if ui.available_width() > 150.0 {
-                        ui.label(RichText::new(t).color(c));
-                    }
-                });
-            });
-        });
-        egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
-            ui.label(RichText::new(&self.status).small());
-        });
+        self.band(ctx, &st);
+        egui::TopBottomPanel::bottom("status").show(ctx, |ui| self.fusszeile(ui));
         match self.mode {
             Mode::Cam if !self.sk_mode => {
-                egui::TopBottomPanel::bottom("sequence").frame(egui::Frame::new().fill(Color32::from_rgb(27, 30, 36)).inner_margin(egui::Margin::symmetric(12, 5))).show(ctx, |ui| self.sequence_bar(ui));
+                crate::band::baum(ctx, "cam_baum", |ui| self.baum(ui));
+                self.feld_rechts(ctx);
                 let r = egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
                     let r = ui.max_rect();
                     self.cam_canvas(ui);
@@ -7086,18 +6853,17 @@ impl eframe::App for App {
                 self.op_dialog(ctx);
             }
             Mode::Cam => {
-                egui::TopBottomPanel::top("ribbon").show(ctx, |ui| self.ribbon(ui));
-                egui::SidePanel::left("tree").resizable(true).default_width(330.0).show(ctx, |ui| {
+                egui::SidePanel::left("tree").resizable(true).default_width(270.0).show(ctx, |ui| {
                     if self.sk_mill {
                         ui.add_space(6.0);
-                        ui.label(RichText::new("Fräs-Skizze").strong().size(16.0).color(Color32::from_rgb(255, 170, 60)));
+                        ui.label(RichText::new("Skizze").strong().size(16.0).color(Color32::from_rgb(255, 170, 60)));
                         ui.add_space(4.0);
                         ui.label("Draufsicht: X nach rechts, Y nach oben. Arbeitsweise von links nach rechts im Menü:");
                         ui.label("1. Zeichnen: Linie, Rechteck, Kreis (jeweils mit Vorschau)\n2. Ändern: Bogen, Rundung/Fase\n3. Beziehungen: rechtwinklig, parallel, gleich lang, tangential\n4. Bemaßung wie in Onshape/Fusion:\n   • Linie, dann ins Leere klicken = Länge\n   • Kreis, dann ins Leere = Ø, Bogen = Radius\n   • Punkt + Nullpunkt (blauer Kreis) = X- oder Y-Lage\n   • Punkt + Punkt: Maus darüber/darunter = waagrecht, links/rechts = senkrecht, schräg = direkt\n   • Punkt + Linie = Abstand, Linie + Linie = Abstand oder Winkel\n   • Wert eintippen (auch 40/2 oder 10+2,5), Enter");
                         ui.add_space(6.0);
                         ui.label(RichText::new("Der blaue Kreis (X0 Y0) ist der Werkstücknullpunkt (X0 Y0). Jede geschlossene Kontur und jeder Kreis wird im Fräsbereich eine eigene Kontur, offene Linienzüge eignen sich zum Gravieren.").small().color(Color32::GRAY));
                         ui.add_space(6.0);
-                        ui.label(RichText::new("Fertig? Oben „Skizze übernehmen“.").strong());
+                        ui.label(RichText::new("Fertig? Oben „In CAM übernehmen“.").strong());
                     } else {
                         ui.add_space(6.0);
                         ui.label(RichText::new("Skizze").strong().size(16.0).color(Color32::from_rgb(255, 170, 60)));
@@ -7188,6 +6954,321 @@ impl eframe::App for App {
         self.track_changes(ctx);
         if st.connected {
             ctx.request_repaint_after(Duration::from_millis(100));
+        }
+    }
+}
+
+impl App {
+    /// Menüband oben
+    fn band(&mut self, ctx: &egui::Context, st: &sender::Shared) {
+        use crate::band::{gross, gruppe, klein, leiste, stapel, verbindung, Reiter};
+        use crate::icons::Icon;
+        use crate::uikit::{tbtn, umschalter};
+        let seite = |a: &App| if a.sk_mode && a.mode == Mode::Cam { Reiter::Skizze } else { match a.mode { Mode::Cam => Reiter::Cam, Mode::Sim => Reiter::Simulation, Mode::Maschine => Reiter::Maschine } };
+        let vorher = seite(self);
+        let skizze = vorher == Reiter::Skizze;
+        let jetzt = if skizze { Reiter::Skizze } else { self.reiter.unwrap_or(vorher) };
+        let (mut undo, mut redo, mut d3, mut fit) = (false, false, None, false);
+        let (hu, hr, ist3) = (!self.undo.is_empty(), !self.redo.is_empty(), self.d3);
+        let zeichnung = self.mode != Mode::Maschine;
+        let verb = if st.connected { (Color32::from_rgb(70, 200, 120), format!("{} {}", st.port, st.state)) } else { (Color32::from_rgb(110, 116, 128), "Nicht verbunden".to_string()) };
+        let neu = leiste(ctx, jetzt, |ui| {
+            if !skizze {
+                verbindung(ui, verb.0, &verb.1);
+                ui.add_space(6.0);
+            }
+            if zeichnung {
+                if tbtn(ui, Icon::Fit, "", false, true).on_hover_text("Alles ins Bild holen").clicked() {
+                    fit = true;
+                }
+                if !skizze {
+                    if umschalter(ui, "3D", ist3).on_hover_text(format!("Drehteil räumlich: {} (änderbar in Einstellungen › Bedienung)", crate::bedienung::hilfe())).clicked() {
+                        d3 = Some(true);
+                    }
+                    if umschalter(ui, "2D", !ist3).on_hover_text("Ansicht als Zeichnung (Schnitt)").clicked() {
+                        d3 = Some(false);
+                    }
+                }
+                ui.add_space(6.0);
+            }
+            redo = tbtn(ui, Icon::Redo, "", false, hr).on_hover_text("Wiederholen (Strg+Y)").clicked();
+            undo = tbtn(ui, Icon::Undo, "", false, hu).on_hover_text("Rückgängig (Strg+Z)").clicked();
+        }, |ui| match jetzt {
+            Reiter::Skizze if skizze => self.ribbon(ui),
+            Reiter::Skizze => {
+                gruppe(ui, "Skizze", |ui| {
+                    if gross(ui, Icon::Sketch, "Profil\nbearbeiten", "Teil zeichnen oder das geladene Profil als Skizze bearbeiten", false, true) {
+                        self.open_sketch();
+                    }
+                    if gross(ui, Icon::FilePlus, "Neue\nSkizze", "Leeres Halbprofil über der Drehachse zeichnen. Das jetzige Teil wird ersetzt.", false, true) {
+                        self.neue_skizze();
+                    }
+                    if gross(ui, Icon::Dxf, "Als Skizze\nöffnen", "STEP oder DXF-Halbprofil laden und gleich als Skizze öffnen", false, true) {
+                        self.als_skizze();
+                    }
+                });
+                gruppe(ui, "Ausgabe", |ui| {
+                    if gross(ui, Icon::GCode, "Profil\nals DXF", "Fertiges Profil mit Drehachse speichern", false, !self.p.base.loops.is_empty()) {
+                        self.profil_dxf();
+                    }
+                });
+            }
+            Reiter::Datei => {
+                gruppe(ui, "Drehteil", |ui| {
+                    if gross(ui, Icon::Dxf, "Öffnen", "STEP, DXF-Halbprofil (X der Zeichnung = Drehachse, Y = Radius), Projekt oder G-Code", false, true) {
+                        self.open_step_dialog();
+                    }
+                    if gross(ui, Icon::GCode, "Profil\nals DXF", "Fertiges Profil mit Drehachse speichern", false, !self.p.base.loops.is_empty()) {
+                        self.profil_dxf();
+                    }
+                });
+                gruppe(ui, "Projekt", |ui| {
+                    if gross(ui, Icon::Dxf, "Projekt\nöffnen", "Chiply-Drehprojekt (.dcam)", false, true) {
+                        if let Some(p) = self.pick(&[("Chiply-Drehprojekt", &["dcam"])]) {
+                            self.open_path(p);
+                        }
+                    }
+                    if gross(ui, Icon::Save, "Projekt\nspeichern", "Alles in eine Datei. Ein gespeichertes Projekt wird danach alle 30 Sekunden von selbst gesichert.", false, true) {
+                        self.projekt_speichern(self.proj_path.is_none());
+                    }
+                    stapel(ui, |ui| {
+                        if klein(ui, Icon::Save, "Speichern unter…", "Unter neuem Namen speichern", false, true) {
+                            self.projekt_speichern(true);
+                        }
+                        if klein(ui, Icon::Undo, "Letzter Stand", "Automatisch gesicherten Stand öffnen, z. B. nach einem Absturz", false, true) {
+                            if let Some(p) = config_path().map(|d| d.join("autosave.dcam")).filter(|p| p.exists()) {
+                                self.open_path(p);
+                                self.proj_path = None;
+                            } else {
+                                self.status = "Kein automatisch gespeicherter Stand vorhanden".into();
+                            }
+                        }
+                    });
+                });
+                self.band_gcode(ui);
+                gruppe(ui, "Programm", |ui| stapel(ui, |ui| {
+                    if klein(ui, Icon::Swap, "Nach Updates suchen", "", false, true) {
+                        self.search_updates();
+                    }
+                    if klein(ui, Icon::Text, "Über Chiply", "", false, true) {
+                        self.about_open = true;
+                    }
+                    if klein(ui, Icon::Cancel, "Beenden", "", false, true) {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                }));
+            }
+            Reiter::Cam => self.band_cam(ui),
+            Reiter::Simulation => {
+                let (da, su, spielt, ende) = self.sim.as_ref().map_or((false, 0, false, false), |s| (true, s.setup, s.playing, s.t >= s.prog.total));
+                gruppe(ui, "Aufspannung", |ui| {
+                    for (n, ic) in [(1u8, Icon::Chuck), (2, Icon::Flip)] {
+                        if gross(ui, ic, &format!("{n}"), &format!("Aufspannung {n} abspielen"), su == n, true) {
+                            self.start_sim(n);
+                        }
+                    }
+                });
+                gruppe(ui, "Abspielen", |ui| {
+                    if gross(ui, Icon::First, "Anfang", "Zum Anfang", false, da) {
+                        self.sim_anfang(su);
+                    }
+                    if gross(ui, if spielt { Icon::Halt } else { Icon::Play }, if spielt { "Pause" } else { "Abspielen" }, "Programm abspielen und Materialabtrag ansehen", spielt, da) {
+                        if ende {
+                            self.sim_anfang(su);
+                        }
+                        if let Some(s) = self.sim.as_mut() {
+                            s.playing = !spielt;
+                        }
+                    }
+                    if gross(ui, Icon::Last, "Ende", "Fertiges Teil zeigen", false, da) {
+                        if let Some(s) = self.sim.as_mut() {
+                            s.t = s.prog.total;
+                            s.playing = false;
+                        }
+                    }
+                });
+                gruppe(ui, "Tempo", |ui| stapel(ui, |ui| {
+                    ui.add_space(16.0);
+                    if let Some(s) = self.sim.as_mut() {
+                        ui.spacing_mut().slider_width = 130.0;
+                        ui.add(egui::Slider::new(&mut s.speed, 0.25..=200.0).logarithmic(true).suffix("×").max_decimals(2));
+                    }
+                }));
+                self.band_ansicht(ui);
+            }
+            Reiter::Maschine => {
+                gruppe(ui, "Programm", |ui| {
+                    for n in [1u8, 2] {
+                        if gross(ui, Icon::Control, &format!("Aufspannung {n}\nladen"), "G-Code aus dem CAM in den Sender laden", false, !self.p.ops.is_empty()) {
+                            self.aufspannung(n);
+                            self.to_machine();
+                        }
+                    }
+                });
+                gruppe(ui, "Einrichten", |ui| {
+                    if gross(ui, Icon::Gear, "Drehmaschine\neinstellen", "Arbeitsbereich, Spindel und Drehzahlen", false, true) {
+                        self.settings_page_req = true;
+                    }
+                });
+            }
+            Reiter::Ansicht => self.band_ansicht(ui),
+        });
+        if undo {
+            self.do_undo();
+        }
+        if redo {
+            self.do_redo();
+        }
+        if let Some(d) = d3 {
+            if d && !self.d3 {
+                self.cam3.fitted = false;
+            }
+            self.d3 = d;
+        }
+        if fit {
+            self.view.fitted = false;
+            self.cam3.fitted = false;
+        }
+        match neu {
+            // aus der offenen Skizze heraus: sie wird übernommen, dann geht es weiter
+            Some(r) if skizze && (r == Reiter::Skizze || {
+                let anderswo = self.sk_mill || self.sk_tool_target.is_some();
+                self.finish_any_sketch();
+                anderswo || self.in_sketch()
+            }) => {}
+            Some(r) if r.nur_band() => {
+                self.reiter = Some(r);
+                if r == Reiter::Skizze {
+                    self.mode = Mode::Cam;
+                }
+            }
+            Some(r) => {
+                self.reiter = None;
+                match r {
+                    Reiter::Simulation => {
+                        if self.sim.is_none() {
+                            self.start_sim(self.setup);
+                        }
+                        self.mode = Mode::Sim;
+                    }
+                    Reiter::Maschine => self.mode = Mode::Maschine,
+                    _ => self.mode = Mode::Cam,
+                }
+            }
+            None => {
+                if seite(self) != vorher {
+                    self.reiter = None;
+                }
+            }
+        }
+    }
+
+    /// zurück an den Anfang, das Tempo bleibt
+    fn sim_anfang(&mut self, su: u8) {
+        let v = self.sim.as_ref().map(|s| s.speed);
+        self.start_sim(su.max(1));
+        if let (Some(s), Some(v)) = (self.sim.as_mut(), v) {
+            s.speed = v;
+        }
+    }
+
+    fn band_ansicht(&mut self, ui: &mut egui::Ui) {
+        use crate::band::{gross, gruppe, klein, stapel};
+        use crate::icons::Icon;
+        gruppe(ui, "Ansicht", |ui| {
+            if gross(ui, Icon::Rect, "2D", "Zeichnung (Schnitt)", !self.d3, true) {
+                self.d3 = false;
+            }
+            if gross(ui, Icon::Cube, "3D", "Drehteil räumlich", self.d3, true) && !self.d3 {
+                self.d3 = true;
+                self.cam3.fitted = false;
+            }
+            if gross(ui, Icon::Fit, "Einpassen", "Alles ins Bild holen", false, true) {
+                self.view.fitted = false;
+                self.cam3.fitted = false;
+            }
+            if self.d3 && gross(ui, Icon::Swap, "Zurück-\nsetzen", "Blickrichtung zurücksetzen", false, true) {
+                self.cam3 = crate::view3d::Cam3::default();
+            }
+        });
+        gruppe(ui, "Zeigen", |ui| {
+            stapel(ui, |ui| {
+                if klein(ui, Icon::Dimension, "Maße", "Rohteil-Ø, Fertig-Ø, Länge und Abtrag zeigen", self.show_dims, true) {
+                    self.show_dims = !self.show_dims;
+                }
+                if klein(ui, Icon::Line, "Eilgänge", "Wege ohne Schnitt zeigen", self.show_rapids, true) {
+                    self.show_rapids = !self.show_rapids;
+                }
+                if klein(ui, Icon::Tools, "Werkzeug vorne", "Blick von oben auf die Maschine: Der Meißel steht vorne beim Bediener, also unten im Bild", self.tool_front, true) {
+                    self.tool_front = !self.tool_front;
+                }
+            });
+            if self.d3 {
+                stapel(ui, |ui| {
+                    if klein(ui, Icon::Cube, "Halbschnitt", "Vordere Hälfte wegschneiden: Bohrungen und Innenkonturen werden sichtbar", self.half3, true) {
+                        self.half3 = !self.half3;
+                    }
+                    if self.mode == Mode::Cam && klein(ui, Icon::Engrave, "Bahnen", "Werkzeugwege zeigen", self.paths3d, true) {
+                        self.paths3d = !self.paths3d;
+                    }
+                });
+            }
+        });
+        if self.d3 {
+            gruppe(ui, "Feinheit", |ui| stapel(ui, |ui| {
+                ui.add_space(16.0);
+                egui::ComboBox::from_id_salt("seg3").selected_text(format!("{}", self.seg3)).width(70.0).show_ui(ui, |ui| {
+                    for n in [32usize, 64, 128, 256, 512] {
+                        ui.selectable_value(&mut self.seg3, n, format!("{}", n));
+                    }
+                }).response.on_hover_text("Teilungen rundherum: mehr ist runder, aber langsamer");
+            }));
+        }
+    }
+
+    fn neue_skizze(&mut self) {
+        self.p.sketch = Some(Sketch::default());
+        self.p.base = Profile::default();
+        self.p.ops.clear();
+        self.p.flipped = false;
+        self.p.name = "Skizze".into();
+        self.sk_mode = true;
+        self.sk_tool = SkTool::Linie;
+        self.view.fitted = false;
+        self.mode = Mode::Cam;
+    }
+
+    fn als_skizze(&mut self) {
+        if let Some(p) = self.pick(&[("Drehteil (STEP, DXF)", crate::uikit::DREH_TEIL)]) {
+            self.open_path(p);
+            if !self.p.base.loops.is_empty() {
+                self.profile_to_sketch();
+                self.view.fitted = false;
+            }
+        }
+    }
+
+    fn profil_dxf(&mut self) {
+        let dxf = self.p.effective().0.to_dxf();
+        if let Some(path) = self.save_as(("DXF", &["dxf"]), format!("{}_profil.dxf", self.p.name)) {
+            match std::fs::write(&path, dxf) {
+                Ok(_) => self.status = format!("DXF gespeichert: {}", path.display()),
+                Err(e) => self.fail("Speichern fehlgeschlagen", e.to_string()),
+            }
+        }
+    }
+
+    fn projekt_speichern(&mut self, unter: bool) {
+        let ziel = if unter { None } else { self.proj_path.clone() };
+        let Some(path) = ziel.or_else(|| self.save_as(("Chiply-Drehprojekt", &["dcam"]), format!("{}.dcam", self.p.name))) else { return };
+        let s = self.snapshot();
+        match std::fs::write(&path, &s) {
+            Ok(_) => {
+                self.status = format!("Projekt gespeichert: {}", path.display());
+                self.proj_path = Some(path);
+                self.autosaved = s;
+            }
+            Err(e) => self.fail("Speichern fehlgeschlagen", e.to_string()),
         }
     }
 }

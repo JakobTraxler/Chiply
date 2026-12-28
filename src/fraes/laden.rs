@@ -28,7 +28,7 @@ fn ist_bild(p: &std::path::Path) -> bool {
 
 impl App {
     /// Dateien aus dem Dialog oder hineingezogen
-    pub(super) fn laden(&mut self, mut dateien: Vec<PathBuf>, dazu: Option<bool>) {
+    pub fn laden(&mut self, mut dateien: Vec<PathBuf>, dazu: Option<bool>) {
         // ein Projekt zuerst: es ersetzt alles, der Rest kommt dazu
         if let Some(i) = dateien.iter().position(|p| endung(p) == "fcam") {
             let p = dateien.remove(i);
